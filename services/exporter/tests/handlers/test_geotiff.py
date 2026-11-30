@@ -22,10 +22,12 @@ import rioxarray  # noqa: F401
 import xarray as xr
 from exporter.errors import ProcessingError
 from exporter.handlers.grid import (
+    _geotiff_options,
     _nodata_is_uniform,
     _stack_with_shared_nodata,
     export_geotiff,
 )
+from google.api_core.exceptions import ServiceUnavailable
 from pyproj import CRS
 from rasterio.transform import from_bounds
 from rioxarray.raster_array import RasterArray
@@ -519,6 +521,31 @@ class TestGeotiffLayout:
                 is_nodata = np.isnan(src) if np.isnan(nd) else src == nd
                 expected = np.where(is_nodata, shared, src.astype(r.dtypes[i - 1]))
                 np.testing.assert_array_equal(r.read(i), expected)
+
+    def test_large_compressed_file_is_bigtiff(self, tmp_path):
+        """A compressed file whose uncompressed size passes 4 GiB is created as
+        BigTIFF, so it cannot fail at the classic TIFF 4 GiB limit."""
+        options = {k: v for k, v in _geotiff_options().items() if k != "lock"}
+        path = tmp_path / "big.tif"
+        with rasterio.open(
+            path, "w", width=40_000, height=40_000, count=1, dtype="float32", **options
+        ) as dst:
+            dst.write(np.ones((1, 512, 512), np.float32), window=((0, 512), (0, 512)))
+        assert path.read_bytes()[2:4] == b"\x2b\x00"  # BigTIFF version 43
+
+    @patch("exporter.storage._blob")
+    @patch("exporter.handlers.grid.load_grid_zarr")
+    def test_upload_failure_is_an_upload_error(self, mock_load, mock_blob):
+        """A failed upload is reported as UPLOAD_ERROR, not a GeoTIFF write error."""
+        mock_load.return_value = make_test_dataset()
+        mock_blob.return_value.upload_from_filename.side_effect = ServiceUnavailable(
+            "GCS unavailable"
+        )
+
+        with pytest.raises(ProcessingError) as info:
+            export_geotiff({"id": "e"}, {"grid_id": "g"}, noop_progress)
+
+        assert info.value.code == "UPLOAD_ERROR"
 
 
 GEOTIFF_PEAK_RSS_SCRIPT = textwrap.dedent(

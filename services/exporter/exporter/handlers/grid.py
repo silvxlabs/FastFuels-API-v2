@@ -156,6 +156,10 @@ def _geotiff_options() -> dict:
         "blockysize": _TILE,
         "interleave": "band",
         "compress": "DEFLATE",
+        # GDAL's default (IF_NEEDED) judges the size before compression, so a
+        # compressed file always starts as classic TIFF and fails past 4 GiB.
+        # IF_SAFER switches to BigTIFF once the uncompressed size passes 2 GiB.
+        "bigtiff": "IF_SAFER",
         "lock": threading.Lock(),
     }
 
@@ -210,6 +214,8 @@ def export_geotiff(
                 tiles.rio.to_raster(local_path, **_geotiff_options())
 
             upload_file(local_path, gcs_path)
+    except ProcessingError:
+        raise
     except Exception as e:
         raise ProcessingError(
             code="GEOTIFF_WRITE_ERROR",

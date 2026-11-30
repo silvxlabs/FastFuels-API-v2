@@ -6,14 +6,20 @@ Handles loading grid data from Zarr and uploading export files to GCS.
 
 import logging
 import mimetypes
+import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import BinaryIO
 
 import pandas as pd
 import xarray as xr
+from google.api_core.exceptions import GoogleAPIError
+from google.auth.exceptions import TransportError
 from google.cloud import storage as gcs_storage
+from google.cloud.storage.exceptions import DataCorruption, InvalidResponse
+from requests.exceptions import RequestException
 
+from exporter.errors import ProcessingError
 from lib.config import EXPORTS_BUCKET, GRIDS_BUCKET, INVENTORIES_BUCKET
 from lib.gcs import delete_directory
 from lib.gcs.signed_urls import generate_download_signed_url
@@ -110,22 +116,60 @@ def _content_type(gcs_path: str) -> str:
     return mimetypes.guess_type(gcs_path)[0] or "application/octet-stream"
 
 
+# What the GCS client raises once a request has failed past its own retries.
+_UPLOAD_ERRORS = (
+    GoogleAPIError,
+    InvalidResponse,
+    DataCorruption,
+    RequestException,
+    TransportError,
+)
+
+
+def _raise_if_upload_failed(exc: BaseException) -> None:
+    """Raise UPLOAD_ERROR if a GCS error is behind ``exc``.
+
+    A writer wrapped around the upload (zipfile, TextIOWrapper) writes again
+    as it exits, after the upload failed, and that second error hides the
+    first. So the earliest GCS error in the chain is reported.
+    """
+    cause = None
+    while exc is not None:
+        if isinstance(exc, _UPLOAD_ERRORS):
+            cause = exc
+        exc = exc.__cause__ or exc.__context__
+    if cause is not None:
+        raise ProcessingError(
+            code="UPLOAD_ERROR",
+            message=f"Failed to upload the export to storage: {cause}",
+            suggestion="This is usually a temporary storage problem. Try the export again.",
+            traceback=traceback.format_exc(),
+        ) from cause
+
+
 @contextmanager
 def open_upload(gcs_path: str) -> Iterator[BinaryIO]:
     """Open a streaming, unseekable writer for a GCS object.
 
-    An exception inside the block cancels the upload, so no partial object
-    is left behind.
+    An exception inside the block leaves the upload unfinished, so no object
+    is created.
 
     Args:
         gcs_path: Full GCS path (gs://bucket/path/to/file)
+
+    Raises:
+        ProcessingError: UPLOAD_ERROR if the upload to GCS fails.
     """
     # zipfile and pandas call flush(); the GCS writer raises on flush()
     # unless told to ignore it.
-    with _blob(gcs_path).open(
-        "wb", content_type=_content_type(gcs_path), ignore_flush=True
-    ) as f:
-        yield f
+    try:
+        with _blob(gcs_path).open(
+            "wb", content_type=_content_type(gcs_path), ignore_flush=True
+        ) as f:
+            yield f
+    except Exception as e:
+        _raise_if_upload_failed(e)
+        raise
 
 
 def upload_file(local_path: str, gcs_path: str) -> None:
@@ -134,7 +178,14 @@ def upload_file(local_path: str, gcs_path: str) -> None:
     Args:
         local_path: Path of the file to upload
         gcs_path: Full GCS path (gs://bucket/path/to/file)
+
+    Raises:
+        ProcessingError: UPLOAD_ERROR if the upload to GCS fails.
     """
-    _blob(gcs_path).upload_from_filename(
-        local_path, content_type=_content_type(gcs_path)
-    )
+    try:
+        _blob(gcs_path).upload_from_filename(
+            local_path, content_type=_content_type(gcs_path)
+        )
+    except Exception as e:
+        _raise_if_upload_failed(e)
+        raise

@@ -1,8 +1,9 @@
-"""Unit tests for exporter.storage signed-download URL generation."""
+"""Unit tests for exporter.storage."""
 
 from unittest.mock import patch
 
-from exporter.storage import generate_signed_download
+from exporter.storage import UPLOAD_CHUNK_BYTES, _blob, generate_signed_download
+from google.cloud.storage import Bucket
 
 
 class TestGenerateSignedDownload:
@@ -44,3 +45,20 @@ class TestGenerateSignedDownload:
         assert kwargs["response_disposition"] == (
             'attachment; filename="My_Export.zip"'
         )
+
+
+class TestBlob:
+    """Upload chunks are small enough to keep upload memory bounded (#608)."""
+
+    @patch("exporter.storage.gcs_storage.Client")
+    def test_blob_uses_upload_chunk_size(self, mock_client):
+        mock_client.return_value.bucket.side_effect = lambda name: Bucket(
+            client=None, name=name
+        )
+
+        blob = _blob("gs://exports/abc/export.tif")
+
+        assert blob.bucket.name == "exports"
+        assert blob.name == "abc/export.tif"
+        assert blob.chunk_size == UPLOAD_CHUNK_BYTES
+        assert UPLOAD_CHUNK_BYTES % (256 * 1024) == 0

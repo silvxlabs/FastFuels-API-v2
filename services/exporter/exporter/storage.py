@@ -92,10 +92,17 @@ def delete_export_files(export_id: str) -> None:
         logger.warning(f"Failed to delete export files at {path}: {e}")
 
 
+# Resumable uploads hold each chunk in memory: up to two for a streamed write.
+# The library defaults are 40 MiB (streamed) and 100 MiB (files over 8 MiB).
+# GCS needs a multiple of 256 KiB.
+UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+
+
 def _blob(gcs_path: str) -> gcs_storage.Blob:
     """Return the GCS blob for a gs://bucket/path URI."""
     bucket_name, blob_path = gcs_path.removeprefix("gs://").split("/", 1)
-    return gcs_storage.Client().bucket(bucket_name).blob(blob_path)
+    bucket = gcs_storage.Client().bucket(bucket_name)
+    return bucket.blob(blob_path, chunk_size=UPLOAD_CHUNK_BYTES)
 
 
 def _content_type(gcs_path: str) -> str:

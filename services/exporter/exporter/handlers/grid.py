@@ -258,23 +258,21 @@ def export_zarr(
             ds.to_zarr(zarr_dir, zarr_format=3)
 
             progress("Uploading...", 85)
-            # Same entries as shutil.make_archive. The chunks are already
-            # zstd-compressed, so they are stored; only the JSON is deflated.
+            # Same entries as shutil.make_archive. A streamed zip puts each
+            # entry's size after its data, and front-to-back readers (Java's
+            # ZipInputStream) cannot find the end of a stored entry. So every
+            # entry is deflated, at level 1 because zstd already compressed
+            # the chunks.
             with (
                 open_upload(gcs_path) as f,
-                zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as zf,
+                zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf,
             ):
                 zf.write(zarr_dir, "export.zarr")
                 for root, dirs, files in os.walk(zarr_dir):
                     dirs.sort()
                     for name in [*dirs, *sorted(files)]:
                         path = os.path.join(root, name)
-                        stored = os.path.isfile(path) and not name.endswith(".json")
-                        zf.write(
-                            path,
-                            os.path.relpath(path, tmp_dir),
-                            compress_type=zipfile.ZIP_STORED if stored else None,
-                        )
+                        zf.write(path, os.path.relpath(path, tmp_dir))
     except ProcessingError:
         raise
     except Exception as e:

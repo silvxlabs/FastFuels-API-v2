@@ -74,22 +74,21 @@ class TestExportZarrUnit:
 
     @MOCK_UPLOAD
     @patch("exporter.handlers.grid.load_grid_zarr")
-    def test_zip_stores_chunks_and_deflates_metadata(self, mock_load, _mock_upload):
-        """Chunks are already zstd-compressed, so the zip stores them as-is."""
+    def test_no_stored_entry_has_a_data_descriptor(self, mock_load, _mock_upload):
+        """Front-to-back readers cannot find the end of a stored entry whose
+        size follows its data, so every file in the streamed zip is deflated."""
         mock_load.return_value = make_test_dataset()
 
         gcs_path = export_zarr({"id": "test-export"}, {"grid_id": "g"}, noop_progress)
 
         with zipfile.ZipFile(io.BytesIO(UPLOADS[gcs_path])) as zf:
-            infos = {i.filename: i for i in zf.infolist()}
-        assert next(iter(infos)) == "export.zarr/"
-        files = [n for n in infos if not n.endswith("/")]
-        assert "export.zarr/zarr.json" in files
-        for name in files:
-            expected = (
-                zipfile.ZIP_DEFLATED if name.endswith(".json") else zipfile.ZIP_STORED
-            )
-            assert infos[name].compress_type == expected, name
+            infos = zf.infolist()
+        assert infos[0].filename == "export.zarr/"
+        assert "export.zarr/zarr.json" in [i.filename for i in infos]
+        with_descriptor = [i for i in infos if i.flag_bits & 0x08]
+        assert with_descriptor
+        for info in with_descriptor:
+            assert info.compress_type == zipfile.ZIP_DEFLATED, info.filename
 
     @MOCK_UPLOAD
     @patch("exporter.handlers.grid.load_grid_zarr")

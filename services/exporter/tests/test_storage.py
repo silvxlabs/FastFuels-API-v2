@@ -1,9 +1,21 @@
 """Unit tests for exporter.storage."""
 
+import io
 from unittest.mock import patch
 
-from exporter.storage import UPLOAD_CHUNK_BYTES, _blob, generate_signed_download
+import pytest
+from exporter.storage import (
+    UPLOAD_CHUNK_BYTES,
+    _blob,
+    generate_signed_download,
+    open_upload,
+    upload_file,
+)
 from google.cloud.storage import Bucket
+
+from tests.fake_gcs import CONTENT_TYPES, UPLOADS, FakeBlob
+
+MOCK_UPLOAD = patch("exporter.storage._blob", side_effect=FakeBlob)
 
 
 class TestGenerateSignedDownload:
@@ -62,3 +74,39 @@ class TestBlob:
         assert blob.name == "abc/export.tif"
         assert blob.chunk_size == UPLOAD_CHUNK_BYTES
         assert UPLOAD_CHUNK_BYTES % (256 * 1024) == 0
+
+
+class TestUploads:
+    """Both upload paths set the content type, and a stream may not flush."""
+
+    @pytest.mark.parametrize(
+        "name, content_type",
+        [
+            ("export.tif", "image/tiff"),
+            ("export.zip", "application/zip"),
+            ("export.csv", "text/csv"),
+            ("export.unknownext", "application/octet-stream"),
+        ],
+    )
+    @MOCK_UPLOAD
+    def test_content_type(self, _mock_blob, tmp_path, name, content_type):
+        streamed, uploaded = f"gs://b/s/{name}", f"gs://b/f/{name}"
+        with open_upload(streamed) as f:
+            f.write(b"x")
+        local = tmp_path / name
+        local.write_bytes(b"x")
+        upload_file(str(local), uploaded)
+
+        assert CONTENT_TYPES == {streamed: content_type, uploaded: content_type}
+
+    @MOCK_UPLOAD
+    def test_stream_ignores_flush(self, _mock_blob):
+        """zipfile and TextIOWrapper flush; the real BlobWriter raises on that
+        unless it was opened with ignore_flush=True."""
+        with open_upload("gs://b/e/export.csv") as f:
+            text = io.TextIOWrapper(f, encoding="utf-8")
+            text.write("a,b\n")
+            text.flush()
+            text.detach()
+
+        assert UPLOADS["gs://b/e/export.csv"] == b"a,b\n"

@@ -490,6 +490,36 @@ class TestGeotiffLayout:
             assert "PREDICTOR" not in structure
             np.testing.assert_array_equal(r.read(1), data)
 
+    @pytest.mark.parametrize(
+        "dtypes, nodatas, shared",
+        [
+            ((np.int16, np.uint8), (32767, 255), -9999),
+            ((np.int32, np.float32), (2147483647, np.nan), np.nan),
+        ],
+    )
+    def test_multi_tile_mixed_nodata_grid(self, tmp_path, dtypes, nodatas, shared):
+        """Bands with different nodata take the stacked path; it tiles exactly too."""
+        rng = np.random.default_rng(0)
+        shape = (600, 1100)
+        bands = {
+            name: (rng.random(shape) * 200).astype(dtype)
+            for name, dtype in zip(("a", "b"), dtypes)
+        }
+        for i, (name, nd) in enumerate(zip(bands, nodatas)):
+            bands[name][i::7, ::5] = nd
+        ds = make_test_dataset(
+            bands=bands, shape=shape, nodatas=dict(zip(bands, nodatas))
+        )
+        with self._export_local(ds, tmp_path, chunk_shape=(250, 300)) as r:
+            assert r.block_shapes == [(512, 512), (512, 512)]
+            assert r.descriptions == ("a", "b")
+            np.testing.assert_array_equal(r.nodata, shared)
+            for i, (name, nd) in enumerate(zip(bands, nodatas), start=1):
+                src = bands[name]
+                is_nodata = np.isnan(src) if np.isnan(nd) else src == nd
+                expected = np.where(is_nodata, shared, src.astype(r.dtypes[i - 1]))
+                np.testing.assert_array_equal(r.read(i), expected)
+
 
 GEOTIFF_PEAK_RSS_SCRIPT = textwrap.dedent(
     """

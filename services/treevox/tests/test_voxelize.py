@@ -751,6 +751,66 @@ class TestBuildChunkCache:
             assert entry.foliage_sav > 0
             assert entry.crown_base_height >= 0
 
+    def test_bins_in_first_appearance_order_with_first_tree_and_size(self, monkeypatch):
+        """Bins are built in first-appearance order, not key order, so the
+        seeded rng gives the same draws to the same bins."""
+        from types import SimpleNamespace
+
+        seen = []
+
+        def spy_build_tree(row, source_config, jenkins_species_group=None):
+            seen.append(row["x"])
+            return SimpleNamespace(
+                crown_base_height=1.0,
+                foliage_sav=1.0,
+                specific_leaf_area=1.0,
+                species_code=131,
+            )
+
+        sizes = []
+
+        def spy_arrays_to_cache(nonzero, frequency, **kw):
+            sizes.append(frequency)
+            return 1
+
+        canopy = np.ones((2, 3, 3))
+        monkeypatch.setattr(voxelize, "build_tree", spy_build_tree)
+        monkeypatch.setattr(voxelize, "calculate_arrays_to_cache", spy_arrays_to_cache)
+        monkeypatch.setattr(
+            voxelize, "discretize_crown_profile", lambda *a, **kw: canopy.copy()
+        )
+        monkeypatch.setattr(
+            voxelize,
+            "compute_crown_probability_field",
+            lambda m, **kw: (m, int(np.count_nonzero(m))),
+        )
+        monkeypatch.setattr(
+            voxelize, "sample_occupancy", lambda m, field, n, **kw: m.copy()
+        )
+
+        class FakeVT:
+            def __init__(self, tree, mask, hr, vr):
+                self.mask = mask
+
+            def distribute_biomass(self):
+                return self.mask * 1.0
+
+        monkeypatch.setattr(voxelize, "VoxelizedTree", FakeVT)
+
+        df = pd.DataFrame(
+            {
+                "x": [10.0, 11.0, 12.0, 13.0, 14.0, 15.0],
+                "_cache_key": [5, 2, 5, 9, 2, 5],
+            }
+        )
+        cache = voxelize.build_chunk_cache(
+            df, 1.0, 1.0, base_source_config(), np.random.default_rng(0)
+        )
+
+        assert list(cache) == [5, 2, 9]
+        assert seen == [10.0, 11.0, 13.0]
+        assert sizes == [3, 2, 1]
+
     def test_biomass_column_flows_to_tree_crown_fuel_load(self, monkeypatch):
         """Inventory foliage column flows to Tree's crown_fuel_load.
 

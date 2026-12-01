@@ -636,8 +636,11 @@ def build_chunk_cache(
         return cache
     biomass_component = biomass_component_to_distribute(source_config)
 
-    for cache_key, group in trees_in_chunk.groupby("_cache_key", sort=False):
-        first_row = group.iloc[0]
+    # Bins in first-appearance order, so the rng draws land on the same bins.
+    first_rows = trees_in_chunk.drop_duplicates("_cache_key").to_dict("records")
+    bin_sizes = trees_in_chunk["_cache_key"].value_counts()
+    for first_row in first_rows:
+        cache_key = first_row["_cache_key"]
         try:
             tree = build_tree(first_row, source_config)
             canopy_mask = discretize_crown_profile(tree, hr, vr)
@@ -656,7 +659,7 @@ def build_chunk_cache(
         except Exception:
             # Degenerate tree (e.g. allometric failure) — skip entry, like v1.
             continue
-        num_to_cache = calculate_arrays_to_cache(nonzero, len(group))
+        num_to_cache = calculate_arrays_to_cache(nonzero, int(bin_sizes[cache_key]))
         arrays: list[np.ndarray] = []
         for _ in range(num_to_cache):
             seed = int(rng.integers(1, 2**31 - 1))
@@ -1193,7 +1196,7 @@ def voxelize_chunk(
             entry.specific_leaf_area,
         )
 
-    for _, row in trees_in_chunk.iterrows():
+    for row in trees_in_chunk.to_dict("records"):
         tree_id = int(row["tree_id"])
         footprint = measured.get(tree_id) if measured else None
         drawn = (

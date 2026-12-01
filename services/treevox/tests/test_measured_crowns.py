@@ -878,6 +878,107 @@ class TestChunking:
         assert layout.dims["nz"] == 22
 
 
+class TestSingleChunkInProcess:
+    """A one-chunk job runs in the handler process and matches the Pool (#834)."""
+
+    def _start(self, tmp_path, monkeypatch, df, footprints, source, name):
+        monkeypatch.setattr(handler.voxelize, "CHUNK_SIZE_HORIZONTAL", 500)
+        grid = _grid(source)
+        max_top = max(np.nanmax(f.top) for f in footprints.values())
+        layout = handler._plan_grid_layout(
+            grid, _domain(), df, min_top=max_top, footprints=footprints
+        )
+        assert len(layout.chunk_locations) == 1
+        path = str(tmp_path / name)
+        storage.init_store(
+            path,
+            x_coords=layout.dims["x_coords"],
+            y_coords=layout.dims["y_coords"],
+            z_coords=layout.dims["z_coords"],
+            hr=layout.dims["hr"],
+            vr=layout.dims["vr"],
+            crs=layout.dims["crs"],
+            z_origin=layout.dims["z_origin"],
+            requested_keys=layout.requested_keys,
+            chunk_shape=layout.chunk_shape,
+        )
+        return layout, path, handler._prepare_tree_chunks(df, layout, grid["source"])
+
+    @pytest.mark.parametrize("profile", ["dual_ellipsoid", "purves"])
+    def test_matches_the_pool_with_measured_crowns(
+        self, tmp_path, monkeypatch, profile
+    ):
+        import multiprocessing
+
+        # Trees 1 and 2 have measured crowns; trees 3 and 4 are parametric.
+        df = _trees(
+            _row(1, x=10.5, y=10.5, height=19.0),
+            _row(2, x=30.5, y=30.5, height=21.0),
+            _row(3, x=10.5, y=30.5, height=17.0),
+            _row(4, x=30.5, y=10.5, height=18.0),
+        )
+        footprints = {
+            1: _disc(
+                10.5,
+                10.5,
+                3.0,
+                top=lambda x, y: 19.0 - 0.3 * np.hypot(x - 10.5, y - 10.5),
+            ),
+            2: _disc(30.5, 30.5, 4.0, top=21.0),
+        }
+        source = _source(profile)
+        before_df = df.copy(deep=True)
+        before_footprints = {
+            k: (f.mask.copy(), f.top.copy()) for k, f in footprints.items()
+        }
+
+        layout, path, prepared = self._start(
+            tmp_path, monkeypatch, df, footprints, source, "inproc"
+        )
+        stats = handler._run_voxelization_batches(
+            prepared,
+            layout,
+            source,
+            "g-measured",
+            path,
+            lambda *a, **k: None,
+            footprints,
+        )
+        in_process = xr.open_zarr(path, consolidated=True).load()
+        assert stats.crown_geometry_counts["measured"] == 2
+        pd.testing.assert_frame_equal(df, before_df)
+        for k, f in footprints.items():
+            np.testing.assert_array_equal(f.mask, before_footprints[k][0])
+            np.testing.assert_array_equal(f.top, before_footprints[k][1])
+
+        layout, path, prepared = self._start(
+            tmp_path, monkeypatch, df, footprints, source, "pool"
+        )
+        chunk_indices = prepared.groupby(["row_chunk", "col_chunk"], sort=False).indices
+        with multiprocessing.get_context("spawn").Pool(processes=1) as pool:
+            pooled_stats = handler._process_batch(
+                pool,
+                layout.chunk_locations,
+                1,
+                1,
+                prepared,
+                chunk_indices,
+                layout,
+                source,
+                "g-measured",
+                path,
+                footprints,
+            )
+        pooled = xr.open_zarr(path, consolidated=True).load()
+
+        assert pooled_stats["crown_geometry_counts"] == stats.crown_geometry_counts
+        for key in BANDS:
+            a, b = in_process[key].values, pooled[key].values
+            assert a.dtype == b.dtype and a.shape == b.shape, key
+            assert np.array_equal(a, b), key
+        assert in_process["volume_fraction"].values.any()
+
+
 class TestVoxelizeInventoryWithCrownFeature:
     def test_job_reports_counts_on_the_grid(self, tmp_path, monkeypatch, caplog):
         df = _trees(_row(1), _row(2, x=8.0, y=8.0), _row(3, x=31.0, y=31.0))

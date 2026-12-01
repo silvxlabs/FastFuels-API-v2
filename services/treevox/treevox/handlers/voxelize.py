@@ -16,6 +16,7 @@ independently of multiprocessing and GCS I/O.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import multiprocessing
@@ -578,6 +579,13 @@ def _build_payloads(
     return payloads
 
 
+class _InProcessPool:
+    """Stands in for a Pool on one-chunk jobs: `map` runs in this process."""
+
+    def map(self, fn, items):
+        return [fn(item) for item in items]
+
+
 def _process_batch(
     pool,
     batch: list[tuple[int, int]],
@@ -714,6 +722,8 @@ def _run_voxelization_batches(
 ) -> BatchStats:
     """Create one persistent Pool and drive every batch through `_process_batch`.
 
+    A one-chunk job skips the Pool and runs its chunk in this process.
+
     `chunk_indices` is precomputed once via `groupby(...).indices` so each
     chunk lookup in `_build_payloads` is O(k) instead of allocating a
     full-length boolean mask per chunk per batch.
@@ -723,9 +733,11 @@ def _run_voxelization_batches(
     """
     chunk_indices = df.groupby(["row_chunk", "col_chunk"], sort=False).indices
 
-    num_workers = _pick_worker_count()
-    batch_size = max(1, num_workers)
     total_chunks = len(layout.chunk_locations)
+    # One chunk gains nothing from a pool: spawn start-up and pickling only add cost.
+    in_process = total_chunks == 1
+    num_workers = 1 if in_process else _pick_worker_count()
+    batch_size = max(1, num_workers)
     batches = voxelize.chunk_batches(layout.chunk_locations, batch_size)
     num_batches = max(1, len(batches))
     ctx = multiprocessing.get_context("spawn")
@@ -740,7 +752,12 @@ def _run_voxelization_batches(
 
     # One Pool for all batches — per-batch spawning would re-import
     # fastfuels_core N times and dominate wall time.
-    with ctx.Pool(processes=num_workers) as pool:
+    pool_context = (
+        contextlib.nullcontext(_InProcessPool())
+        if in_process
+        else ctx.Pool(processes=num_workers)
+    )
+    with pool_context as pool:
         for i, batch in enumerate(batches):
             logger.info(
                 f"Starting batch {i + 1}/{num_batches} with {len(batch)} chunks",

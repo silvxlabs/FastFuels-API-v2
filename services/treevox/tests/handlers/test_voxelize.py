@@ -9,6 +9,8 @@ wire together correctly with all I/O + mp mocked out.
 
 from __future__ import annotations
 
+import copy
+import logging
 import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -641,9 +643,12 @@ class TestVoxelizeInventoryFlow:
         mock_read.return_value = ds
         mock_merge.return_value = ds
 
-        with patch(
-            "treevox.handlers.voxelize.multiprocessing.get_context"
-        ) as mock_get_ctx:
+        with (
+            patch("treevox.handlers.voxelize.voxelize.CHUNK_SIZE_HORIZONTAL", 20),
+            patch(
+                "treevox.handlers.voxelize.multiprocessing.get_context"
+            ) as mock_get_ctx,
+        ):
             fake_pool = MagicMock()
             fake_pool.__enter__.return_value = fake_pool
             fake_pool.__exit__.return_value = False
@@ -762,9 +767,12 @@ class TestVoxelizeInventoryFlow:
             }
         )
 
-        with patch(
-            "treevox.handlers.voxelize.multiprocessing.get_context"
-        ) as mock_get_ctx:
+        with (
+            patch("treevox.handlers.voxelize.voxelize.CHUNK_SIZE_HORIZONTAL", 20),
+            patch(
+                "treevox.handlers.voxelize.multiprocessing.get_context"
+            ) as mock_get_ctx,
+        ):
             fake_pool = MagicMock()
             fake_pool.__enter__.return_value = fake_pool
             fake_pool.__exit__.return_value = False
@@ -1339,3 +1347,243 @@ class TestMaxBulkDensity:
             + ds["bulk_density.foliage.dead"].values
         )
         assert total.max() == pytest.approx(2.0)
+
+
+# One-chunk jobs run in the handler process instead of a Pool (#834).
+
+SINGLE_CHUNK_BANDS = [
+    "volume_fraction",
+    "bulk_density.foliage.live",
+    "leaf_area_density",
+    "savr.foliage",
+    "fuel_moisture.live",
+    "spcd",
+    "tree_id",
+]
+
+
+def _stand(n=27, size=40.0, seed=3):
+    rng = np.random.default_rng(seed)
+    return pd.DataFrame(
+        {
+            "x": rng.uniform(1.0, size - 1.0, n),
+            "y": rng.uniform(1.0, size - 1.0, n),
+            "fia_species_code": rng.choice([122, 131], n),
+            "fia_status_code": np.ones(n, dtype=int),
+            "dbh": rng.uniform(15.0, 45.0, n),
+            "height": rng.uniform(8.0, 22.0, n),
+            "crown_base_height": rng.uniform(2.0, 6.0, n),
+            "tree_id": np.arange(1, n + 1, dtype="int32"),
+        }
+    )
+
+
+def _start_single_chunk_job(tmp_path, df, source, size=40.0, **layout_kwargs):
+    """Plan and init a local zarr store; return what a batch run needs."""
+    from treevox import storage
+
+    domain = SimpleNamespace(
+        total_bounds=np.array([0.0, 0.0, size, size]), crs="EPSG:32610"
+    )
+    grid = {
+        "id": "g-834",
+        "source": source,
+        "bands": [{"key": k} for k in SINGLE_CHUNK_BANDS],
+    }
+    layout = handler._plan_grid_layout(grid, domain, df, **layout_kwargs)
+    assert len(layout.chunk_locations) == 1
+    path = str(tmp_path / "grid.zarr")
+    storage.init_store(
+        path,
+        x_coords=layout.dims["x_coords"],
+        y_coords=layout.dims["y_coords"],
+        z_coords=layout.dims["z_coords"],
+        hr=layout.dims["hr"],
+        vr=layout.dims["vr"],
+        crs=layout.dims["crs"],
+        z_origin=layout.dims["z_origin"],
+        requested_keys=layout.requested_keys,
+        chunk_shape=layout.chunk_shape,
+    )
+    prepared = handler._prepare_tree_chunks(df, layout, source)
+    return layout, path, prepared
+
+
+def _read_store(path):
+    return xr.open_zarr(path, consolidated=True).load()
+
+
+class TestSingleChunkInProcess:
+    def _both_paths(self, tmp_path, df, source, footprints=None, **layout_kwargs):
+        """Run one chunk in-process, then through a real spawn Pool."""
+        import multiprocessing
+
+        before_df = df.copy(deep=True)
+        before_source = copy.deepcopy(source)
+
+        layout, path, prepared = _start_single_chunk_job(
+            tmp_path / "inproc", df, source, footprints=footprints, **layout_kwargs
+        )
+        handler._run_voxelization_batches(
+            prepared,
+            layout,
+            source,
+            "g-834",
+            path,
+            lambda *a, **k: None,
+            footprints,
+        )
+        in_process = _read_store(path)
+        # The handler's own data survives the in-process run untouched.
+        pd.testing.assert_frame_equal(df, before_df)
+        assert source == before_source
+
+        layout, path, prepared = _start_single_chunk_job(
+            tmp_path / "pool", df, source, footprints=footprints, **layout_kwargs
+        )
+        chunk_indices = prepared.groupby(["row_chunk", "col_chunk"], sort=False).indices
+        with multiprocessing.get_context("spawn").Pool(processes=1) as pool:
+            handler._process_batch(
+                pool,
+                layout.chunk_locations,
+                1,
+                1,
+                prepared,
+                chunk_indices,
+                layout,
+                source,
+                "g-834",
+                path,
+                footprints,
+            )
+        return in_process, _read_store(path)
+
+    def _assert_identical(self, a, b):
+        for key in SINGLE_CHUNK_BANDS:
+            x, y = a[key].values, b[key].values
+            assert x.dtype == y.dtype and x.shape == y.shape, key
+            assert np.array_equal(x, y), key
+        assert a["volume_fraction"].values.any()
+
+    @pytest.mark.parametrize("hr", [1.0, 2.0])
+    def test_matches_the_pool_for_an_allometry_grid(self, tmp_path, hr):
+        source = _base_grid()["source"]
+        source["resolution"] = (hr, hr, 1.0)
+        in_process, pooled = self._both_paths(tmp_path, _stand(), source)
+        self._assert_identical(in_process, pooled)
+
+    def _job_with_a_stub_layout(self, chunk_locations):
+        df = pd.DataFrame({"row_chunk": [0], "col_chunk": [0]})
+        layout = SimpleNamespace(chunk_locations=chunk_locations)
+        stats = {
+            "read_time": 0.0,
+            "process_time": 0.0,
+            "write_time": 0.0,
+            "num_trees": 0,
+            "empty_chunks": 0,
+            "num_chunks": 1,
+        }
+        return df, layout, stats
+
+    def test_one_chunk_creates_no_pool(self):
+        df, layout, stats = self._job_with_a_stub_layout([(0, 0)])
+        seen = []
+        with (
+            patch.object(handler.multiprocessing, "get_context") as get_context,
+            patch.object(
+                handler,
+                "_process_batch",
+                side_effect=lambda pool, *a, **k: seen.append(pool) or stats,
+            ),
+        ):
+            handler._run_voxelization_batches(
+                df, layout, {}, "g1", "p", lambda *a, **k: None
+            )
+        get_context.return_value.Pool.assert_not_called()
+        assert len(seen) == 1 and isinstance(seen[0], handler._InProcessPool)
+
+    def test_several_chunks_still_create_a_pool(self):
+        df, layout, stats = self._job_with_a_stub_layout([(0, 0), (0, 1), (1, 0)])
+        with (
+            patch.object(handler.multiprocessing, "get_context") as get_context,
+            patch.object(handler, "_process_batch", return_value=stats) as process,
+        ):
+            pool = get_context.return_value.Pool.return_value
+            handler._run_voxelization_batches(
+                df, layout, {}, "g1", "p", lambda *a, **k: None
+            )
+        get_context.return_value.Pool.assert_called_once()
+        assert process.call_args.args[0] is pool.__enter__.return_value
+
+    def test_log_line_keeps_its_shape(self, caplog, monkeypatch):
+        df, layout, stats = self._job_with_a_stub_layout([(0, 0)])
+        monkeypatch.setattr(handler, "_process_batch", lambda *a, **k: stats)
+        # treevox.main stops the package logger propagating to caplog's handler.
+        monkeypatch.setattr(logging.getLogger("treevox"), "propagate", True)
+        with caplog.at_level("INFO", logger=handler.logger.name):
+            handler._run_voxelization_batches(
+                df, layout, {}, "g1", "p", lambda *a, **k: None
+            )
+        assert (
+            "Processing 1 chunks in 1 batches with 1 parallel workers (batch_size=1)"
+            in caplog.text
+        )
+
+    def _run_flow(self, mock_read, bands=None):
+        mock_read.return_value = xr.Dataset(
+            {
+                (bands or [{"key": "volume_fraction"}])[0]["key"]: (
+                    ("z", "y", "x"),
+                    np.zeros((5, 100, 100), dtype="float32"),
+                )
+            }
+        )
+        return voxelize_inventory(
+            _base_grid(bands=bands), _fake_domain(), lambda *a, **k: None
+        )
+
+    @patch("treevox.handlers.voxelize.storage.consolidate_metadata")
+    @patch("treevox.handlers.voxelize.storage.write_union")
+    @patch("treevox.handlers.voxelize.storage.masked_merge")
+    @patch("treevox.handlers.voxelize.storage.read_union")
+    @patch("treevox.handlers.voxelize.storage.init_store")
+    @patch("treevox.handlers.voxelize.read_inventory")
+    def test_worker_error_is_voxelization_failed(
+        self, mock_read_inv, mock_init, mock_read, *_
+    ):
+        mock_read_inv.return_value = _sample_df(height=5.0)
+        with (
+            patch.object(handler.multiprocessing, "get_context") as get_context,
+            patch(
+                "treevox._worker.build_chunk_cache", side_effect=RuntimeError("boom")
+            ),
+            pytest.raises(ProcessingError) as exc,
+        ):
+            self._run_flow(mock_read)
+        get_context.return_value.Pool.assert_not_called()
+        assert exc.value.code == "VOXELIZATION_FAILED"
+        assert "RuntimeError: boom" in exc.value.traceback
+
+    @patch("treevox.handlers.voxelize.storage.consolidate_metadata")
+    @patch("treevox.handlers.voxelize.storage.write_union")
+    @patch("treevox.handlers.voxelize.storage.masked_merge")
+    @patch("treevox.handlers.voxelize.storage.read_union")
+    @patch("treevox.handlers.voxelize.storage.init_store")
+    @patch("treevox.handlers.voxelize.read_inventory")
+    def test_not_implemented_component_keeps_its_code(
+        self, mock_read_inv, mock_init, mock_read, *_
+    ):
+        mock_read_inv.return_value = _sample_df(height=5.0)
+        bands = [{"key": "bulk_density.fine.live"}]
+        with (
+            patch.object(handler.multiprocessing, "get_context") as get_context,
+            patch(
+                "treevox._worker.build_chunk_cache",
+                side_effect=NotImplementedError("fine biomass"),
+            ),
+            pytest.raises(ProcessingError) as exc,
+        ):
+            self._run_flow(mock_read, bands)
+        get_context.return_value.Pool.assert_not_called()
+        assert exc.value.code == "BIOMASS_COMPONENT_NOT_IMPLEMENTED"
+        assert "fine biomass" in exc.value.message

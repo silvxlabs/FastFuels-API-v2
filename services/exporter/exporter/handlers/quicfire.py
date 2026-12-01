@@ -349,8 +349,8 @@ def _write_domain_geojson(path: Path, domain_id: str) -> None:
 def _open_upload(export: dict) -> Iterator[tuple[str, BinaryIO]]:
     """Open a streaming writer for the export zip in GCS.
 
-    An exception inside the block cancels the upload, so no partial object
-    is left behind.
+    An exception inside the block leaves the upload unfinished, so no object
+    is created.
     """
     export_id = export["id"]
     filename = sanitize_filename(export.get("name", ""), ".zip")

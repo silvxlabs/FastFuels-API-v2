@@ -21,6 +21,7 @@ from lib.threedep import (
     S3_BASE,
     TNM_1M_DATASET,
     LidarIndexError,
+    S1mListingError,
     TnmSearchError,
     discover_lidar_project_tiles,
     discover_s1m_tiles,
@@ -155,6 +156,23 @@ class TestDiscoverS1mTiles:
         assert dates == []
 
     @patch("s3fs.S3FileSystem")
+    def test_listing_failure_raises(self, mock_fs_class):
+        """An S3 outage is not "no tiles": it must not fall through to empty."""
+        mock_fs = MagicMock()
+        mock_fs_class.return_value = mock_fs
+        mock_fs.ls.side_effect = OSError("503 SlowDown")
+        with pytest.raises(S1mListingError):
+            discover_s1m_tiles(self._make_roi())
+
+    @patch("s3fs.S3FileSystem")
+    def test_listing_is_bounded(self, mock_fs_class):
+        mock_fs_class.return_value.ls.return_value = []
+        discover_s1m_tiles(self._make_roi())
+        config = mock_fs_class.call_args.kwargs["config_kwargs"]
+        assert config["connect_timeout"] and config["read_timeout"]
+        assert config["retries"]["max_attempts"] == 2
+
+    @patch("s3fs.S3FileSystem")
     def test_deduplicates_acquisition_dates(self, mock_fs_class):
         """Duplicate acquisition dates across tiles should be deduplicated."""
         mock_fs = MagicMock()
@@ -283,7 +301,7 @@ class TestDiscoverLidarProjectTiles:
         assert urls == []
         assert dates == []
 
-    @patch("lib.threedep.time.sleep")
+    @patch("lib.http_retry.time.sleep")
     @patch("lib.threedep.requests.get")
     def test_retries_timeouts_and_5xx(self, mock_get, mock_sleep):
         mock_get.side_effect = [
@@ -300,7 +318,7 @@ class TestDiscoverLidarProjectTiles:
         assert mock_get.call_count == 3
         assert mock_sleep.call_count == 2
 
-    @patch("lib.threedep.time.sleep")
+    @patch("lib.http_retry.time.sleep")
     @patch("lib.threedep.requests.get")
     def test_raises_after_attempts_exhausted(self, mock_get, mock_sleep):
         mock_get.side_effect = requests.Timeout("read timed out")
@@ -421,3 +439,22 @@ class TestLidarCoverageFraction:
         )
         with pytest.raises(LidarIndexError):
             lidar_coverage_fraction(self._roi())
+
+    @patch("lib.http_retry.time.sleep")
+    @patch("lib.threedep.requests.get")
+    def test_retries_5xx_when_asked(self, mock_get, mock_sleep):
+        mock_get.side_effect = [
+            _tnm_response(status_code=503),
+            _tnm_response(self._work_units((710000, 5180000, 730000, 5200000))),
+        ]
+        assert lidar_coverage_fraction(self._roi(), attempts=2) == 1.0
+        assert mock_get.call_count == 2
+        mock_sleep.assert_called_once()
+
+    @patch("lib.threedep.requests.get")
+    def test_400_not_retried(self, mock_get):
+        """USGS's "400 Failed to execute query" (2026-12-01) is not transient."""
+        mock_get.return_value = _tnm_response(status_code=400)
+        with pytest.raises(LidarIndexError):
+            lidar_coverage_fraction(self._roi(), attempts=2)
+        assert mock_get.call_count == 1

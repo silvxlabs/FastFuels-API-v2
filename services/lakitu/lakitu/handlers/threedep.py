@@ -157,6 +157,7 @@ def _resolve(domain_gdf: gpd.GeoDataFrame, source: dict) -> EptSelection:
             ),
             suggestion="Retry the request in a few minutes.",
             traceback=str(e),
+            retryable=True,
         ) from e
     except (DatasetNotFoundError, DatasetOutsideDomainError) as e:
         # The API validates the pin at create time, so reaching here means the

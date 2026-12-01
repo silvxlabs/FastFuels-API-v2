@@ -719,6 +719,7 @@ class TestHandleGdam:
                     dict(_INVENTORY), dict(_SOURCE), mock_domain_gdf, _noop_progress
                 )
         assert exc.value.code == "GDAM_REQUEST_FAILED"
+        assert exc.value.retryable is True
         assert mock_post.call_count == gdam.config.GDAM_MAX_ATTEMPTS
 
     @pytest.mark.parametrize("status", [422, 500])
@@ -803,6 +804,7 @@ class TestHandleGdam:
                     dict(_INVENTORY), dict(_SOURCE), mock_domain_gdf, _noop_progress
                 )
         assert exc.value.code == "GDAM_REQUEST_REJECTED"
+        assert exc.value.retryable is False
         assert "1 tree(s) outside the conterminous US" in exc.value.message
         assert "conterminous United States" in exc.value.suggestion
         assert mock_post.call_count == 1

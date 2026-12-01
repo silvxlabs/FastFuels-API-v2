@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from shapely.geometry import box
 
 from lib.landfire.lfps import (
@@ -23,6 +24,7 @@ from lib.landfire.lfps import (
     LfpsJob,
     LfpsJobFailedError,
     LfpsProduct,
+    LfpsUnavailableError,
     covers_annual,
     covers_seasonal,
     download,
@@ -174,6 +176,48 @@ class TestListProducts:
 
         assert products[0].season is None
         assert products[0].season_year is None
+
+    @patch("lib.http_retry.time.sleep")
+    def test_failed_refresh_without_cache_raises_unavailable(self, mock_sleep):
+        with patch("lib.landfire.lfps._products", None):
+            with patch(
+                "lib.landfire.lfps.requests.get",
+                side_effect=requests.Timeout("read timed out"),
+            ) as mock_get:
+                with pytest.raises(LfpsUnavailableError):
+                    list_products()
+
+        assert mock_get.call_count == 2  # one retry
+
+    @patch("lib.http_retry.time.sleep")
+    def test_failed_refresh_keeps_the_cached_copy(self, mock_sleep):
+        cached = [_make_product("OLD")]
+        expired = datetime.now(UTC) - timedelta(seconds=LFPS_PRODUCTS_TTL_SECONDS + 1)
+        with patch("lib.landfire.lfps._products", cached):
+            with patch("lib.landfire.lfps._products_fetched_on", expired):
+                with patch(
+                    "lib.landfire.lfps.requests.get",
+                    side_effect=requests.ConnectionError("refused"),
+                ):
+                    result = list_products()
+
+        assert result == cached
+
+    def test_unreadable_response_keeps_the_cached_copy(self):
+        """A half-parsed list must not replace a good cached copy."""
+        cached = [_make_product("OLD")]
+        body = make_products_response(["NEW"])
+        del body["products"][0]["geoAreas"]
+        with patch("lib.landfire.lfps._products", cached):
+            with patch("lib.landfire.lfps._products_fetched_on", None):
+                with patch(
+                    "lib.landfire.lfps.requests.get",
+                    return_value=mock_response(body),
+                ):
+                    result = list_products()
+                    assert list_products() is cached
+
+        assert result == cached
 
 
 class TestSubmitJob:
@@ -329,6 +373,43 @@ class TestDownload:
         mock_get.assert_called_once()
         assert mock_get.call_args[0][0] == "https://lfps.usgs.gov/.../job-123.zip"
         assert content == b"PK\x03\x04zip-bytes"
+
+
+class TestJobCallsUnavailable:
+    """Job calls retry, then raise LfpsUnavailableError for the worker."""
+
+    @patch("lib.http_retry.time.sleep")
+    def test_poll_retries_then_succeeds(self, mock_sleep):
+        body = {"jobId": "job-123", "status": "Executing", "messages": []}
+        with patch(
+            "lib.landfire.lfps.requests.get",
+            side_effect=[requests.ConnectionError("reset"), mock_response(body)],
+        ) as mock_get:
+            job = poll_status("job-123")
+
+        assert job.status == "Executing"
+        assert mock_get.call_count == 2
+
+    @patch("lib.http_retry.time.sleep")
+    def test_poll_raises_after_attempts(self, mock_sleep):
+        with patch(
+            "lib.landfire.lfps.requests.get",
+            side_effect=requests.Timeout("read timed out"),
+        ) as mock_get:
+            with pytest.raises(LfpsUnavailableError):
+                poll_status("job-123")
+
+        assert mock_get.call_count == 3
+
+    @patch("lib.http_retry.time.sleep")
+    def test_download_raises_unavailable(self, mock_sleep):
+        job = LfpsJob(job_id="j", status="Succeeded", output_file="https://x/j.zip")
+        with patch(
+            "lib.landfire.lfps.requests.get",
+            side_effect=requests.ConnectionError("refused"),
+        ):
+            with pytest.raises(LfpsUnavailableError):
+                download(job)
 
 
 # --- Coverage check tests --------------------------------------------

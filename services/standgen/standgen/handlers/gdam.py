@@ -311,6 +311,7 @@ def _post_batch(payload: dict) -> dict:
                     code="GDAM_REQUEST_FAILED",
                     message=f"GDAM prediction request failed: {e} {e.response.text}",
                     suggestion="Retry shortly; if it persists, the GDAM service may be down.",
+                    retryable=True,
                 ) from e
             last_exc = e
             retry_response = e.response
@@ -319,6 +320,7 @@ def _post_batch(payload: dict) -> dict:
                 code="GDAM_REQUEST_FAILED",
                 message=f"GDAM prediction request failed: {e}",
                 suggestion="Retry shortly; if it persists, the GDAM service may be down.",
+                retryable=True,
             ) from e
         if attempt < config.GDAM_MAX_ATTEMPTS - 1:
             logger.warning(
@@ -334,6 +336,7 @@ def _post_batch(payload: dict) -> dict:
             f"attempts: {last_exc}"
         ),
         suggestion="Retry shortly; if it persists, the GDAM service may be down.",
+        retryable=True,
     ) from last_exc
 
 

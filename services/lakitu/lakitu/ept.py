@@ -121,6 +121,7 @@ def fetch_metadata(session: requests.Session, url: str) -> EptMetadata:
             message="Could not read the USGS 3DEP lidar index for this area.",
             suggestion="Try again shortly, or select a different acquisition.",
             traceback=f"{url}: {e}",
+            retryable=True,
         ) from e
 
     data_type = document.get("dataType")
@@ -287,6 +288,7 @@ def walk_hierarchy(
                 message="Could not read the USGS 3DEP index for this area.",
                 suggestion="Try again shortly.",
                 traceback=f"{url}: {e}",
+                retryable=True,
             ) from e
         # The page must overwrite the -1 placeholder that pointed at it, so
         # merge the page over what is already known, never the other way round.
@@ -427,6 +429,7 @@ def fetch_nodes(
                 message="Could not download USGS 3DEP lidar for this area.",
                 suggestion="Try again shortly.",
                 traceback=f"{node.data_url}: {e}",
+                retryable=True,
             ) from e
 
     def download(node: EptNode) -> None:
@@ -498,4 +501,5 @@ def decode_node(node: EptNode, payload: bytes) -> laspy.LasData:
             message="USGS 3DEP lidar for this area could not be read.",
             suggestion="Try again shortly.",
             traceback=f"{node.data_url}: {e}",
+            retryable=True,
         ) from e

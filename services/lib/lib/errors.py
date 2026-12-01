@@ -18,18 +18,21 @@ class ProcessingError(Exception):
         message: User-friendly explanation of what went wrong
         suggestion: Actionable advice for the user
         traceback: Full Python stack trace for debugging (not exposed in API)
+        retryable: True when an outside data service failed, so the same
+            request can succeed later. False for every other failure.
     """
 
     code: str
     message: str
     suggestion: str | None = None
     traceback: str | None = None
+    retryable: bool = False
 
     def __reduce__(self):
         """Rebuild all fields when this error crosses a process boundary."""
         return (
             type(self),
-            (self.code, self.message, self.suggestion, self.traceback),
+            (self.code, self.message, self.suggestion, self.traceback, self.retryable),
         )
 
     def to_dict(self) -> dict:
@@ -39,4 +42,5 @@ class ProcessingError(Exception):
             result["suggestion"] = self.suggestion
         if self.traceback:
             result["traceback"] = self.traceback
+        result["retryable"] = self.retryable
         return result

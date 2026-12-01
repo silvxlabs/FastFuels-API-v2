@@ -12,6 +12,7 @@ import sys
 import traceback
 from datetime import UTC, datetime
 
+import dask
 import functions_framework
 from flask import Request
 
@@ -45,6 +46,10 @@ class StructuredLogHandler(logging.Handler):
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 logger.addHandler(StructuredLogHandler())
+
+# Without this, each request gets a dask pool of the host's CPU count + 4
+# threads (9 or 10 on a 1 vCPU Cloud Run instance), each holding a chunk.
+dask.config.set(num_workers=2)
 
 UNEXPECTED_FAILURE_MESSAGE = (
     "Export failed unexpectedly. Please try again or contact the development team."

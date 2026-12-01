@@ -13,7 +13,7 @@ from typing import BinaryIO
 
 import pandas as pd
 import xarray as xr
-from google.api_core.exceptions import GoogleAPIError
+from google.api_core.exceptions import GoogleAPIError, NotFound
 from google.auth.exceptions import TransportError
 from google.cloud import storage as gcs_storage
 from google.cloud.storage.exceptions import DataCorruption, InvalidResponse
@@ -189,3 +189,32 @@ def upload_file(local_path: str, gcs_path: str) -> None:
     except Exception as e:
         _raise_if_upload_failed(e)
         raise
+
+
+def compose(sources: list[str], gcs_path: str) -> None:
+    """Join GCS objects, in order, into one object inside GCS.
+
+    Args:
+        sources: Full GCS paths of the parts, in the same bucket
+        gcs_path: Full GCS path of the joined object
+
+    Raises:
+        ProcessingError: UPLOAD_ERROR if GCS rejects the request.
+    """
+    try:
+        target = _blob(gcs_path)
+        target.content_type = _content_type(gcs_path)
+        target.compose([_blob(p) for p in sources])
+    except Exception as e:
+        _raise_if_upload_failed(e)
+        raise
+
+
+def delete_objects(gcs_paths: list[str]) -> None:
+    """Delete GCS objects, skipping any that do not exist. Best-effort."""
+    for path in gcs_paths:
+        try:
+            _blob(path).delete()
+        except Exception as e:
+            if not isinstance(e, NotFound):
+                logger.warning(f"Failed to delete {path}: {e}")

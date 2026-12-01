@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
-from google.api_core.exceptions import ServiceUnavailable
+from google.api_core.exceptions import NotFound, ServiceUnavailable
 from google.cloud.storage.exceptions import InvalidResponse
 
 UPLOADS: dict[str, bytes] = {}
@@ -58,6 +58,15 @@ class FakeBlob:
         UPLOADS[self.gcs_path] = Path(local_path).read_bytes()
         CONTENT_TYPES[self.gcs_path] = content_type
 
+    def compose(self, sources, **kwargs):
+        UPLOADS[self.gcs_path] = b"".join(UPLOADS[s.gcs_path] for s in sources)
+        CONTENT_TYPES[self.gcs_path] = getattr(self, "content_type", None)
+
+    def delete(self, **kwargs):
+        if self.gcs_path not in UPLOADS:
+            raise NotFound(self.gcs_path)
+        del UPLOADS[self.gcs_path]
+
 
 class FailingSink(io.RawIOBase):
     """Fails like a resumable upload whose chunk was rejected: the first write
@@ -96,3 +105,6 @@ class FailingBlob:
 
     def upload_from_filename(self, local_path, **kwargs):
         raise ServiceUnavailable("GCS unavailable")
+
+    def delete(self, **kwargs):
+        raise NotFound("nothing was stored")

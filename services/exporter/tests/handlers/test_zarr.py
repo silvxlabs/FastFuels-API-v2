@@ -169,9 +169,7 @@ class TestExportZarrUnit:
 
     @MOCK_UPLOAD
     @patch("exporter.handlers.grid.load_grid_zarr")
-    @patch(
-        "exporter.handlers.grid.tempfile.TemporaryDirectory", side_effect=AssertionError
-    )
+    @patch("tempfile.TemporaryDirectory", side_effect=AssertionError)
     def test_writes_nothing_to_tmp(self, _mock_tmp, mock_load, _mock_upload):
         """/tmp is memory on Cloud Run, so the store is never staged there."""
         mock_load.return_value = make_test_dataset()

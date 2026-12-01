@@ -12,7 +12,7 @@ import textwrap
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import gcsfs
 import numpy as np
@@ -27,24 +27,27 @@ from exporter.handlers.grid import (
     _stack_with_shared_nodata,
     export_geotiff,
 )
-from google.api_core.exceptions import ServiceUnavailable
 from pyproj import CRS
 from rasterio.transform import from_bounds
-from rioxarray.raster_array import RasterArray
-from rioxarray.raster_dataset import RasterDataset
 
 from lib.zarr_utils import load_zarr, save_zarr
-from tests.fake_gcs import UPLOADS, FakeBlob
+from tests.fake_gcs import UPLOADS, FailingBlob, FakeBlob
 
 MOCK_UPLOAD = patch("exporter.storage._blob", side_effect=FakeBlob)
 
 EXPORTER_ROOT = Path(__file__).resolve().parents[2]
-NO_UPLOAD = patch("exporter.handlers.grid.upload_file", new=lambda local, gcs: None)
+NO_TMP = patch.multiple(
+    "tempfile",
+    TemporaryDirectory=Mock(side_effect=AssertionError("staged in tempfile")),
+    NamedTemporaryFile=Mock(side_effect=AssertionError("staged in tempfile")),
+    mkdtemp=Mock(side_effect=AssertionError("staged in tempfile")),
+    mkstemp=Mock(side_effect=AssertionError("staged in tempfile")),
+)
 
 
 def MOCK_TO_RASTER(test):
-    """Mock the Dataset write; nothing is written, so skip the upload too."""
-    return patch.object(RasterDataset, "to_raster")(NO_UPLOAD(test))
+    """Mock the GeoTIFF write; nothing is written or uploaded."""
+    return patch("exporter.handlers.grid._stream_geotiff")(test)
 
 
 def make_test_dataset(
@@ -238,13 +241,9 @@ class TestNodataHandling:
         ds = make_test_dataset(bands=bands, shape=(2, 2), nodatas=nodatas)
         assert _nodata_is_uniform(ds) is expected
 
-    @NO_UPLOAD
-    @patch.object(RasterArray, "to_raster")
-    @patch.object(RasterDataset, "to_raster")
+    @patch("exporter.handlers.grid._stream_geotiff")
     @patch("exporter.handlers.grid.load_grid_zarr")
-    def test_distinct_nodata_uses_stacked_array_write(
-        self, mock_load, mock_ds_raster, mock_arr_raster
-    ):
+    def test_distinct_nodata_uses_stacked_array_write(self, mock_load, mock_write):
         """Bands with distinct nodata take the stacked (to_array) write path,
         not the Dataset path — a GeoTIFF carries one file-level nodata."""
         mock_load.return_value = make_test_dataset(
@@ -262,16 +261,11 @@ class TestNodataHandling:
             noop_progress,
         )
 
-        mock_arr_raster.assert_called_once()
-        mock_ds_raster.assert_not_called()
+        assert isinstance(mock_write.call_args.args[0], xr.DataArray)
 
-    @NO_UPLOAD
-    @patch.object(RasterArray, "to_raster")
-    @patch.object(RasterDataset, "to_raster")
+    @patch("exporter.handlers.grid._stream_geotiff")
     @patch("exporter.handlers.grid.load_grid_zarr")
-    def test_uniform_nodata_uses_dataset_write(
-        self, mock_load, mock_ds_raster, mock_arr_raster
-    ):
+    def test_uniform_nodata_uses_dataset_write(self, mock_load, mock_write):
         """Bands sharing one nodata take the plain Dataset write path."""
         mock_load.return_value = make_test_dataset(
             bands={
@@ -288,8 +282,7 @@ class TestNodataHandling:
             noop_progress,
         )
 
-        mock_ds_raster.assert_called_once()
-        mock_arr_raster.assert_not_called()
+        assert isinstance(mock_write.call_args.args[0], xr.Dataset)
 
     @staticmethod
     def _write_stacked(ds, path):
@@ -533,24 +526,57 @@ class TestGeotiffLayout:
             dst.write(np.ones((1, 512, 512), np.float32), window=((0, 512), (0, 512)))
         assert path.read_bytes()[2:4] == b"\x2b\x00"  # BigTIFF version 43
 
-    @patch("exporter.storage._blob")
+    @patch("exporter.storage._blob", side_effect=FailingBlob)
     @patch("exporter.handlers.grid.load_grid_zarr")
-    def test_upload_failure_is_an_upload_error(self, mock_load, mock_blob):
+    def test_upload_failure_is_an_upload_error(self, mock_load, _mock_blob):
         """A failed upload is reported as UPLOAD_ERROR, not a GeoTIFF write error."""
-        mock_load.return_value = make_test_dataset()
-        mock_blob.return_value.upload_from_filename.side_effect = ServiceUnavailable(
-            "GCS unavailable"
+        rng = np.random.default_rng(0)
+        mock_load.return_value = make_test_dataset(
+            bands={"a": rng.random((600, 600), dtype=np.float32)}, shape=(600, 600)
         )
 
         with pytest.raises(ProcessingError) as info:
             export_geotiff({"id": "e"}, {"grid_id": "g"}, noop_progress)
 
         assert info.value.code == "UPLOAD_ERROR"
+        assert "chunk rejected" in info.value.message
+
+    @NO_TMP
+    @MOCK_UPLOAD
+    @patch("exporter.handlers.grid.load_grid_zarr")
+    def test_writes_nothing_to_tmp_and_leaves_only_the_file(
+        self, mock_load, _mock_blob
+    ):
+        """/tmp is memory on Cloud Run, so nothing is staged there, and the two
+        parts GCS joins are deleted afterwards."""
+        mock_load.return_value = make_test_dataset(shape=(600, 700))
+
+        gcs_path = export_geotiff({"id": "e"}, {"grid_id": "g"}, noop_progress)
+
+        assert list(UPLOADS) == [gcs_path]
+        assert UPLOADS[gcs_path][:2] == b"II"
+
+    @MOCK_UPLOAD
+    @patch("exporter.handlers.grid.load_grid_zarr")
+    def test_bigtiff_tile_index_is_filled(self, mock_load, _mock_blob):
+        """BigTIFF stores tile positions as 8-byte and sizes as 4-byte values."""
+        rng = np.random.default_rng(0)
+        data = rng.random((700, 900), dtype=np.float32)
+        mock_load.return_value = make_test_dataset(bands={"a": data}, shape=(700, 900))
+
+        options = _geotiff_options() | {"bigtiff": "YES"}
+        with patch("exporter.handlers.grid._geotiff_options", return_value=options):
+            gcs_path = export_geotiff({"id": "e"}, {"grid_id": "g"}, noop_progress)
+
+        tif = UPLOADS[gcs_path]
+        assert tif[2:4] == b"\x2b\x00"  # BigTIFF version 43
+        with rasterio.MemoryFile(tif) as m, m.open() as r:
+            np.testing.assert_array_equal(r.read(1), data)
 
 
 GEOTIFF_PEAK_RSS_SCRIPT = textwrap.dedent(
     """
-    import resource, sys
+    import contextlib, os, resource, sys
     from unittest.mock import patch
 
     from exporter import storage
@@ -563,7 +589,14 @@ GEOTIFF_PEAK_RSS_SCRIPT = textwrap.dedent(
         def __init__(self, path):
             pass
 
-        def upload_from_filename(self, local, **kwargs):
+        @contextlib.contextmanager
+        def open(self, mode, **kwargs):
+            yield open(os.devnull, "wb")
+
+        def compose(self, sources, **kwargs):
+            pass
+
+        def delete(self, **kwargs):
             pass
 
     before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

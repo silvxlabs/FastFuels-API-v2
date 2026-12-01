@@ -211,7 +211,10 @@ def _geotiff_options() -> dict:
 
     Band interleave lets each tile of each band be written and compressed
     once; pixel interleave would rewrite every tile once per band (#608).
-    No predictor: on real grids it made files larger and writes slower.
+    No predictor: it made every real test grid larger and slower to write
+    (CHMs 46-50% larger). A smooth float DEM is the exception: PREDICTOR=3
+    made a synthetic 1 m DEM 30% smaller. One predictor applies to all
+    bands, so this favors CHMs.
     """
     return {
         "driver": "GTiff",

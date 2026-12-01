@@ -49,6 +49,7 @@ logger.addHandler(StructuredLogHandler())
 
 # Without this, each request gets a dask pool of the host's CPU count + 4
 # threads (9 or 10 on a 1 vCPU Cloud Run instance), each holding a chunk.
+# 2 is the one vCPU plus one thread that overlaps the next GCS download.
 dask.config.set(num_workers=2)
 
 UNEXPECTED_FAILURE_MESSAGE = (

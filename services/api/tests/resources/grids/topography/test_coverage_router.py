@@ -15,23 +15,21 @@ Tests use three domain fixtures with known 3DEP coverage characteristics:
 These tests make real HTTP requests to the API, real S3 calls for 1m
 resolution, and real USGS lidar work-unit and TNM Access queries for 1m and
 2m. They require a
-running API server and valid GCP/AWS credentials.
+running API server and valid GCP/AWS credentials. When a USGS service does
+not respond, the API returns 503 SOURCE_UNAVAILABLE and the shared client
+skips the test (see ``skip_on_source_unavailable`` in conftest.py). The
+outside-failure paths themselves are unit-tested in test_coverage_unit.py.
 """
 
-import asyncio
 import json
-import logging
 import uuid
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
-from api.resources.grids.topography.router import check_3dep_coverage
 
 from lib.config import DOMAINS_COLLECTION
 from lib.testing import SHARED_TEST_DOMAINS_DIR
-from lib.threedep import LidarIndexError, TnmSearchError
 
 
 def _load_domain(path: Path, owner_id: str) -> dict:
@@ -307,142 +305,3 @@ class TestThreeDepTopographyCoverageResponseStructure:
         assert isinstance(data["available"], bool)
         assert isinstance(data["tile_count"], int)
         assert isinstance(data["tiles"], list)
-
-
-class TestThreeDepCoverageSearchUnavailable:
-    """A failed TNM search reports unknown coverage, not an error.
-
-    Router tests hit a live server that patches can't reach, so these call
-    the route function directly.
-    """
-
-    ROUTER = "api.resources.grids.topography.router"
-
-    @staticmethod
-    def _domain() -> dict:
-        with open(SHARED_TEST_DOMAINS_DIR / "blue_mtn.json") as f:
-            return json.load(f)
-
-    def _check(self, resolution: int):
-        return asyncio.run(check_3dep_coverage(self._domain(), resolution))
-
-    @pytest.mark.parametrize("resolution", [1, 2])
-    def test_search_failure_reports_unknown_coverage(self, resolution, caplog):
-        with (
-            patch(f"{self.ROUTER}.discover_s1m_tiles", return_value=([], [])),
-            patch(f"{self.ROUTER}.lidar_coverage_fraction", return_value=1.0),
-            patch(
-                f"{self.ROUTER}.discover_lidar_project_tiles",
-                side_effect=TnmSearchError("read timed out"),
-            ),
-            caplog.at_level(logging.WARNING, logger=self.ROUTER),
-        ):
-            response = self._check(resolution)
-
-        data = response.model_dump()
-        assert data["resolution"] == resolution
-        assert data["available"] is None
-        assert data["unavailable_reason"]
-        assert data["tile_count"] == 0
-        assert data["tiles"] == []
-        assert data["acquisition_dates"] is None
-        assert "read timed out" in caplog.text
-
-    @pytest.mark.parametrize("resolution", [1, 2])
-    def test_lidar_index_failure_reports_unknown_coverage(self, resolution, caplog):
-        with (
-            patch(f"{self.ROUTER}.discover_s1m_tiles", return_value=([], [])),
-            patch(
-                f"{self.ROUTER}.lidar_coverage_fraction",
-                side_effect=LidarIndexError("HTTP 500"),
-            ),
-            patch(f"{self.ROUTER}.discover_lidar_project_tiles") as search,
-            caplog.at_level(logging.WARNING, logger=self.ROUTER),
-        ):
-            response = self._check(resolution)
-
-        search.assert_not_called()
-        assert response.available is None
-        assert response.unavailable_reason
-        assert "HTTP 500" in caplog.text
-
-    @pytest.mark.parametrize("resolution", [1, 2])
-    def test_no_lidar_collected_skips_search(self, resolution):
-        with (
-            patch(f"{self.ROUTER}.discover_s1m_tiles", return_value=([], [])),
-            patch(f"{self.ROUTER}.lidar_coverage_fraction", return_value=0.0),
-            patch(f"{self.ROUTER}.discover_lidar_project_tiles") as search,
-        ):
-            response = self._check(resolution)
-
-        search.assert_not_called()
-        assert response.available is False
-        assert response.tiles == []
-        assert response.acquisition_dates is None
-
-    @pytest.mark.parametrize("resolution", [1, 2])
-    def test_reports_coverage_fraction(self, resolution):
-        urls = ["https://prd-tnm.s3.amazonaws.com/1m/Projects/A/TIFF/tile.tif"]
-        with (
-            patch(f"{self.ROUTER}.discover_s1m_tiles", return_value=([], [])),
-            patch(f"{self.ROUTER}.lidar_coverage_fraction", return_value=0.4),
-            patch(
-                f"{self.ROUTER}.discover_lidar_project_tiles",
-                return_value=(urls, ["20240101"]),
-            ),
-        ):
-            response = self._check(resolution)
-
-        assert response.available is True
-        assert response.coverage_fraction == 0.4
-        assert response.tiles == urls
-
-    def test_s1m_hit_skips_search(self):
-        s1m_urls = ["https://prd-tnm.s3.amazonaws.com/S1M/tile.tif"]
-        with (
-            patch(
-                f"{self.ROUTER}.discover_s1m_tiles",
-                return_value=(s1m_urls, ["20230515"]),
-            ),
-            patch(f"{self.ROUTER}.lidar_coverage_fraction", return_value=1.0),
-            patch(f"{self.ROUTER}.discover_lidar_project_tiles") as search,
-        ):
-            response = self._check(1)
-
-        search.assert_not_called()
-        assert response.available is True
-        assert response.coverage_fraction == 1.0
-        assert response.unavailable_reason is None
-
-    def test_s1m_hit_survives_lidar_index_failure(self):
-        """S1M tiles answer availability; only the fraction is unknown."""
-        s1m_urls = ["https://prd-tnm.s3.amazonaws.com/S1M/tile.tif"]
-        with (
-            patch(
-                f"{self.ROUTER}.discover_s1m_tiles",
-                return_value=(s1m_urls, ["20230515"]),
-            ),
-            patch(
-                f"{self.ROUTER}.lidar_coverage_fraction",
-                side_effect=LidarIndexError("HTTP 500"),
-            ),
-        ):
-            response = self._check(1)
-
-        assert response.available is True
-        assert response.coverage_fraction is None
-        assert response.unavailable_reason is None
-
-    @pytest.mark.parametrize("resolution", [10, 30])
-    def test_arc_second_never_searches(self, resolution):
-        with (
-            patch(f"{self.ROUTER}.lidar_coverage_fraction") as fraction,
-            patch(f"{self.ROUTER}.discover_lidar_project_tiles") as search,
-        ):
-            response = self._check(resolution)
-
-        fraction.assert_not_called()
-        search.assert_not_called()
-        assert response.available is True
-        assert response.coverage_fraction is None
-        assert response.unavailable_reason is None

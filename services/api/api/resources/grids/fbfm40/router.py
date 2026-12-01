@@ -13,7 +13,12 @@ from fastapi import APIRouter, BackgroundTasks, Body, Request, Response, status
 
 from api.db.documents import set_document_async
 from api.dependencies import VerifiedDomain
-from api.quota import QUOTA_429_RESPONSE, enforce_create_quotas, register_dispatch
+from api.quota import (
+    QUOTA_429_RESPONSE,
+    SOURCE_503_RESPONSE,
+    enforce_create_quotas,
+    register_dispatch,
+)
 from api.resources.grids.fbfm40.examples import (
     CREATE_LANDFIRE_FBFM40_OPENAPI_EXAMPLES,
 )
@@ -29,7 +34,9 @@ from api.resources.grids.providers.landfire import (
 from api.resources.grids.schema import CHUNK_SHAPE, Grid
 from api.resources.grids.utils import (
     dump_modifications_for_firestore,
+    list_landfire_releases,
     resolve_disturbance_plan,
+    resolve_lfps_season_year,
     validate_feature_modifications,
     validate_lfps_coverage,
     validate_target_grid_alignment,
@@ -37,13 +44,7 @@ from api.resources.grids.utils import (
 from api.schema import JobStatus
 from api.tasks import create_http_task_async
 from lib.config import GRIDDLE_QUEUE, GRIDDLE_SERVICE, GRIDS_COLLECTION
-from lib.domain_utils import parse_domain_gdf
-from lib.landfire import (
-    LANDFIRE_VERSIONS,
-    SEASON_CODES,
-    list_releases,
-    resolve_lf_product,
-)
+from lib.landfire import LANDFIRE_VERSIONS, SEASON_CODES
 
 router = APIRouter()
 
@@ -55,7 +56,7 @@ COLLECTION = GRIDS_COLLECTION
     response_model=Grid,
     status_code=status.HTTP_201_CREATED,
     summary="Create a grid from LANDFIRE FBFM40",
-    responses=QUOTA_429_RESPONSE,
+    responses={**QUOTA_429_RESPONSE, **SOURCE_503_RESPONSE},
 )
 async def create_landfire_fbfm40(
     request: Request,
@@ -128,10 +129,9 @@ async def create_landfire_fbfm40(
         # Read the represented year off the live LFPS catalog entry rather
         # than assuming it is `version + 1`. Coverage validation above already
         # confirmed the product is live, so the match is present (cached call).
-        matched = await asyncio.to_thread(
-            resolve_lf_product, "fbfm40", body.version, body.season
+        year = await asyncio.to_thread(
+            resolve_lfps_season_year, "fbfm40", body.version, body.season
         )
-        year = matched.season_year if matched else None
     else:
         # Annual FBFM40's version IS the landscape vintage year.
         year = int(body.version)
@@ -180,6 +180,7 @@ async def create_landfire_fbfm40(
     "/landfire/coverage",
     response_model=LandfireCoverageResponse,
     summary="Check LANDFIRE FBFM40 release coverage for a domain",
+    responses=SOURCE_503_RESPONSE,
 )
 async def check_landfire_fbfm40_coverage(request: Request, domain: VerifiedDomain):
     """
@@ -199,8 +200,9 @@ async def check_landfire_fbfm40_coverage(request: Request, domain: VerifiedDomai
     send its `body` to its `href`, the endpoint's path on the API host, to
     create the grid.
     """
-    geometry = parse_domain_gdf(domain).to_crs(epsg=5070).geometry.union_all()
-    releases = await asyncio.to_thread(list_releases, "fbfm40", geometry, SEASON_CODES)
+    releases = await asyncio.to_thread(
+        list_landfire_releases, "fbfm40", domain, SEASON_CODES
+    )
     create_href = str(
         request.app.url_path_for("create_landfire_fbfm40", domain_id=domain["id"])
     )

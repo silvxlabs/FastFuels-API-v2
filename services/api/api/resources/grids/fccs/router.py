@@ -13,7 +13,12 @@ from fastapi import APIRouter, BackgroundTasks, Body, Request, Response, status
 
 from api.db.documents import set_document_async
 from api.dependencies import VerifiedDomain
-from api.quota import QUOTA_429_RESPONSE, enforce_create_quotas, register_dispatch
+from api.quota import (
+    QUOTA_429_RESPONSE,
+    SOURCE_503_RESPONSE,
+    enforce_create_quotas,
+    register_dispatch,
+)
 from api.resources.grids.fccs.examples import (
     CREATE_LANDFIRE_FCCS_OPENAPI_EXAMPLES,
 )
@@ -29,6 +34,7 @@ from api.resources.grids.providers.landfire import (
 from api.resources.grids.schema import CHUNK_SHAPE, Grid
 from api.resources.grids.utils import (
     dump_modifications_for_firestore,
+    list_landfire_releases,
     resolve_disturbance_plan,
     validate_feature_modifications,
     validate_lfps_coverage,
@@ -37,8 +43,7 @@ from api.resources.grids.utils import (
 from api.schema import JobStatus
 from api.tasks import create_http_task_async
 from lib.config import GRIDDLE_QUEUE, GRIDDLE_SERVICE, GRIDS_COLLECTION
-from lib.domain_utils import parse_domain_gdf
-from lib.landfire import LANDFIRE_VERSIONS, list_releases
+from lib.landfire import LANDFIRE_VERSIONS
 
 router = APIRouter()
 
@@ -50,7 +55,7 @@ COLLECTION = GRIDS_COLLECTION
     response_model=Grid,
     status_code=status.HTTP_201_CREATED,
     summary="Create a grid from LANDFIRE FCCS",
-    responses=QUOTA_429_RESPONSE,
+    responses={**QUOTA_429_RESPONSE, **SOURCE_503_RESPONSE},
 )
 async def create_landfire_fccs(
     request: Request,
@@ -153,6 +158,7 @@ async def create_landfire_fccs(
     "/landfire/coverage",
     response_model=LandfireCoverageResponse,
     summary="Check LANDFIRE FCCS release coverage for a domain",
+    responses=SOURCE_503_RESPONSE,
 )
 async def check_landfire_fccs_coverage(request: Request, domain: VerifiedDomain):
     """
@@ -171,8 +177,7 @@ async def check_landfire_fccs_coverage(request: Request, domain: VerifiedDomain)
     send its `body` to its `href`, the endpoint's path on the API host, to
     create the grid.
     """
-    geometry = parse_domain_gdf(domain).to_crs(epsg=5070).geometry.union_all()
-    releases = await asyncio.to_thread(list_releases, "fccs", geometry)
+    releases = await asyncio.to_thread(list_landfire_releases, "fccs", domain)
     create_href = str(
         request.app.url_path_for("create_landfire_fccs", domain_id=domain["id"])
     )

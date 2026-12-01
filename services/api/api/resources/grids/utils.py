@@ -4,12 +4,14 @@ api/v2/resources/grids/utils.py
 Shared validation and computation utilities for grid endpoints.
 """
 
+from collections.abc import Sequence
 from math import ceil, hypot, isclose
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel
 
 from api.db.documents import firestore_client, get_document_async
+from api.quota import OutsideSource, raise_source_unavailable
 from api.resources.exports.schema import GridExportFormat
 from api.resources.grids.alignment import (
     GridAlignmentGridTarget,
@@ -36,8 +38,25 @@ from lib.config import FEATURES_COLLECTION, GRIDS_COLLECTION
 from lib.crs import crs_equal
 from lib.domain_utils import parse_domain_gdf
 from lib.fuel_models import UnknownFuelModelError, resolve_fuel_model_value
-from lib.landfire import CoverageStatus, covers_annual, covers_seasonal
+from lib.landfire.lfps import (
+    CoverageStatus,
+    LandfireRelease,
+    LfpsUnavailableError,
+    covers_annual,
+    covers_seasonal,
+    list_releases,
+    resolve_lf_product,
+)
 from lib.naip_chm import naip_chm_coverage
+
+LFPS_CREATE_UNAVAILABLE = (
+    "The LANDFIRE Product Service did not respond, so the grid was not "
+    "created. Try again shortly."
+)
+LFPS_COVERAGE_UNAVAILABLE = (
+    "The LANDFIRE Product Service did not respond, so LANDFIRE coverage could "
+    "not be checked. Try again shortly."
+)
 
 
 def dump_modifications_for_firestore(
@@ -79,12 +98,16 @@ def validate_lfps_coverage(
         HTTPException(422): LFPS doesn't serve this product/version (and
             season, if given) at all (`NO_SUCH_PRODUCT`), or doesn't cover
             the domain at all (`NONE`).
+        HTTPException(503): LFPS did not respond (`SOURCE_UNAVAILABLE`).
     """
     geometry = parse_domain_gdf(domain).to_crs(epsg=5070).geometry.union_all()
-    if season is None:
-        coverage = covers_annual(product, version, geometry)
-    else:
-        coverage = covers_seasonal(product, version, season, geometry)
+    try:
+        if season is None:
+            coverage = covers_annual(product, version, geometry)
+        else:
+            coverage = covers_seasonal(product, version, season, geometry)
+    except LfpsUnavailableError as e:
+        raise_source_unavailable(OutsideSource.lfps, LFPS_CREATE_UNAVAILABLE, e)
 
     if coverage in (CoverageStatus.NONE, CoverageStatus.NO_SUCH_PRODUCT):
         if season is None:
@@ -103,6 +126,39 @@ def validate_lfps_coverage(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Can't fetch {product!r} version {version!r}{season_clause}: {reason}; {info}.",
         )
+
+
+def resolve_lfps_season_year(product: str, version: str, season: str) -> int | None:
+    """The year a Seasonal Fuels release represents, read off the LFPS catalog.
+
+    This is a plain sync function -- it can make a real HTTP call to LFPS.
+
+    Raises:
+        HTTPException(503): LFPS did not respond (`SOURCE_UNAVAILABLE`).
+    """
+    try:
+        matched = resolve_lf_product(product, version, season)
+    except LfpsUnavailableError as e:
+        raise_source_unavailable(OutsideSource.lfps, LFPS_CREATE_UNAVAILABLE, e)
+    return matched.season_year if matched else None
+
+
+def list_landfire_releases(
+    product: str, domain: dict, seasons: Sequence[str] = ()
+) -> list[LandfireRelease]:
+    """Every release of `product` the API serves, with its coverage of `domain`.
+
+    This is a plain sync function -- `list_releases` makes a real HTTP call
+    to LFPS, so async callers should wrap it with `asyncio.to_thread(...)`.
+
+    Raises:
+        HTTPException(503): LFPS did not respond (`SOURCE_UNAVAILABLE`).
+    """
+    geometry = parse_domain_gdf(domain).to_crs(epsg=5070).geometry.union_all()
+    try:
+        return list_releases(product, geometry, seasons)
+    except LfpsUnavailableError as e:
+        raise_source_unavailable(OutsideSource.lfps, LFPS_COVERAGE_UNAVAILABLE, e)
 
 
 def validate_naip_chm_year_coverage(year: int, domain: dict) -> None:
@@ -155,6 +211,7 @@ def resolve_disturbance_plan(
     Raises:
         HTTPException(422): `version` isn't the baseline for `product`, or
             the newest release already fully covers the domain.
+        HTTPException(503): LFPS did not respond (`SOURCE_UNAVAILABLE`).
     """
     if not isinstance(disturbance, LandfireDisturbanceRequest):
         return None
@@ -174,7 +231,11 @@ def resolve_disturbance_plan(
         )
 
     geometry = parse_domain_gdf(domain).to_crs(epsg=5070).geometry.union_all()
-    if covers_annual(product, newest, geometry) is CoverageStatus.FULL:
+    try:
+        coverage = covers_annual(product, newest, geometry)
+    except LfpsUnavailableError as e:
+        raise_source_unavailable(OutsideSource.lfps, LFPS_CREATE_UNAVAILABLE, e)
+    if coverage is CoverageStatus.FULL:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(

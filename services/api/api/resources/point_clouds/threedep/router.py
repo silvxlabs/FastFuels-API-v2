@@ -19,7 +19,14 @@ from fastapi import status as http_status
 
 from api.db.documents import set_document_async
 from api.dependencies import VerifiedDomain
-from api.quota import QUOTA_429_RESPONSE, enforce_create_quotas, register_dispatch
+from api.quota import (
+    QUOTA_429_RESPONSE,
+    SOURCE_503_RESPONSE,
+    OutsideSource,
+    enforce_create_quotas,
+    raise_source_unavailable,
+    register_dispatch,
+)
 from api.resources.point_clouds.schema import PointCloud, PointCloudType
 from api.resources.point_clouds.threedep.examples import CREATE_3DEP_OPENAPI_EXAMPLES
 from api.resources.point_clouds.threedep.schema import (
@@ -51,8 +58,9 @@ async def _resolve_coverage(domain: dict, pinned: list[str] | None) -> EptSelect
     whole thing is handed to a thread.
 
     Raises:
-        HTTPException: 503 if the 3DEP catalog cannot be reached, 422 if a
-            pinned acquisition is unusable for this domain.
+        HTTPException: 503 ``SOURCE_UNAVAILABLE`` if the 3DEP catalog cannot
+            be reached, 422 if a pinned acquisition is unusable for this
+            domain.
     """
     roi = parse_domain_gdf(domain)
 
@@ -62,13 +70,12 @@ async def _resolve_coverage(domain: dict, pinned: list[str] | None) -> EptSelect
     try:
         return await asyncio.to_thread(resolve)
     except EptCatalogError as e:
-        raise HTTPException(
-            status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "The USGS 3DEP lidar catalog is temporarily unavailable. "
-                "Please try again shortly."
-            ),
-        ) from e
+        raise_source_unavailable(
+            OutsideSource.usgs_lidar_catalog,
+            "The USGS 3DEP lidar catalog did not respond, so lidar coverage "
+            "could not be checked. Try again shortly.",
+            e,
+        )
     except (DatasetNotFoundError, DatasetOutsideDomainError) as e:
         raise HTTPException(
             status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)
@@ -80,7 +87,7 @@ async def _resolve_coverage(domain: dict, pinned: list[str] | None) -> EptSelect
     response_model=PointCloud,
     status_code=http_status.HTTP_201_CREATED,
     summary="Create a point cloud from USGS 3DEP",
-    responses=QUOTA_429_RESPONSE,
+    responses={**QUOTA_429_RESPONSE, **SOURCE_503_RESPONSE},
 )
 async def create_3dep_point_cloud(
     request: Request,
@@ -146,7 +153,9 @@ async def create_3dep_point_cloud(
     - **422**: No 3DEP lidar covers this domain, or a pinned acquisition is
       unknown or does not overlap the domain.
     - **429**: A quota was exceeded.
-    - **503**: The USGS 3DEP catalog is temporarily unreachable.
+    - **503**: The USGS 3DEP catalog did not respond (`detail.code` is
+      `SOURCE_UNAVAILABLE`). Nothing was created, so it is safe to send the
+      same request again later.
     """
     owner_id = request.state.id
     domain_id = domain["id"]
@@ -210,6 +219,7 @@ async def create_3dep_point_cloud(
     "/coverage",
     response_model=ThreeDepPointCloudCoverageResponse,
     summary="Check 3DEP lidar coverage for a domain",
+    responses=SOURCE_503_RESPONSE,
 )
 async def check_3dep_point_cloud_coverage(domain: VerifiedDomain):
     """
@@ -234,7 +244,8 @@ async def check_3dep_point_cloud_coverage(domain: VerifiedDomain):
 
     ## Error Responses
 
-    - **503**: The USGS 3DEP catalog is temporarily unreachable.
+    - **503**: The USGS 3DEP catalog did not respond (`detail.code` is
+      `SOURCE_UNAVAILABLE`). Try again shortly.
     """
     selection = await _resolve_coverage(domain, None)
     estimate = selection.estimated_point_count

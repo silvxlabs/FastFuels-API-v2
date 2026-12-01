@@ -22,7 +22,14 @@ from fastapi import (
 
 from api.db.documents import set_document_async
 from api.dependencies import VerifiedDomain
-from api.quota import QUOTA_429_RESPONSE, enforce_create_quotas, register_dispatch
+from api.quota import (
+    QUOTA_429_RESPONSE,
+    SOURCE_503_RESPONSE,
+    OutsideSource,
+    enforce_create_quotas,
+    raise_source_unavailable,
+    register_dispatch,
+)
 from api.resources.grids.schema import CHUNK_SHAPE, Grid
 from api.resources.grids.topography.examples import (
     CREATE_3DEP_TOPOGRAPHY_OPENAPI_EXAMPLES,
@@ -49,6 +56,7 @@ from lib.config import GRIDDLE_QUEUE, GRIDDLE_SERVICE, GRIDS_COLLECTION
 from lib.domain_utils import parse_domain_gdf
 from lib.threedep import (
     LidarIndexError,
+    S1mListingError,
     TnmSearchError,
     discover_lidar_project_tiles,
     discover_s1m_tiles,
@@ -62,10 +70,15 @@ router = APIRouter()
 
 COLLECTION = GRIDS_COLLECTION
 
-# Per-request timeout on the USGS lidar work-unit query and TNM Access
-# product search behind the 1m fallback and 2m coverage checks. Neither
+# Per-request timeout and tries on the USGS lidar work-unit query and TNM
+# Access product search behind the 1m fallback and 2m coverage checks. Neither
 # service has an SLA.
 TNM_TIMEOUT_SECONDS = 10.0
+TNM_ATTEMPTS = 2
+
+_COVERAGE_UNAVAILABLE = (
+    "The {} did not respond, so 3DEP coverage could not be checked. Try again shortly."
+)
 
 
 @router.post(
@@ -261,6 +274,7 @@ async def create_3dep_topography(
     "/3dep/coverage",
     response_model=ThreeDepTopographyCoverageResponse,
     summary="Check 3DEP tile coverage for a domain",
+    responses=SOURCE_503_RESPONSE,
 )
 async def check_3dep_coverage(
     domain: VerifiedDomain,
@@ -290,10 +304,12 @@ async def check_3dep_coverage(
     1m and 2m coverage from the lidar project tiles is available where USGS
     collected lidar over the domain and has published DEM tiles there. For
     1m and 2m, `coverage_fraction` is the share of the domain where lidar was
-    collected; grid cells outside it are nodata. If
-    either USGS service does not respond, the response is still 200, with
-    `available` set to null and `unavailable_reason` explaining why. Try
-    again shortly.
+    collected; grid cells outside it are nodata.
+
+    ## Error Responses
+
+    - **503**: A USGS service did not respond, so coverage could not be
+      checked. `detail.source` names the service. Try again shortly.
     """
     roi = parse_domain_gdf(domain)
 
@@ -304,25 +320,47 @@ async def check_3dep_coverage(
     else:
         tile_urls, acquisition_dates = [], []
         if resolution == 1:
-            tile_urls, acquisition_dates = await asyncio.to_thread(
-                discover_s1m_tiles, roi
-            )
+            try:
+                tile_urls, acquisition_dates = await asyncio.to_thread(
+                    discover_s1m_tiles, roi
+                )
+            except S1mListingError as e:
+                raise_source_unavailable(
+                    OutsideSource.usgs_3dep_s3,
+                    _COVERAGE_UNAVAILABLE.format("USGS 3DEP tile bucket"),
+                    e,
+                )
         try:
             coverage_fraction = await asyncio.to_thread(
-                lidar_coverage_fraction, roi, timeout=TNM_TIMEOUT_SECONDS
+                lidar_coverage_fraction,
+                roi,
+                timeout=TNM_TIMEOUT_SECONDS,
+                attempts=TNM_ATTEMPTS,
             )
         except LidarIndexError as e:
-            logger.warning(f"3DEP lidar work-unit query failed: {e}")
+            # S1M tiles answer availability on their own; only the fraction
+            # stays unknown.
             if not tile_urls:
-                return _coverage_unknown(resolution)
+                raise_source_unavailable(
+                    OutsideSource.usgs_3dep_lidar_index,
+                    _COVERAGE_UNAVAILABLE.format("USGS 3DEP lidar index"),
+                    e,
+                )
+            logger.warning(f"3DEP lidar work-unit query failed: {e}")
         if not tile_urls and coverage_fraction:
             try:
                 tile_urls, acquisition_dates = await asyncio.to_thread(
-                    discover_lidar_project_tiles, roi, timeout=TNM_TIMEOUT_SECONDS
+                    discover_lidar_project_tiles,
+                    roi,
+                    timeout=TNM_TIMEOUT_SECONDS,
+                    attempts=TNM_ATTEMPTS,
                 )
             except TnmSearchError as e:
-                logger.warning(f"3DEP lidar project coverage search failed: {e}")
-                return _coverage_unknown(resolution)
+                raise_source_unavailable(
+                    OutsideSource.usgs_tnm,
+                    _COVERAGE_UNAVAILABLE.format("USGS National Map product search"),
+                    e,
+                )
         acquisition_dates = acquisition_dates or None
 
     return ThreeDepTopographyCoverageResponse(
@@ -332,20 +370,4 @@ async def check_3dep_coverage(
         tile_count=len(tile_urls),
         tiles=tile_urls,
         acquisition_dates=acquisition_dates,
-    )
-
-
-def _coverage_unknown(
-    resolution: ThreeDepResolution,
-) -> ThreeDepTopographyCoverageResponse:
-    return ThreeDepTopographyCoverageResponse(
-        resolution=resolution,
-        available=None,
-        tile_count=0,
-        tiles=[],
-        acquisition_dates=None,
-        unavailable_reason=(
-            "A USGS coverage service did not respond, so "
-            "coverage could not be determined. Try again shortly."
-        ),
     )

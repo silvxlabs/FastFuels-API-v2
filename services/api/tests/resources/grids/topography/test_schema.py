@@ -457,24 +457,20 @@ class TestCreateThreeDepTopographyRequest:
 class TestThreeDepTopographyCoverageResponse:
     """Tests for the coverage pre-flight response model."""
 
-    def test_unavailable_reason_defaults_to_none(self):
+    def test_available(self):
         response = ThreeDepTopographyCoverageResponse(
             resolution=10, available=True, tile_count=1, tiles=["a.tif"]
         )
-        assert response.unavailable_reason is None
+        assert response.available is True
+        assert "unavailable_reason" not in response.model_dump()
 
-    def test_unknown_coverage(self):
-        response = ThreeDepTopographyCoverageResponse(
-            resolution=2,
-            available=None,
-            tile_count=0,
-            tiles=[],
-            unavailable_reason="The search did not respond.",
-        )
-        assert response.available is None
-        assert response.model_dump()["available"] is None
+    def test_available_rejects_null(self):
+        """Unknown coverage is a 503, never a null `available` (#831)."""
+        with pytest.raises(ValidationError):
+            ThreeDepTopographyCoverageResponse(
+                resolution=2, available=None, tile_count=0, tiles=[]
+            )
 
     def test_available_is_required(self):
-        """null must be explicit, not an omitted field."""
         with pytest.raises(ValidationError):
             ThreeDepTopographyCoverageResponse(resolution=2, tile_count=0, tiles=[])

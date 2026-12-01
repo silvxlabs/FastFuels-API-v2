@@ -6,12 +6,16 @@ an exception inside ``open()`` stores nothing, like ``BlobWriter.terminate()``.
 Patch with ``patch("exporter.storage._blob", side_effect=FakeBlob)`` and read
 the uploaded bytes from ``UPLOADS[gcs_path]`` and the content type from
 ``CONTENT_TYPES[gcs_path]``. The autouse fixture in ``conftest.py`` clears both
-before each test.
+before each test. ``FailingBlob`` is a blob whose uploads fail like GCS does.
 """
 
 import io
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import Mock
+
+from google.api_core.exceptions import ServiceUnavailable
+from google.cloud.storage.exceptions import InvalidResponse
 
 UPLOADS: dict[str, bytes] = {}
 CONTENT_TYPES: dict[str, str | None] = {}
@@ -53,3 +57,42 @@ class FakeBlob:
     def upload_from_filename(self, local_path, content_type=None, **kwargs):
         UPLOADS[self.gcs_path] = Path(local_path).read_bytes()
         CONTENT_TYPES[self.gcs_path] = content_type
+
+
+class FailingSink(io.RawIOBase):
+    """Fails like a resumable upload whose chunk was rejected: the first write
+    past ``limit`` bytes raises, and every later write raises "invalid state",
+    as the real writer does."""
+
+    limit = 1024
+
+    def __init__(self):
+        self.n = 0
+        self.failed = False
+
+    def writable(self):
+        return True
+
+    def tell(self):
+        return self.n
+
+    def write(self, b):
+        if self.failed:
+            raise ValueError("Upload is in an invalid state.")
+        if self.n + len(b) > self.limit:
+            self.failed = True
+            raise InvalidResponse(Mock(status_code=410), "chunk rejected")
+        self.n += len(b)
+        return len(b)
+
+
+class FailingBlob:
+    def __init__(self, gcs_path):
+        pass
+
+    @contextmanager
+    def open(self, mode, **kwargs):
+        yield FailingSink()
+
+    def upload_from_filename(self, local_path, **kwargs):
+        raise ServiceUnavailable("GCS unavailable")

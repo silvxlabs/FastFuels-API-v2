@@ -5,6 +5,7 @@ Loads a grid from Zarr, optionally selects a band subset,
 and writes the requested format to GCS.
 """
 
+import asyncio
 import logging
 import math
 import os
@@ -18,6 +19,7 @@ import numpy as np
 import rioxarray  # noqa: F401
 import xarray as xr
 from zarr.codecs import ZstdCodec
+from zarr.storage import MemoryStore
 
 from exporter.errors import ProcessingError
 from exporter.filename import sanitize_filename
@@ -35,6 +37,66 @@ _TILE = 512
 # Chunk codec of the exported Zarr store, pinned like zarr_format so a library
 # default change can't alter what users receive.
 _ZARR_COMPRESSORS = (ZstdCodec(level=0, checksum=False),)
+
+
+class _ZipStreamStore(MemoryStore):
+    """Zarr store that writes each chunk straight into a zip as Zarr makes it.
+
+    Zarr writes every chunk once and rewrites the ``zarr.json`` metadata
+    documents as it goes, so only the metadata stays in memory until
+    ``write_metadata``. A chunk in the zip cannot be read back or replaced, so
+    a second write of one raises instead of adding a duplicate entry.
+    """
+
+    def __init__(self, zf: zipfile.ZipFile, prefix: str):
+        super().__init__()
+        self._zf = zf
+        self._prefix = prefix
+        self._lock = threading.Lock()
+        self._chunks: set[str] = set()
+
+    def with_read_only(self, read_only: bool = False) -> "_ZipStreamStore":
+        if read_only:
+            raise NotImplementedError("_ZipStreamStore is write-only")
+        return self
+
+    @staticmethod
+    def _is_metadata(key: str) -> bool:
+        return key == "zarr.json" or key.endswith("/zarr.json")
+
+    def _write_chunk(self, key: str, data: bytes) -> None:
+        with self._lock:
+            if key in self._chunks:
+                raise RuntimeError(f"Zarr wrote chunk {key} twice")
+            self._chunks.add(key)
+            self._zf.writestr(self._prefix + key, data)
+
+    async def set(self, key, value, byte_range=None) -> None:
+        if self._is_metadata(key):
+            return await super().set(key, value, byte_range)
+        if byte_range is not None:
+            raise NotImplementedError("_ZipStreamStore cannot write a byte range")
+        # Off the event loop: the zip write can block on the upload, and Zarr
+        # reads the source chunks on the same loop.
+        await asyncio.to_thread(self._write_chunk, key, value.to_bytes())
+
+    async def get(self, key, prototype=None, byte_range=None):
+        if key in self._chunks:
+            raise RuntimeError(f"Chunk {key} is already in the zip")
+        return await super().get(key, prototype, byte_range)
+
+    async def exists(self, key: str) -> bool:
+        return key in self._chunks or await super().exists(key)
+
+    async def delete(self, key: str) -> None:
+        if key in self._chunks:
+            raise RuntimeError(f"Chunk {key} is already in the zip")
+        await super().delete(key)
+
+    def write_metadata(self) -> None:
+        """Write the final metadata documents into the zip."""
+        for key in sorted(self._store_dict):
+            self._zf.writestr(self._prefix + key, self._store_dict[key].to_bytes())
 
 
 def _load_and_select_bands(
@@ -253,32 +315,23 @@ def export_zarr(
         variable.encoding.pop("compressor", None)
         variable.encoding["compressors"] = _ZARR_COMPRESSORS
 
-    # The store is staged in /tmp (tmpfs); the zip streams straight to GCS.
+    # Chunks stream into the zip, and the zip streams to GCS, so nothing is
+    # staged in /tmp. A streamed zip puts each entry's size after its data, and
+    # front-to-back readers (Java's ZipInputStream) cannot find the end of a
+    # stored entry. So every entry is deflated, at level 1 because zstd
+    # already compressed the chunks.
     try:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            zarr_dir = os.path.join(tmp_dir, "export.zarr")
+        with (
+            open_upload(gcs_path) as f,
+            zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf,
+        ):
+            store = _ZipStreamStore(zf, prefix="export.zarr/")
             # The format version is part of the export contract: users open this
             # store with their own tooling, and zarr-python 2.x cannot read v3.
             # Pinned rather than left to the library default so a future default
             # flip can't silently change what users receive.
-            ds.to_zarr(zarr_dir, zarr_format=3)
-
-            progress("Uploading...", 85)
-            # Same entries as shutil.make_archive. A streamed zip puts each
-            # entry's size after its data, and front-to-back readers (Java's
-            # ZipInputStream) cannot find the end of a stored entry. So every
-            # entry is deflated, at level 1 because zstd already compressed
-            # the chunks.
-            with (
-                open_upload(gcs_path) as f,
-                zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf,
-            ):
-                zf.write(zarr_dir, "export.zarr")
-                for root, dirs, files in os.walk(zarr_dir):
-                    dirs.sort()
-                    for name in [*dirs, *sorted(files)]:
-                        path = os.path.join(root, name)
-                        zf.write(path, os.path.relpath(path, tmp_dir))
+            ds.to_zarr(store, zarr_format=3)
+            store.write_metadata()
     except ProcessingError:
         raise
     except Exception as e:

@@ -3,8 +3,7 @@
 import io
 import os
 import zipfile
-from contextlib import contextmanager
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 from exporter.errors import ProcessingError
@@ -19,7 +18,7 @@ from google.api_core.exceptions import ServiceUnavailable
 from google.cloud.storage import Bucket
 from google.cloud.storage.exceptions import InvalidResponse
 
-from tests.fake_gcs import CONTENT_TYPES, UPLOADS, FakeBlob
+from tests.fake_gcs import CONTENT_TYPES, UPLOADS, FailingBlob, FakeBlob
 
 MOCK_UPLOAD = patch("exporter.storage._blob", side_effect=FakeBlob)
 
@@ -118,49 +117,10 @@ class TestUploads:
         assert UPLOADS["gs://b/e/export.csv"] == b"a,b\n"
 
 
-class _FailingSink(io.RawIOBase):
-    """Fails like a resumable upload whose chunk was rejected: the first write
-    past ``limit`` bytes raises, and every later write raises "invalid state",
-    as the real writer does."""
-
-    limit = 1024
-
-    def __init__(self):
-        self.n = 0
-        self.failed = False
-
-    def writable(self):
-        return True
-
-    def tell(self):
-        return self.n
-
-    def write(self, b):
-        if self.failed:
-            raise ValueError("Upload is in an invalid state.")
-        if self.n + len(b) > self.limit:
-            self.failed = True
-            raise InvalidResponse(Mock(status_code=410), "chunk rejected")
-        self.n += len(b)
-        return len(b)
-
-
-class _FailingBlob:
-    def __init__(self, gcs_path):
-        pass
-
-    @contextmanager
-    def open(self, mode, **kwargs):
-        yield _FailingSink()
-
-    def upload_from_filename(self, local_path, **kwargs):
-        raise ServiceUnavailable("GCS unavailable")
-
-
 class TestUploadErrors:
     """A failed upload is reported as UPLOAD_ERROR with its real cause."""
 
-    @patch("exporter.storage._blob", side_effect=_FailingBlob)
+    @patch("exporter.storage._blob", side_effect=FailingBlob)
     def test_zip_stream_reports_the_first_upload_error(self, _mock_blob):
         with pytest.raises(ProcessingError) as info:
             with (
@@ -173,7 +133,7 @@ class TestUploadErrors:
         assert isinstance(info.value.__cause__, InvalidResponse)
         assert "chunk rejected" in info.value.message
 
-    @patch("exporter.storage._blob", side_effect=_FailingBlob)
+    @patch("exporter.storage._blob", side_effect=FailingBlob)
     def test_file_upload_error(self, _mock_blob, tmp_path):
         local = tmp_path / "export.tif"
         local.write_bytes(b"x")

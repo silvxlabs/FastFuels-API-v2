@@ -10,6 +10,7 @@ COPY services/lakitu/ /app/lakitu/
 
 WORKDIR /app/lakitu
 
+ENV UV_COMPILE_BYTECODE=1
 RUN uv sync --locked
 
 ENV PYTHONPATH=/app/lakitu
@@ -18,4 +19,4 @@ ENV FUNCTION_SOURCE=lakitu/main.py
 ENV FUNCTION_SIGNATURE_TYPE=http
 ENV CPL_MACHINE_IS_GCE=YES
 
-ENTRYPOINT ["uv", "run", "functions-framework"]
+ENTRYPOINT ["uv", "run", "--no-sync", "functions-framework"]

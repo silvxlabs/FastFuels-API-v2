@@ -6,6 +6,7 @@ Integration tests write to the real GCS bucket.
 """
 
 import os
+import struct
 import subprocess
 import sys
 import textwrap
@@ -25,6 +26,7 @@ from exporter.handlers.grid import (
     _geotiff_options,
     _nodata_is_uniform,
     _stack_with_shared_nodata,
+    _tile_index_locations,
     export_geotiff,
 )
 from pyproj import CRS
@@ -555,6 +557,24 @@ class TestGeotiffLayout:
 
         assert list(UPLOADS) == [gcs_path]
         assert UPLOADS[gcs_path][:2] == b"II"
+
+    @MOCK_UPLOAD
+    @patch("exporter.handlers.grid.load_grid_zarr")
+    def test_all_nodata_tiles_are_written(self, mock_load, _mock_blob):
+        """The template is sparse, but every tile gets bytes: a reader that does
+        not use GDAL would read a missing tile as 0, not nodata."""
+        data = np.zeros((1100, 1100), np.int16)
+        mock_load.return_value = make_test_dataset(
+            bands={"b": data}, shape=(1100, 1100), nodatas={"b": 0}
+        )
+
+        gcs_path = export_geotiff({"id": "e"}, {"grid_id": "g"}, noop_progress)
+
+        tif = UPLOADS[gcs_path]
+        order, ((offsets_at, n, oc), (sizes_at, _, sc)) = _tile_index_locations(tif)
+        assert n == 9
+        assert 0 not in struct.unpack_from(order + oc * n, tif, offsets_at)
+        assert 0 not in struct.unpack_from(order + sc * n, tif, sizes_at)
 
     @MOCK_UPLOAD
     @patch("exporter.handlers.grid.load_grid_zarr")

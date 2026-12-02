@@ -7,7 +7,7 @@ Routes export requests to the appropriate handler based on source format.
 from collections.abc import Callable
 
 from exporter.errors import ProcessingError
-from exporter.handlers import grid, inventory, landscape, netcdf, quicfire
+from exporter.handlers import feature, grid, inventory, landscape, netcdf, quicfire
 
 
 def dispatch_handler(
@@ -36,6 +36,16 @@ def dispatch_handler(
             return grid.export_zarr(export, source, progress)
         case "netcdf":
             return netcdf.export_netcdf(export, source, progress)
+        # Inventory and feature exports share format names; the source's id
+        # field says which one it is.
+        case "parquet" if "feature_id" in source:
+            return feature.export_parquet(export, source, progress)
+        case "geopackage" if "feature_id" in source:
+            return feature.export_geopackage(export, source, progress)
+        case "geodatabase":
+            return feature.export_geodatabase(export, source, progress)
+        case "shapefile":
+            return feature.export_shapefile(export, source, progress)
         case "parquet":
             return inventory.export_parquet(export, source, progress)
         case "csv":
@@ -52,5 +62,5 @@ def dispatch_handler(
             raise ProcessingError(
                 code="UNKNOWN_FORMAT",
                 message=f"Unknown export format: {source_name}",
-                suggestion="Supported formats: geotiff, zarr, netcdf, parquet, csv, geojson, geopackage, quicfire, landscape",
+                suggestion="Supported formats: geotiff, zarr, netcdf, parquet, csv, geojson, geopackage, geodatabase, shapefile, quicfire, landscape",
             )

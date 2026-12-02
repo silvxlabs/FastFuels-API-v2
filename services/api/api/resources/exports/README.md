@@ -21,6 +21,12 @@ Exports let users download v2 data in usable formats (GeoTIFF, QUIC-Fire, etc.).
 | `POST /v2/domains/{domain_id}/grids/{grid_id}/exports/geotiff` | *(none — grid_id in URL)* | Export a single grid                        |
 | `POST /v2/domains/{domain_id}/grids/exports/quicfire`          | typed roles (see below)   | Combined surface + canopy fuel (+ terrain)  |
 
+### Creation (feature)
+
+`POST /v2/domains/{domain_id}/features/{feature_id}/exports/{format}`, with `format` one of `parquet`,
+`geopackage`, `geodatabase`, `shapefile`. The body holds only `name`, `description`, `tags` and
+`expiration_days`. The router also checks that the feature's GeoParquet blob exists (422 if not).
+
 ### Lifecycle (top-level)
 
 ```
@@ -209,6 +215,30 @@ capability becomes relevant): each per-fuel-type role accepts
 `FieldSource | dict[FuelType, FieldSource]` keyed by the canonical names
 (`dead_thin`, `live_thin`, `dead_thick`, `unburnable`). Today's scalar
 requests keep working unchanged.
+
+### Feature
+
+```json
+{
+    "source": {
+        "name": "geodatabase",
+        "feature_id": "abc123"
+    }
+}
+```
+
+Feature and inventory exports share the `parquet` and `geopackage` names; the exporter routes on
+whether the source has `feature_id` or `inventory_id`. The exporter reads the stored blob at
+`gs://{FEATURES_BUCKET}/{domain_id}/{feature_id}.parquet`:
+
+- `parquet` zips the blob unchanged (`ZIP_STORED`; it is already zstd-compressed).
+- `geopackage`, `geodatabase` and `shapefile` read it with geopandas and write with GDAL
+  (`to_file`) to tmpfs, then upload; the last two are zipped. The geodatabase keeps int64
+  (`TARGET_ARCGIS_VERSION=ARCGIS_PRO_3_2_OR_LATER`) and promotes Polygon to MultiPolygon. Shapefile
+  column names are cut to 10 characters. An empty feature is written as a MultiPolygon layer.
+- Measured on Cloud Run (1 vCPU, 4 GiB, 2026-12-02) with 1,000,000 synthetic crown polygons
+  (175 MiB GeoParquet, heavier than real crowns): GeoPackage 45 s, peak about 2 GiB; file
+  geodatabase 24 s; Shapefile 38 s.
 
 ## Lifecycle
 

@@ -123,6 +123,7 @@ jobs:
           GRIDS_BUCKET: ${{ secrets.GRIDS_BUCKET }}
           INVENTORIES_BUCKET: ${{ secrets.INVENTORIES_BUCKET }}
           EXPORTS_BUCKET: ${{ secrets.EXPORTS_BUCKET }}
+          FEATURES_BUCKET: ${{ secrets.FEATURES_BUCKET }}
         run: uv run pytest tests/ --ignore=tests/integration -v
 
       - name: Run integration tests
@@ -133,6 +134,7 @@ jobs:
           GRIDS_BUCKET: ${{ secrets.GRIDS_BUCKET }}
           INVENTORIES_BUCKET: ${{ secrets.INVENTORIES_BUCKET }}
           EXPORTS_BUCKET: ${{ secrets.EXPORTS_BUCKET }}
+          FEATURES_BUCKET: ${{ secrets.FEATURES_BUCKET }}
           RASTERS_BUCKET: ${{ secrets.RASTERS_BUCKET }}
           DEPLOYMENT_ENV: ${{ needs.determine-environment.outputs.deploy_env }}
           INFRA_ENV: ${{ needs.determine-environment.outputs.deploy_env }}

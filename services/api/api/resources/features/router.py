@@ -584,11 +584,9 @@ async def get_feature_data_partition(
     return Response(content=payload, media_type=GEOJSON_MEDIA_TYPE)
 
 
-router.include_router(road_router, prefix="/road", tags=["Features - Road"])
-router.include_router(water_router, prefix="/water", tags=["Features - Water"])
-router.include_router(layerset_router, prefix="/layerset", tags=["Features - Layerset"])
-router.include_router(crown_router, prefix="/crown", tags=["Features - Crown"])
-router.include_router(building_router, prefix="/building", tags=["Features - Building"])
-router.include_router(
-    disturbance_router, prefix="/disturbance", tags=["Features - Disturbance"]
-)
+router.include_router(road_router, prefix="/road")
+router.include_router(water_router, prefix="/water")
+router.include_router(layerset_router, prefix="/layerset")
+router.include_router(crown_router, prefix="/crown")
+router.include_router(building_router, prefix="/building")
+router.include_router(disturbance_router, prefix="/disturbance")

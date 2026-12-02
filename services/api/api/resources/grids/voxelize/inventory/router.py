@@ -11,4 +11,4 @@ from api.resources.grids.voxelize.inventory.tree.router import router as tree_ro
 
 router = APIRouter()
 
-router.include_router(tree_router, prefix="/tree", tags=["Grids - Voxelize"])
+router.include_router(tree_router, prefix="/tree")

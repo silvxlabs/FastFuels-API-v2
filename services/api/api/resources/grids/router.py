@@ -897,45 +897,25 @@ async def get_grid_data_binary(
     )
 
 
-router.include_router(
-    grid_exports_router, prefix="/{grid_id}/exports", tags=["Grids - Exports"]
-)
+router.include_router(grid_exports_router, prefix="/{grid_id}/exports")
 router.include_router(duplicate_router, prefix="/{grid_id}/duplicate")
-router.include_router(
-    modifications_router,
-    prefix="/{grid_id}/modifications",
-    tags=["Grids - Modifications"],
-)
-router.include_router(
-    landscape_export_router,
-    prefix="/exports/landscape",
-    tags=["Grids - Exports"],
-)
-router.include_router(
-    quicfire_export_router,
-    prefix="/exports/quicfire",
-    tags=["Grids - Exports"],
-)
-router.include_router(
-    disturbance_router, prefix="/disturbance", tags=["Grids - Disturbance"]
-)
-router.include_router(fbfm13_router, prefix="/fbfm13", tags=["Grids - FBFM13"])
-router.include_router(fbfm40_router, prefix="/fbfm40", tags=["Grids - FBFM40"])
-router.include_router(fccs_router, prefix="/fccs", tags=["Grids - FCCS"])
-router.include_router(
-    fuel_moisture_router, prefix="/fuel-moisture", tags=["Grids - Fuel Moisture"]
-)
-router.include_router(
-    topography_router, prefix="/topography", tags=["Grids - Topography"]
-)
-router.include_router(pim_router, prefix="/pim", tags=["Grids - PIM"])
-router.include_router(canopy_router, prefix="/canopy", tags=["Grids - Canopy"])
-router.include_router(compose_router, prefix="/compose", tags=["Grids - Compose"])
-router.include_router(duet_router, prefix="/duet", tags=["Grids - DUET"])
+router.include_router(modifications_router, prefix="/{grid_id}/modifications")
+router.include_router(landscape_export_router, prefix="/exports/landscape")
+router.include_router(quicfire_export_router, prefix="/exports/quicfire")
+router.include_router(disturbance_router, prefix="/disturbance")
+router.include_router(fbfm13_router, prefix="/fbfm13")
+router.include_router(fbfm40_router, prefix="/fbfm40")
+router.include_router(fccs_router, prefix="/fccs")
+router.include_router(fuel_moisture_router, prefix="/fuel-moisture")
+router.include_router(topography_router, prefix="/topography")
+router.include_router(pim_router, prefix="/pim")
+router.include_router(canopy_router, prefix="/canopy")
+router.include_router(compose_router, prefix="/compose")
+router.include_router(duet_router, prefix="/duet")
 router.include_router(lookup_router, prefix="/lookup")
-router.include_router(rasterize_router, prefix="/rasterize", tags=["Grids - Rasterize"])
-router.include_router(resample_router, prefix="/resample", tags=["Grids - Resample"])
+router.include_router(rasterize_router, prefix="/rasterize")
+router.include_router(resample_router, prefix="/resample")
 router.include_router(voxelize_router, prefix="/voxelize")
 router.include_router(solar_router, prefix="/solar")
-router.include_router(uniform_router, prefix="/uniform", tags=["Grids - Uniform"])
-router.include_router(upload_router, prefix="/upload", tags=["Grids - Upload"])
+router.include_router(uniform_router, prefix="/uniform")
+router.include_router(upload_router, prefix="/upload")

@@ -24,6 +24,21 @@ def test_schema_component_titles_are_unique():
     assert not duplicates, f"Duplicate OpenAPI schema titles: {duplicates}"
 
 
+def test_every_operation_has_one_declared_tag():
+    """One tag per operation, so each appears once in the docs and SDK modules."""
+    spec = app.openapi()
+    declared = {tag["name"] for tag in spec["tags"]}
+
+    bad = {
+        f"{method.upper()} {path}": op.get("tags", [])
+        for path, ops in spec["paths"].items()
+        for method, op in ops.items()
+        if len(op.get("tags", [])) != 1 or op["tags"][0] not in declared
+    }
+
+    assert not bad, f"Operations without exactly one declared tag: {bad}"
+
+
 def test_generator_sensitive_schema_titles_are_stable():
     """Keep the disambiguated names consumed by generated clients stable."""
     schemas = app.openapi()["components"]["schemas"]

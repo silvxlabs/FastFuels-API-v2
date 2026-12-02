@@ -17,11 +17,5 @@ from api.resources.inventories.tree.allometry.gdam.router import router as gdam_
 
 router = APIRouter()
 
-router.include_router(
-    gdam_router, prefix="/gdam", tags=["Inventories - Tree Allometry GDAM"]
-)
-router.include_router(
-    crown_base_height_router,
-    prefix="/crown_base_height",
-    tags=["Inventories - Tree Allometry Crown Base Height"],
-)
+router.include_router(gdam_router, prefix="/gdam")
+router.include_router(crown_base_height_router, prefix="/crown_base_height")

@@ -42,8 +42,8 @@ wildcard_router = APIRouter()
 COLLECTION = POINT_CLOUDS_COLLECTION
 
 # Literal creation paths must be registered before /{point_cloud_id}.
-router.include_router(upload_router, prefix="/upload", tags=["Point Clouds - Upload"])
-router.include_router(threedep_router, prefix="/3dep", tags=["Point Clouds - 3DEP"])
+router.include_router(upload_router, prefix="/upload")
+router.include_router(threedep_router, prefix="/3dep")
 
 
 @wildcard_router.get(

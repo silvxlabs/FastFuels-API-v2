@@ -871,18 +871,6 @@ def _inventory_csv_body(df) -> str:
 
 
 router.include_router(tree_router, prefix="/tree")
-router.include_router(
-    modifications_router,
-    prefix="/{inventory_id}/modifications",
-    tags=["Inventories - Modifications"],
-)
-router.include_router(
-    treatments_router,
-    prefix="/{inventory_id}/treatments",
-    tags=["Inventories - Treatments"],
-)
-router.include_router(
-    exports_router,
-    prefix="/{inventory_id}/exports",
-    tags=["Inventories - Exports"],
-)
+router.include_router(modifications_router, prefix="/{inventory_id}/modifications")
+router.include_router(treatments_router, prefix="/{inventory_id}/treatments")
+router.include_router(exports_router, prefix="/{inventory_id}/exports")

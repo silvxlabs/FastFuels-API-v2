@@ -35,6 +35,7 @@ from api.resources.features.cache import (
 )
 from api.resources.features.crown.router import router as crown_router
 from api.resources.features.disturbance.router import router as disturbance_router
+from api.resources.features.exports.router import router as feature_exports_router
 from api.resources.features.layerset.router import router as layerset_router
 from api.resources.features.road.router import router as road_router
 from api.resources.features.schema import (
@@ -590,3 +591,4 @@ router.include_router(layerset_router, prefix="/layerset")
 router.include_router(crown_router, prefix="/crown")
 router.include_router(building_router, prefix="/building")
 router.include_router(disturbance_router, prefix="/disturbance")
+router.include_router(feature_exports_router, prefix="/{feature_id}/exports")

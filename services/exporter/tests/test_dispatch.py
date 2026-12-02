@@ -4,6 +4,8 @@ Unit tests for exporter dispatch module.
 Tests routing logic without external dependencies.
 """
 
+from unittest.mock import patch
+
 import pytest
 from exporter.dispatch import dispatch_handler
 from exporter.errors import ProcessingError
@@ -123,6 +125,24 @@ class TestDispatchHandler:
 
         if isinstance(exc_info.value, ProcessingError):
             assert exc_info.value.code != "UNKNOWN_FORMAT"
+
+    @pytest.mark.parametrize(
+        "fmt", ["parquet", "geopackage", "geodatabase", "shapefile"]
+    )
+    def test_feature_source_routes_to_feature_handler(self, fmt):
+        """A source with feature_id goes to the feature handler, even for
+        format names inventories also use."""
+        export = {"id": "e", "source": {"name": fmt, "feature_id": "f"}}
+        with patch(f"exporter.handlers.feature.export_{fmt}") as handler:
+            dispatch_handler(export, self._noop_progress)
+        handler.assert_called_once()
+
+    @pytest.mark.parametrize("fmt", ["parquet", "geopackage"])
+    def test_inventory_source_routes_to_inventory_handler(self, fmt):
+        export = {"id": "e", "source": {"name": fmt, "inventory_id": "i"}}
+        with patch(f"exporter.handlers.inventory.export_{fmt}") as handler:
+            dispatch_handler(export, self._noop_progress)
+        handler.assert_called_once()
 
     def test_missing_source_raises(self):
         """Export without source field raises KeyError."""

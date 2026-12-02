@@ -68,7 +68,7 @@ wildfire simulation models such as **QUIC-Fire**, **FIRETEC**, and **FDS**.
 - **Grids** — rasterized surface, canopy, and topography fields aligned to a
   domain's grid.
 - **Exports** — packaged outputs (Zarr, NetCDF, QUIC-Fire inputs, …) generated
-  from a domain's inventories and grids.
+  from a domain's inventories, features, and grids.
 
 ## Design
 
@@ -108,7 +108,7 @@ OPENAPI_TAGS = [
     },
     {
         "name": "Exports",
-        "description": "Packaged outputs generated from a domain's inventories and grids.",
+        "description": "Packaged outputs generated from a domain's inventories, features, and grids.",
     },
     {
         "name": "Point Clouds",

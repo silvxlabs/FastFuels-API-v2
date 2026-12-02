@@ -20,6 +20,10 @@ Auth modes (--auth):
 
     uv run scripts/audit_logs.py --hours 24
     uv run scripts/audit_logs.py --hours 24 --auth rest --out digest.md
+
+The digest also has an outside-source outage section. It counts the API's
+SOURCE_UNAVAILABLE lines (#831) by source for each of the last --outage-days
+days, and flags a source that failed on each of the last two days.
 """
 
 import argparse
@@ -62,6 +66,11 @@ ID_KEYS = (
     "job_id",
     "task_id",
 )
+
+# The API logs one WARNING line with this code and a `source` field for each
+# 503 it returns because an outside data source failed (#831).
+OUTAGE_CODE = "SOURCE_UNAVAILABLE"
+API_SERVICE = "api-v2-prod"
 
 # Lines that mark a lost job but reach stderr with no severity: gunicorn's
 # OOM kill notice, and a worker's retry giving up on a crashed first attempt.
@@ -127,6 +136,15 @@ def build_filter(services, min_severity, start, end):
     return (
         f'resource.type="cloud_run_revision" AND ({svc}) '
         f"AND (severity>={min_severity} OR {lost}) "
+        f'AND timestamp>="{start.isoformat()}" AND timestamp<"{end.isoformat()}"'
+    )
+
+
+def build_outage_filter(start, end):
+    return (
+        f'resource.type="cloud_run_revision" '
+        f'AND resource.labels.service_name="{API_SERVICE}" '
+        f'AND jsonPayload.code="{OUTAGE_CODE}" '
         f'AND timestamp>="{start.isoformat()}" AND timestamp<"{end.isoformat()}"'
     )
 
@@ -306,6 +324,70 @@ def to_entry(raw):
     )
 
 
+def fetch_outages(raw_iter, limit):
+    """(timestamp, source) for each SOURCE_UNAVAILABLE line."""
+    out = []
+    for raw in raw_iter:
+        payload = raw.get("jsonPayload") or {}
+        out.append((raw.get("timestamp", ""), str(payload.get("source") or "?")))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def outage_rows(outages, end, days):
+    """Per source: counts for each trailing day (newest first), first, last,
+    and whether it failed on each of the last two days."""
+    by_source = defaultdict(list)
+    for ts, source in outages:
+        by_source[source].append(ts)
+    rows = []
+    for source, stamps in sorted(by_source.items()):
+        per_day = [0] * days
+        for ts in stamps:
+            age = end - datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            day = int(age.total_seconds() // 86400)
+            if 0 <= day < days:
+                per_day[day] += 1
+        persistent = days >= 2 and per_day[0] > 0 and per_day[1] > 0
+        rows.append((source, per_day, min(stamps), max(stamps), persistent))
+    return rows
+
+
+def render_outages(outages, entries, start, end, days):
+    lines = ["## Outside-source outages (SOURCE_UNAVAILABLE)", ""]
+    if not outages:
+        lines.append(f"None in the last {days} days.")
+        lines.append("")
+        return lines
+    heads = ["last 24 h"] + [f"{d * 24}-{(d + 1) * 24} h ago" for d in range(1, days)]
+    lines.append("| source | " + " | ".join(heads) + " | first | last | flag |")
+    lines.append("|---" * (len(heads) + 4) + "|")
+    for source, per_day, first, last, persistent in outage_rows(outages, end, days):
+        flag = "FAILING 2+ DAYS" if persistent else ""
+        counts = " | ".join(str(n) for n in per_day)
+        lines.append(f"| {source} | {counts} | {first[:19]} | {last[:19]} | {flag} |")
+    lines.append("")
+    api_503 = sum(
+        1
+        for en in entries
+        if en.service == API_SERVICE and en.http and en.http.get("status") == 503
+    )
+    in_window = sum(
+        1
+        for ts, _ in outages
+        if start <= datetime.fromisoformat(ts.replace("Z", "+00:00")) < end
+    )
+    lines.append(
+        f"Digest window: {in_window} SOURCE_UNAVAILABLE lines and {api_503} "
+        f"{API_SERVICE} 503 request logs. Cloud Run logs each of these 503s at "
+        "ERROR, so they also appear in the request-log table below. If the 503 "
+        "count is higher, some 503s have another cause."
+    )
+    lines.append("")
+    return lines
+
+
 def fetch(raw_iter, limit):
     out = []
     for raw in raw_iter:
@@ -359,7 +441,9 @@ def severity_rank(s):
     return order.index(s) if s in order else len(order)
 
 
-def render_markdown(entries, clusters, services, start, end, truncated):
+def render_markdown(
+    entries, clusters, services, start, end, truncated, outages=(), outage_days=3
+):
     lines = []
     lines.append(
         f"# Cloud Run log digest {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M} UTC"
@@ -400,6 +484,7 @@ def render_markdown(entries, clusters, services, start, end, truncated):
         ):
             lines.append(f"| {s} | {st} | {n} |")
         lines.append("")
+    lines.extend(render_outages(outages, entries, start, end, outage_days))
     for s in services:
         cl = [c for c in clusters if c.service == s]
         if not cl:
@@ -456,6 +541,12 @@ def main(argv=None):
         default="client",
         help="client: google-cloud-logging with ADC or GCP_SA_KEY_*; rest: bare HTTPS, token injected by a proxy or GCP_ACCESS_TOKEN",
     )
+    p.add_argument(
+        "--outage-days",
+        type=int,
+        default=3,
+        help="days of SOURCE_UNAVAILABLE history in the outage section",
+    )
     p.add_argument("--out", help="write Markdown digest here (default: stdout)")
     p.add_argument(
         "--json", dest="json_out", help="also write clusters + entries as JSON"
@@ -469,8 +560,13 @@ def main(argv=None):
     )
     start = end - timedelta(hours=args.hours)
     flt = build_filter(args.services, args.min_severity, start, end)
+    outage_start = end - timedelta(days=args.outage_days)
+    outage_flt = build_outage_filter(outage_start, end)
     if args.auth == "rest":
-        raw_iter = iter_rest(args.project, flt)
+
+        def entries_for(f):
+            return iter_rest(args.project, f)
+
     else:
         creds = credentials_from_env()
         client = (
@@ -478,11 +574,24 @@ def main(argv=None):
             if creds
             else gcl.Client(project=args.project)
         )
-        raw_iter = iter_client(client, flt)
-    entries = fetch(raw_iter, args.limit)
+
+        def entries_for(f):
+            return iter_client(client, f)
+
+    entries = fetch(entries_for(flt), args.limit)
     truncated = len(entries) >= args.limit
     clusters = cluster(entries)
-    md = render_markdown(entries, clusters, args.services, start, end, truncated)
+    outages = fetch_outages(entries_for(outage_flt), args.limit)
+    md = render_markdown(
+        entries,
+        clusters,
+        args.services,
+        start,
+        end,
+        truncated,
+        outages,
+        args.outage_days,
+    )
 
     if args.out:
         with open(args.out, "w") as f:
@@ -495,6 +604,7 @@ def main(argv=None):
                 {
                     "window": {"start": start.isoformat(), "end": end.isoformat()},
                     "filter": flt,
+                    "outages": [{"timestamp": t, "source": s} for t, s in outages],
                     "truncated": truncated,
                     "clusters": [asdict(c) for c in clusters],
                     "entries": [asdict(e) for e in entries],

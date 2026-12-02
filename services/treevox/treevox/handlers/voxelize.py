@@ -24,6 +24,7 @@ import os
 import time
 import zlib
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -586,6 +587,114 @@ class _InProcessPool:
         return [fn(item) for item in items]
 
 
+def _overlap(a: slice, b: slice) -> slice | None:
+    start, stop = max(a.start, b.start), min(a.stop, b.stop)
+    return slice(start, stop) if start < stop else None
+
+
+def _relative(s: slice, origin: slice) -> slice:
+    return slice(s.start - origin.start, s.stop - origin.start)
+
+
+class _CarriedUnions:
+    """Builds each batch's union in memory, so the batch loop reads no store.
+
+    The store holds only fill values when the loop starts, and only batch
+    writes change it, in batch order. So a batch's union equals the fill
+    values with the merged union of each earlier batch laid over it, in batch
+    order. Each batch keeps only the cells that later unions overlap: the
+    halo strips.
+    """
+
+    def __init__(self, unions: list[tuple[slice, slice]], nz: int, keys: list[str]):
+        self._unions = unions
+        self._index = {
+            (y.start, y.stop, x.start, x.stop): k for k, (y, x) in enumerate(unions)
+        }
+        self._nz = nz
+        self._keys = keys
+        self._pieces: dict[int, list] = {}
+
+    def union(self, union_y: slice, union_x: slice) -> xr.Dataset:
+        k = self._index[(union_y.start, union_y.stop, union_x.start, union_x.stop)]
+        pieces = self._pieces.pop(k, [])
+        shape = (self._nz, union_y.stop - union_y.start, union_x.stop - union_x.start)
+        data = {}
+        for key in self._keys:
+            dtype, fill = storage.BAND_SPECS[key]
+            arr = np.full(shape, fill, dtype=dtype)
+            for (ys, xs), arrays in pieces:
+                arr[:, _relative(ys, union_y), _relative(xs, union_x)] = arrays[key]
+            data[key] = (("z", "y", "x"), arr)
+        return xr.Dataset(data)
+
+    def keep(self, merged: xr.Dataset, union_y: slice, union_x: slice) -> None:
+        k = self._index[(union_y.start, union_y.stop, union_x.start, union_x.stop)]
+        for later in range(k + 1, len(self._unions)):
+            ys = _overlap(union_y, self._unions[later][0])
+            xs = _overlap(union_x, self._unions[later][1])
+            if ys is None or xs is None:
+                continue
+            rel_y, rel_x = _relative(ys, union_y), _relative(xs, union_x)
+            arrays = {
+                key: merged[key].values[:, rel_y, rel_x].copy() for key in self._keys
+            }
+            self._pieces.setdefault(later, []).append(((ys, xs), arrays))
+
+
+class _BackgroundWriter:
+    """Writes merged unions on one thread while the next batch runs.
+
+    Only one write is in flight, because two writes that share a store chunk
+    would race on its read-modify-write. `submit` waits for the write before.
+    """
+
+    def __init__(self, path: str, grid_id: str):
+        self._path = path
+        self._grid_id = grid_id
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._pending: Future | None = None
+        self.write_time = 0.0
+        self.wait_time = 0.0
+
+    def __enter__(self) -> _BackgroundWriter:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._executor.shutdown(wait=True)
+
+    def submit(
+        self, merged: xr.Dataset, union_y: slice, union_x: slice, label: str
+    ) -> None:
+        self.wait()
+        self._pending = self._executor.submit(
+            self._write, merged, union_y, union_x, label
+        )
+
+    def wait(self) -> None:
+        """Wait for the write in flight; raise its error if it failed."""
+        pending, self._pending = self._pending, None
+        if pending is None:
+            return
+        start = time.monotonic()
+        try:
+            self.write_time += pending.result()
+        finally:
+            self.wait_time += time.monotonic() - start
+
+    def _write(
+        self, merged: xr.Dataset, union_y: slice, union_x: slice, label: str
+    ) -> float:
+        start = time.monotonic()
+        storage.write_union(self._path, merged, union_y, union_x)
+        elapsed = time.monotonic() - start
+        logger.info(
+            f"Combined writing of batch {label} completed in {elapsed:.2f}s",
+            extra={"grid_id": self._grid_id},
+        )
+        return elapsed
+
+
 def _process_batch(
     pool,
     batch: list[tuple[int, int]],
@@ -598,8 +707,14 @@ def _process_batch(
     grid_id: str,
     path: str,
     footprints: dict[int, measured_crown.Footprint] | None = None,
+    carried: _CarriedUnions | None = None,
+    writer: _BackgroundWriter | None = None,
 ) -> dict:
     """Run one batch: union-read → split payloads → pool.map → merge → write.
+
+    With `carried`, the union comes from memory instead of a store read, and
+    the merged union is kept for later batches. With `writer`, the write runs
+    in the background and its time is counted by the writer.
 
     Logs three per-batch phase timings (read / process / write) and one
     line per chunk with worker pid + tree count — matches v1's log shape
@@ -615,7 +730,10 @@ def _process_batch(
     )
 
     read_start = time.monotonic()
-    union_ds = storage.read_union(path, union_y, union_x)
+    if carried is None:
+        union_ds = storage.read_union(path, union_y, union_x)
+    else:
+        union_ds = carried.union(union_y, union_x)
     assert not union_ds.chunks, (
         "read_union must materialize — workers cannot receive lazy dask arrays"
     )
@@ -680,13 +798,19 @@ def _process_batch(
 
     write_start = time.monotonic()
     merged = storage.masked_merge(union_ds, results, union_y, union_x)
-    storage.write_union(path, merged, union_y, union_x)
-    write_time = time.monotonic() - write_start
-    logger.info(
-        f"Combined writing of batch {batch_idx}/{num_batches} completed in "
-        f"{write_time:.2f}s",
-        extra={"grid_id": grid_id},
-    )
+    if carried is not None:
+        carried.keep(merged, union_y, union_x)
+    if writer is not None:
+        writer.submit(merged, union_y, union_x, f"{batch_idx}/{num_batches}")
+        write_time = 0.0
+    else:
+        storage.write_union(path, merged, union_y, union_x)
+        write_time = time.monotonic() - write_start
+        logger.info(
+            f"Combined writing of batch {batch_idx}/{num_batches} completed in "
+            f"{write_time:.2f}s",
+            extra={"grid_id": grid_id},
+        )
 
     batch_stats = {
         "read_time": read_time,
@@ -724,6 +848,10 @@ def _run_voxelization_batches(
 
     A one-chunk job skips the Pool and runs its chunk in this process.
 
+    A multi-batch job builds each union in memory (`_CarriedUnions`) and
+    writes each batch in the background (`_BackgroundWriter`). This relies on
+    the store holding only fill values when the loop starts.
+
     `chunk_indices` is precomputed once via `groupby(...).indices` so each
     chunk lookup in `_build_payloads` is O(k) instead of allocating a
     full-length boolean mask per chunk per batch.
@@ -757,7 +885,20 @@ def _run_voxelization_batches(
         if in_process
         else ctx.Pool(processes=num_workers)
     )
-    with pool_context as pool:
+    carried = None
+    writer_context = contextlib.nullcontext()
+    if num_batches > 1:
+        dims = layout.dims
+        unions = [
+            voxelize.batch_union_slices(
+                b, dims["ny"], dims["nx"], layout.chunk_xy, layout.halo_cells
+            )
+            for b in batches
+        ]
+        carried = _CarriedUnions(unions, dims["nz"], layout.requested_keys)
+        writer_context = _BackgroundWriter(path, grid_id)
+
+    with pool_context as pool, writer_context as writer:
         for i, batch in enumerate(batches):
             logger.info(
                 f"Starting batch {i + 1}/{num_batches} with {len(batch)} chunks",
@@ -775,6 +916,8 @@ def _run_voxelization_batches(
                 grid_id,
                 path,
                 footprints,
+                carried,
+                writer,
             )
 
             if footprints is not None:
@@ -793,6 +936,14 @@ def _run_voxelization_batches(
 
             pct = 15 + int(75 * (i + 1) / num_batches)
             progress(f"Voxelizing batch {i + 1}/{num_batches}...", pct)
+
+        if writer is not None:
+            writer.wait()
+            stats.write_time += writer.write_time
+            logger.info(
+                f"Waited {writer.wait_time:.2f}s for background writes",
+                extra={"grid_id": grid_id},
+            )
 
     return stats
 

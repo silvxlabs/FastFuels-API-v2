@@ -9,6 +9,7 @@ wire together correctly with all I/O + mp mocked out.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import os
@@ -1379,6 +1380,13 @@ def _stand(n=27, size=40.0, seed=3):
 
 
 def _start_single_chunk_job(tmp_path, df, source, size=40.0, **layout_kwargs):
+    """Plan and init a one-chunk local zarr store."""
+    layout, path, prepared = _start_job(tmp_path, df, source, size, **layout_kwargs)
+    assert len(layout.chunk_locations) == 1
+    return layout, path, prepared
+
+
+def _start_job(tmp_path, df, source, size=40.0, **layout_kwargs):
     """Plan and init a local zarr store; return what a batch run needs."""
     from treevox import storage
 
@@ -1391,7 +1399,6 @@ def _start_single_chunk_job(tmp_path, df, source, size=40.0, **layout_kwargs):
         "bands": [{"key": k} for k in SINGLE_CHUNK_BANDS],
     }
     layout = handler._plan_grid_layout(grid, domain, df, **layout_kwargs)
-    assert len(layout.chunk_locations) == 1
     path = str(tmp_path / "grid.zarr")
     storage.init_store(
         path,
@@ -1587,3 +1594,142 @@ class TestSingleChunkInProcess:
         get_context.return_value.Pool.assert_not_called()
         assert exc.value.code == "BIOMASS_COMPONENT_NOT_IMPLEMENTED"
         assert "fine biomass" in exc.value.message
+
+
+# Multi-batch jobs carry halo overlaps in memory and write in the background (#839).
+
+
+class TestMultiBatchCarryAndBackgroundWrites:
+    CHUNK_XY = 20
+
+    @pytest.fixture
+    def job(self, tmp_path, monkeypatch):
+        """A 4 x 4 chunk job, two chunks per batch, run in this process."""
+        monkeypatch.setattr(handler.voxelize, "CHUNK_SIZE_HORIZONTAL", self.CHUNK_XY)
+        monkeypatch.setattr(handler, "_pick_worker_count", lambda: 2)
+        monkeypatch.setattr(
+            handler.multiprocessing,
+            "get_context",
+            lambda _: SimpleNamespace(
+                Pool=lambda processes: contextlib.nullcontext(handler._InProcessPool())
+            ),
+        )
+        source = _base_grid()["source"]
+        df = _stand(n=60, size=80.0)
+
+        def start(name):
+            return _start_job(tmp_path / name, df, source, size=80.0)
+
+        return source, start
+
+    def _run_sequential(self, layout, path, prepared, source, carried=None):
+        """The read-merge-write loop without carry or background writes."""
+        chunk_indices = prepared.groupby(["row_chunk", "col_chunk"], sort=False).indices
+        batches = handler.voxelize.chunk_batches(layout.chunk_locations, 2)
+        for i, batch in enumerate(batches):
+            handler._process_batch(
+                handler._InProcessPool(),
+                batch,
+                i + 1,
+                len(batches),
+                prepared,
+                chunk_indices,
+                layout,
+                source,
+                "g-839",
+                path,
+                carried=carried,
+            )
+        return batches
+
+    def _unions(self, layout, batches):
+        dims = layout.dims
+        return [
+            handler.voxelize.batch_union_slices(
+                b, dims["ny"], dims["nx"], layout.chunk_xy, layout.halo_cells
+            )
+            for b in batches
+        ]
+
+    def test_matches_the_sequential_loop(self, job):
+        source, start = job
+        layout, path, prepared = start("new")
+        stats = handler._run_voxelization_batches(
+            prepared, layout, source, "g-839", path, lambda *a, **k: None
+        )
+        assert len(stats.per_batch) == 8
+        assert stats.read_time < 1.0
+
+        layout, base_path, prepared = start("old")
+        self._run_sequential(layout, base_path, prepared, source)
+
+        new, old = _read_store(path), _read_store(base_path)
+        for key in SINGLE_CHUNK_BANDS:
+            a, b = new[key].values, old[key].values
+            assert a.dtype == b.dtype and np.array_equal(a, b), key
+        assert new["volume_fraction"].values.any()
+
+    def test_carried_union_equals_a_store_read(self, job, monkeypatch):
+        from treevox import storage
+
+        source, start = job
+        layout, path, prepared = start("carry")
+        batches = handler.voxelize.chunk_batches(layout.chunk_locations, 2)
+        carried = handler._CarriedUnions(
+            self._unions(layout, batches), layout.dims["nz"], layout.requested_keys
+        )
+        built = carried.union
+        checked = []
+
+        def union(union_y, union_x):
+            ds = built(union_y, union_x)
+            read = storage.read_union(path, union_y, union_x)
+            for key in layout.requested_keys:
+                a, b = ds[key].values, read[key].values
+                assert a.dtype == b.dtype and np.array_equal(a, b), key
+            checked.append(union_y)
+            return ds
+
+        monkeypatch.setattr(carried, "union", union)
+        self._run_sequential(layout, path, prepared, source, carried=carried)
+        assert len(checked) == len(batches) == 8
+
+    def test_failed_background_write_fails_the_job(self, job, monkeypatch):
+        source, start = job
+        layout, path, prepared = start("fail")
+        calls = []
+
+        def write_union(*args):
+            calls.append(args)
+            if len(calls) == 2:
+                raise OSError("GCS write failed")
+
+        monkeypatch.setattr(handler.storage, "write_union", write_union)
+        with pytest.raises(OSError, match="GCS write failed"):
+            handler._run_voxelization_batches(
+                prepared, layout, source, "g-839", path, lambda *a, **k: None
+            )
+        # The loop stops at the next write, not at the end of the job.
+        assert len(calls) == 2
+
+    def test_one_batch_job_creates_no_writer(self, monkeypatch):
+        df = pd.DataFrame({"row_chunk": [0], "col_chunk": [0]})
+        layout = SimpleNamespace(chunk_locations=[(0, 0)])
+        stats = {
+            "read_time": 0.0,
+            "process_time": 0.0,
+            "write_time": 0.0,
+            "num_trees": 0,
+            "empty_chunks": 0,
+            "num_chunks": 1,
+        }
+        seen = []
+        monkeypatch.setattr(
+            handler, "_process_batch", lambda *a: seen.append(a[-2:]) or stats
+        )
+        with patch.object(handler, "_BackgroundWriter") as writer:
+            handler._run_voxelization_batches(
+                df, layout, {}, "g1", "p", lambda *a, **k: None
+            )
+        writer.assert_not_called()
+        assert seen == [(None, None)]

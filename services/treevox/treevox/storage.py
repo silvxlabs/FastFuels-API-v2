@@ -9,7 +9,7 @@ regions by returning numpy buffers; the voxelize handler merges them into a
 halo-extended union Dataset and writes the region back with
 `to_zarr(region=...)`.
 
-See TREEVOX.md "Concurrency & Runtime Constraints" for the ten design
+See TREEVOX.md "Concurrency & Runtime Constraints" for the eleven design
 constraints this file enforces.
 """
 

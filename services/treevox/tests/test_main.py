@@ -249,7 +249,7 @@ class TestErrorsModuleSurface:
 
     def test_processing_error_to_dict_includes_code_and_message(self):
         err = ProcessingError(code="X", message="m")
-        assert err.to_dict() == {"code": "X", "message": "m"}
+        assert err.to_dict() == {"code": "X", "message": "m", "retryable": False}
 
     def test_processing_error_to_dict_includes_optional_fields(self):
         err = ProcessingError(code="X", message="m", suggestion="s", traceback="tb")

@@ -18,12 +18,13 @@ import GDAL: the API imports this module.
 
 import logging
 import math
-import time
 
 import geopandas as gpd
 import requests
 from shapely.geometry import box, shape
 from shapely.ops import unary_union
+
+from lib.http_retry import get_with_retries
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,23 @@ class TnmSearchError(Exception):
 
 class LidarIndexError(Exception):
     """The 3DEP lidar work-unit query failed or returned an unusable response."""
+
+
+class S1mListingError(Exception):
+    """The S1M tile listing on the USGS S3 bucket failed."""
+
+
+# Bounds each S3 listing request. botocore's "standard" retry mode backs off
+# with jitter between attempts.
+_S3_CONFIG = {
+    "connect_timeout": 5,
+    "read_timeout": 10,
+    "retries": {"max_attempts": 2, "mode": "standard"},
+}
+
+# s3fs runs its own retry loop (5 tries by default) around botocore's. One try
+# leaves botocore's 2 attempts as the only retries, about 30 s per tile at most.
+_S3FS_TRIES = 1
 
 
 def s1m_tile_path(ty: int, tx: int) -> tuple[str, str]:
@@ -95,6 +113,10 @@ def discover_s1m_tiles(
 
     Returns:
         Tuple of (tile_urls, acquisition_dates). Empty lists if tiles not found.
+
+    Raises:
+        S1mListingError: If the bucket cannot be listed. A missing tile is not
+            an error: it returns empty lists.
     """
     import s3fs
 
@@ -109,7 +131,10 @@ def discover_s1m_tiles(
     tile_min_y = int(math.floor(min_y / 10000))
     tile_max_y = int(math.floor(max_y / 10000))
 
-    fs = s3fs.S3FileSystem(anon=True)
+    fs = s3fs.S3FileSystem(anon=True, config_kwargs=_S3_CONFIG)
+    # s3fs caches instances by their arguments, and only this function passes
+    # _S3_CONFIG, so this setting does not reach other S3 readers.
+    fs.retries = _S3FS_TRIES
     urls = []
     dates = []
 
@@ -135,9 +160,12 @@ def discover_s1m_tiles(
                 parts = filename.replace(".tif", "").split("_")
                 if len(parts) >= 3:
                     dates.append(parts[-1])
-            except Exception as e:
-                logger.warning(f"S1M tile listing failed for {s3_dir}: {e}")
+            except FileNotFoundError:
                 return [], []
+            except Exception as e:
+                raise S1mListingError(
+                    f"S1M tile listing failed for {s3_dir}: {e}"
+                ) from e
 
     return urls, sorted(set(dates))
 
@@ -196,7 +224,7 @@ def discover_lidar_project_tiles(
         roi: Region of interest. Its bounding box is searched.
         timeout: Seconds allowed for each HTTP request.
         attempts: Tries per page. Timeouts, connection errors and 5xx
-            responses are retried with a short backoff.
+            responses are retried with a short, jittered backoff.
 
     Returns:
         Tuple of (tile_urls, publication_dates). Dates are unique
@@ -232,12 +260,16 @@ def discover_lidar_project_tiles(
     return urls, dates
 
 
-def lidar_coverage_fraction(roi: gpd.GeoDataFrame, timeout: float = 30.0) -> float:
+def lidar_coverage_fraction(
+    roi: gpd.GeoDataFrame, timeout: float = 30.0, attempts: int = 1
+) -> float:
     """Fraction of the ROI's bounding box where 3DEP lidar was collected.
 
     Args:
         roi: Region of interest. Its bounding box is measured.
-        timeout: Seconds allowed for the HTTP request.
+        timeout: Seconds allowed for each HTTP request.
+        attempts: Tries. Timeouts, connection errors and 5xx responses are
+            retried with a short, jittered backoff.
 
     Returns:
         A fraction from 0 to 1.
@@ -260,7 +292,9 @@ def lidar_coverage_fraction(roi: gpd.GeoDataFrame, timeout: float = 30.0) -> flo
         "f": "geojson",
     }
     try:
-        response = requests.get(LIDAR_WORK_UNITS_URL, params=params, timeout=timeout)
+        response = get_with_retries(
+            LIDAR_WORK_UNITS_URL, params=params, timeout=timeout, attempts=attempts
+        )
         response.raise_for_status()
         body = response.json()
     except (requests.RequestException, ValueError) as e:
@@ -279,34 +313,19 @@ def lidar_coverage_fraction(roi: gpd.GeoDataFrame, timeout: float = 30.0) -> flo
 
 def _search_tnm(params: dict, timeout: float, attempts: int) -> dict:
     """Fetch one page of TNM product search results."""
-    error: Exception | None = None
-    for attempt in range(attempts):
-        if attempt:
-            time.sleep(2**attempt)
-        try:
-            response = requests.get(TNM_PRODUCTS_URL, params=params, timeout=timeout)
-        except (requests.Timeout, requests.ConnectionError) as e:
-            error = e
-            logger.warning(f"TNM product search attempt {attempt + 1} failed: {e}")
-            continue
-        if response.status_code >= 500:
-            error = requests.HTTPError(f"HTTP {response.status_code}")
-            logger.warning(
-                f"TNM product search attempt {attempt + 1} failed: "
-                f"HTTP {response.status_code}"
-            )
-            continue
-        try:
-            response.raise_for_status()
-            body = response.json()
-        except (requests.HTTPError, ValueError) as e:
-            raise TnmSearchError(f"TNM product search failed: {e}") from e
-        if body.get("errors") or not isinstance(body.get("items"), list):
-            raise TnmSearchError(
-                f"TNM product search returned an error: {body.get('errors')}"
-            )
-        body.setdefault("total", 0)
-        return body
-    raise TnmSearchError(
-        f"TNM product search failed after {attempts} attempt(s): {error}"
-    ) from error
+    try:
+        response = get_with_retries(
+            TNM_PRODUCTS_URL, params=params, timeout=timeout, attempts=attempts
+        )
+        response.raise_for_status()
+        body = response.json()
+    except (requests.RequestException, ValueError) as e:
+        raise TnmSearchError(
+            f"TNM product search failed after {attempts} attempt(s): {e}"
+        ) from e
+    if body.get("errors") or not isinstance(body.get("items"), list):
+        raise TnmSearchError(
+            f"TNM product search returned an error: {body.get('errors')}"
+        )
+    body.setdefault("total", 0)
+    return body

@@ -25,7 +25,7 @@ from shapely.geometry import box
 from xarray import DataArray
 
 from lib.errors import ProcessingError
-from lib.threedep import TnmSearchError
+from lib.threedep import S1mListingError, TnmSearchError
 
 # Helpers
 
@@ -427,6 +427,19 @@ class TestTileDiscovery:
         with pytest.raises(ProcessingError) as exc_info:
             fetch_topography(_make_roi(), 2, ["elevation"], MagicMock())
         assert exc_info.value.code == "TILE_SOURCE_UNAVAILABLE"
+        assert exc_info.value.retryable is True
+
+    @patch("griddle.handlers.threedep.discover_s1m_tiles")
+    @patch("griddle.handlers.threedep.discover_lidar_project_tiles")
+    def test_s1m_listing_failure_does_not_fall_back(self, mock_projects, mock_s1m):
+        """An S3 outage must not silently swap S1M for lidar project tiles."""
+        mock_s1m.side_effect = S1mListingError("503 SlowDown")
+
+        with pytest.raises(ProcessingError) as exc_info:
+            fetch_topography(_make_roi(), 1, ["elevation"], MagicMock())
+        assert exc_info.value.code == "TILE_SOURCE_UNAVAILABLE"
+        assert exc_info.value.retryable is True
+        mock_projects.assert_not_called()
 
 
 # _fetch_and_mosaic_tiles (mocked RasterConnection)

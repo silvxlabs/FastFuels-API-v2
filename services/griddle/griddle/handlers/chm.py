@@ -203,6 +203,7 @@ def _process_intersecting_tiles(
             ),
             suggestion="Retry the request in a few minutes.",
             traceback=traceback.format_exc(),
+            retryable=True,
         )
 
     try:

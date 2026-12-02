@@ -6,13 +6,20 @@ Per-owner usage quotas (epic #340).
 Each resource-creating endpoint calls ``enforce_create_quotas()`` before
 writing; if the owner is over an active-jobs limit, a structured 429 is raised.
 The limits come from ``resolve_quotas()``, which layers an owner's tier and overrides on top of the defaults.
+
+The structured 503 for a failed outside data source (#831) lives here too, next
+to the 429 it is modeled on.
 """
 
 import asyncio
+import json
 import logging
 import os
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
+from enum import StrEnum
+from typing import NoReturn
 
 from fastapi import BackgroundTasks, HTTPException, Request, Response, status
 from google.cloud import firestore
@@ -422,6 +429,82 @@ def _raise_quota_exceeded(
         ).model_dump(mode="json", exclude_none=True),
         headers=all_headers or None,
     )
+
+
+class OutsideSource(StrEnum):
+    """Outside data services the API reads while it handles a request."""
+
+    usgs_3dep_lidar_index = "usgs_3dep_lidar_index"
+    usgs_tnm = "usgs_tnm"
+    usgs_3dep_s3 = "usgs_3dep_s3"
+    usgs_lidar_catalog = "usgs_lidar_catalog"
+    lfps = "lfps"
+
+
+class SourceUnavailableDetail(BaseModel):
+    """Structured ``detail`` for a 503: an outside data source failed.
+
+    The API created nothing, so the client can send the same request again.
+    """
+
+    code: str = Field("SOURCE_UNAVAILABLE", description="Machine-readable error code.")
+    source: OutsideSource = Field(
+        ..., description="The outside data source that failed."
+    )
+    message: str = Field(..., description="Human-readable explanation and next steps.")
+
+
+# Declared by every route that reads an outside data source during the request,
+# so the 503 is part of the OpenAPI surface.
+SOURCE_503_RESPONSE: dict = {
+    status.HTTP_503_SERVICE_UNAVAILABLE: {
+        "model": SourceUnavailableDetail,
+        "description": (
+            "An outside data source (USGS or LANDFIRE) did not respond, so the "
+            "request could not finish. `detail.source` names the source. "
+            "Nothing was created, so the same request is safe to send again: "
+            "retry with exponential back-off. There is no `Retry-After` "
+            "header, because the recovery time is not known."
+        ),
+    }
+}
+
+
+class _StructuredLogHandler(logging.Handler):
+    """Write each record as one JSON line, so Cloud Logging stores ``severity``,
+    ``code`` and ``source`` as fields of ``jsonPayload``."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        entry = {
+            "severity": record.levelname,
+            "message": record.getMessage(),
+            "code": "SOURCE_UNAVAILABLE",
+            "source": getattr(record, "source", None),
+        }
+        print(json.dumps(entry), file=sys.stderr)
+
+
+_source_logger = logging.getLogger(f"{__name__}.source_unavailable")
+_source_logger.addHandler(_StructuredLogHandler())
+
+
+def raise_source_unavailable(
+    source: OutsideSource, message: str, error: Exception
+) -> NoReturn:
+    """Raise a structured 503 for a failed outside source, and log it at WARNING.
+
+    Use it only before anything is written, so a 503 always means that
+    nothing was created.
+    """
+    _source_logger.warning(
+        f"Outside source {source} unavailable: {error}", extra={"source": source}
+    )
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=SourceUnavailableDetail(source=source, message=message).model_dump(
+            mode="json"
+        ),
+    ) from error
 
 
 # Weekly dispatch budgets (#431). One Firestore doc per owner per ISO week at

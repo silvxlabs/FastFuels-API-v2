@@ -135,7 +135,44 @@ def test_latest_release_fetch_failure_is_processing_error():
         with pytest.raises(ProcessingError) as exc:
             overture_source.latest_release()
     assert exc.value.code == "OVERTURE_SOURCE_READ_FAILED"
+    assert exc.value.retryable is True
     assert isinstance(exc.value.__cause__, OSError)
+
+
+def _urlopen_response(body: bytes) -> MagicMock:
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = body
+    return response
+
+
+@patch.object(overture_source.time, "sleep")
+def test_fetch_retries_transient_errors(mock_sleep):
+    with patch.object(
+        overture_source.urllib.request,
+        "urlopen",
+        side_effect=[
+            overture_source.urllib.error.URLError("reset"),
+            overture_source.urllib.error.HTTPError(CATALOG_URL, 503, "", {}, None),
+            _urlopen_response(b"{}"),
+        ],
+    ) as mock_open:
+        assert overture_source.fetch(CATALOG_URL) == b"{}"
+    assert mock_open.call_count == 3
+    assert mock_sleep.call_count == 2
+
+
+@patch.object(overture_source.time, "sleep")
+def test_fetch_does_not_retry_404(mock_sleep):
+    with patch.object(
+        overture_source.urllib.request,
+        "urlopen",
+        side_effect=overture_source.urllib.error.HTTPError(
+            INDEX_URL, 404, "", {}, None
+        ),
+    ) as mock_open:
+        with pytest.raises(overture_source.urllib.error.HTTPError):
+            overture_source.fetch(INDEX_URL)
+    mock_open.assert_called_once()
 
 
 @pytest.mark.parametrize(

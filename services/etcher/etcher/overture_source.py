@@ -20,7 +20,10 @@ GiB outside Arrow's memory pool.
 
 import json
 import logging
+import random
 import re
+import time
+import urllib.error
 import urllib.request
 from datetime import date
 
@@ -39,6 +42,7 @@ logger = logging.getLogger(__name__)
 OVERTURE_REGION = "us-west-2"
 STAC_URL = "https://stac.overturemaps.org"
 STAC_TIMEOUT_S = 60
+STAC_ATTEMPTS = 3
 BUILDING_COLLECTION = "building"
 BUILDING_COLUMNS = ["id", "geometry", "height", "sources"]
 
@@ -69,9 +73,24 @@ def s3_filesystem() -> pafs.S3FileSystem:
 
 
 def fetch(url: str) -> bytes:
-    """GET a file from Overture's STAC catalog."""
-    with urllib.request.urlopen(url, timeout=STAC_TIMEOUT_S) as response:
-        return response.read()
+    """GET a file from Overture's STAC catalog.
+
+    Connection errors, timeouts and 5xx/429 responses are retried with a
+    jittered back-off, since Cloud Tasks does not retry a failed feature.
+    """
+    for attempt in range(STAC_ATTEMPTS):
+        if attempt:
+            time.sleep(2 ** (attempt - 1) * random.uniform(0.5, 1.5))
+        try:
+            with urllib.request.urlopen(url, timeout=STAC_TIMEOUT_S) as response:
+                return response.read()
+        except (urllib.error.URLError, TimeoutError) as e:
+            transient = not isinstance(e, urllib.error.HTTPError) or (
+                e.code >= 500 or e.code == 429
+            )
+            if not transient or attempt == STAC_ATTEMPTS - 1:
+                raise
+            logger.warning(f"Overture STAC fetch attempt {attempt + 1} failed: {e}")
 
 
 def parse_release(name: str) -> tuple[date, int] | None:
@@ -98,6 +117,7 @@ def latest_release() -> str:
             code="OVERTURE_SOURCE_READ_FAILED",
             message="Failed to read the Overture Maps release catalog.",
             suggestion=READ_FAILED_SUGGESTION,
+            retryable=True,
         ) from e
 
     release = catalog.get("latest") if isinstance(catalog, dict) else None
@@ -166,6 +186,7 @@ def read_overture_buildings(bbox_4326: tuple, release: str) -> gpd.GeoDataFrame:
             code="OVERTURE_SOURCE_READ_FAILED",
             message=f"Failed to read Overture Maps buildings (release {release}).",
             suggestion=READ_FAILED_SUGGESTION,
+            retryable=True,
         ) from e
 
     if not paths:

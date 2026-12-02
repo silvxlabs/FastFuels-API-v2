@@ -27,6 +27,7 @@ from rasterio.warp import transform_bounds
 
 from lib.errors import ProcessingError
 from lib.landfire import LfpsJob, LfpsJobFailedError, LfpsProduct
+from lib.landfire.lfps import LfpsUnavailableError
 from lib.raster import REPROJECTION_GUARD_CELLS
 from lib.testing import SHARED_TEST_DOMAINS_DIR
 
@@ -283,6 +284,38 @@ class TestFetchLfps:
 
         assert exc_info.value.code == "LFPS_JOB_FAILED"
         assert "bad AOI" in exc_info.value.message
+        assert exc_info.value.retryable is False
+
+    @patch("griddle.handlers.landfire_lfps.time.sleep")
+    @patch("griddle.handlers.landfire_lfps.poll_status")
+    @patch("griddle.handlers.landfire_lfps.submit_job")
+    def test_unreachable_lfps_is_retryable(
+        self, mock_submit, mock_poll, mock_sleep, roi
+    ):
+        mock_submit.return_value = LfpsJob(job_id="job-1", status="Pending")
+        mock_poll.side_effect = LfpsUnavailableError("read timed out")
+
+        with pytest.raises(ProcessingError) as exc_info:
+            with fetch_lfps(
+                roi, "fbfm40", "2025", {"target": "domain"}, None, 0, MagicMock()
+            ):
+                pass
+
+        assert exc_info.value.code == "LFPS_UNAVAILABLE"
+        assert exc_info.value.retryable is True
+
+    @patch("griddle.handlers.landfire_lfps.resolve_lf_product")
+    def test_unreachable_product_list_is_retryable(self, mock_resolve, roi):
+        mock_resolve.side_effect = LfpsUnavailableError("refused")
+
+        with pytest.raises(ProcessingError) as exc_info:
+            with fetch_lfps(
+                roi, "fbfm40", "2025", {"target": "domain"}, None, 0, MagicMock(), "SP"
+            ):
+                pass
+
+        assert exc_info.value.code == "LFPS_UNAVAILABLE"
+        assert exc_info.value.retryable is True
 
     @patch("griddle.handlers.landfire_lfps._LFPS_JOB_TIMEOUT_SECONDS", -1)
     @patch("griddle.handlers.landfire_lfps.time.sleep")

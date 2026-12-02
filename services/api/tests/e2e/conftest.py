@@ -39,7 +39,7 @@ from lib.testing import (
     SHARED_TEST_INVENTORIES_DIR,
     SHARED_TEST_POINT_CLOUDS_DIR,
 )
-from tests.conftest import TEST_API_KEY, TEST_URL
+from tests.conftest import SOURCE_HOOKS, TEST_API_KEY, TEST_URL
 
 logger = logging.getLogger(__name__)
 
@@ -401,7 +401,9 @@ def client(test_owner_id):
     """Overrides the shared ``client`` without the skip-dispatch header: these
     tests need the worker jobs to actually run."""
     headers = {"API-KEY": TEST_API_KEY}
-    with httpx.Client(base_url=TEST_URL, headers=headers, timeout=30.0) as client:
+    with httpx.Client(
+        base_url=TEST_URL, headers=headers, timeout=30.0, event_hooks=SOURCE_HOOKS
+    ) as client:
         yield client
 
 

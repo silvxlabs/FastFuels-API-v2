@@ -89,7 +89,7 @@ class TestLoadCatalog:
         sentinel = make_catalog([("A", box(0, 0, 1, 1), 10)])
         with patch("lib.entwine._catalog", None):
             with patch("geopandas.read_parquet", side_effect=FileNotFoundError("no")):
-                with patch("lib.entwine.requests.get") as mock_get:
+                with patch("lib.http_retry.requests.get") as mock_get:
                     mock_get.return_value.text = "{}"
                     with patch("geopandas.read_file", return_value=sentinel):
                         assert len(load_catalog(refresh=True)) == 1
@@ -126,7 +126,7 @@ class TestLoadCatalog:
         with patch("lib.entwine._catalog", None):
             with patch("geopandas.read_parquet", side_effect=FileNotFoundError("no")):
                 with patch(
-                    "lib.entwine.requests.get", side_effect=ConnectionError("down")
+                    "lib.http_retry.requests.get", side_effect=ConnectionError("down")
                 ):
                     with pytest.raises(EptCatalogError):
                         load_catalog(refresh=True)

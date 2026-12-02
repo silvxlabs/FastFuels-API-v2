@@ -14,6 +14,7 @@ import io
 import shutil
 import tempfile
 import time
+import traceback
 import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -36,6 +37,7 @@ from lib.landfire import (
     resolve_lf_product,
     submit_job,
 )
+from lib.landfire.lfps import LfpsUnavailableError
 from lib.raster import REPROJECTION_GUARD_CELLS
 
 # Policy knobs for the LFPS submit/poll loop -- specific to this module's
@@ -46,6 +48,21 @@ _LFPS_NATIVE_RESOLUTION = 30.0  # meters; all LANDFIRE products share this grid
 _LFPS_AOI_PADDING_METERS = (
     500  # extra safety margin beyond the known reprojection guard
 )
+
+
+def _lfps_unavailable() -> ProcessingError:
+    """LFPS did not respond, after the client's own retries.
+
+    Called from inside an ``except`` block so ``format_exc`` captures the
+    originating request error for the log.
+    """
+    return ProcessingError(
+        code="LFPS_UNAVAILABLE",
+        message="The LANDFIRE Product Service could not be reached.",
+        suggestion="Retry the request in a few minutes.",
+        traceback=traceback.format_exc(),
+        retryable=True,
+    )
 
 
 def _lfps_aoi_bbox(
@@ -109,7 +126,10 @@ def _lfps_layer_name(product: str, version: str, season: str | None = None) -> s
 
 
 def _annual_disturbance_layer_name(version: str) -> str:
-    match = resolve_lf_product("annual_disturbance", version)
+    try:
+        match = resolve_lf_product("annual_disturbance", version)
+    except LfpsUnavailableError as e:
+        raise _lfps_unavailable() from e
     if match is None:
         raise ProcessingError(
             code="ANNUAL_DISTURBANCE_NOT_AVAILABLE",
@@ -133,7 +153,10 @@ def _seasonal_fbfm40_layer_name(product: str, version: str, season: str) -> str:
             message=f"Unknown LANDFIRE season: {season!r}",
             suggestion=f"Supported seasons: {', '.join(SEASON_CODES)}",
         )
-    match = resolve_lf_product(product, version, season)
+    try:
+        match = resolve_lf_product(product, version, season)
+    except LfpsUnavailableError as e:
+        raise _lfps_unavailable() from e
     if match is None:
         raise ProcessingError(
             code="SEASONAL_NOT_AVAILABLE",
@@ -153,10 +176,10 @@ def _submit_and_wait(
 ) -> LfpsJob:
     """Submit an LFPS job for `layers` and block until it succeeds."""
     progress(f"Submitting LANDFIRE Product Service job for {layer_desc}...", 10)
-    job = submit_job(layers, aoi)
-
-    deadline = time.monotonic() + _LFPS_JOB_TIMEOUT_SECONDS
     try:
+        job = submit_job(layers, aoi)
+
+        deadline = time.monotonic() + _LFPS_JOB_TIMEOUT_SECONDS
         while job.status != "Succeeded":
             if time.monotonic() > deadline:
                 raise ProcessingError(
@@ -166,12 +189,17 @@ def _submit_and_wait(
                         f"{_LFPS_JOB_TIMEOUT_SECONDS}s."
                     ),
                     suggestion="Try again later, or contact support if this persists.",
+                    retryable=True,
                 )
             progress(f"Waiting on LANDFIRE Product Service ({job.status})...", 30)
             time.sleep(_LFPS_POLL_DELAY_SECONDS)
             job = poll_status(job.job_id)
     except LfpsJobFailedError as e:
+        # LFPS ran the job and rejected it (for example a bad AOI), so the same
+        # request fails again.
         raise ProcessingError(code="LFPS_JOB_FAILED", message=str(e))
+    except LfpsUnavailableError as e:
+        raise _lfps_unavailable() from e
 
     return job
 
@@ -185,7 +213,10 @@ def _download_and_unzip(
     The directory is removed once the caller's `with` block exits.
     """
     progress("LANDFIRE Product Service job complete, downloading...", 70)
-    zip_bytes = download(job)
+    try:
+        zip_bytes = download(job)
+    except LfpsUnavailableError as e:
+        raise _lfps_unavailable() from e
 
     work = Path(tempfile.mkdtemp(prefix="lfps_"))
     try:

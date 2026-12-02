@@ -33,6 +33,7 @@ from lib.alignment import RESAMPLING_METHOD_MAP, resolve_alignment_destination
 from lib.errors import ProcessingError
 from lib.raster import RasterConnection, cog_env
 from lib.threedep import (
+    S1mListingError,
     TnmSearchError,
     discover_lidar_project_tiles,
     discover_s1m_tiles,
@@ -197,8 +198,25 @@ def _discover_tiles_1m(
 
     Returns:
         Tuple of (tile_urls, tile_source, native_crs, acquisition_dates)
+
+    Raises:
+        ProcessingError: TILE_SOURCE_UNAVAILABLE if the S1M listing fails.
     """
-    s1m_urls, s1m_dates = discover_s1m_tiles(roi)
+    try:
+        s1m_urls, s1m_dates = discover_s1m_tiles(roi)
+    except S1mListingError as e:
+        # Falling back to lidar projects here would silently pick a different
+        # product than a healthy S3 would have given.
+        raise ProcessingError(
+            code="TILE_SOURCE_UNAVAILABLE",
+            message=(
+                "The USGS 3DEP tile bucket could not be reached. Please try "
+                "again shortly."
+            ),
+            suggestion="Retry the request in a few minutes.",
+            traceback=traceback.format_exc(),
+            retryable=True,
+        ) from e
     if s1m_urls:
         return s1m_urls, "s1m", "EPSG:6350", s1m_dates
 
@@ -234,6 +252,7 @@ def _discover_project_tiles(
             ),
             suggestion="Retry the request in a few minutes.",
             traceback=traceback.format_exc(),
+            retryable=True,
         ) from e
     return urls, "projects", None, dates or None
 

@@ -24,7 +24,7 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from functools import cache
 
@@ -33,6 +33,7 @@ import requests
 from shapely.geometry.base import BaseGeometry
 
 from lib.config import RASTERS_BUCKET
+from lib.http_retry import get_with_retries
 from lib.landfire.config import (
     LANDFIRE_USER_EMAIL,
     LANDFIRE_VERSIONS,
@@ -50,6 +51,19 @@ _OUTPUT_PROJECTION = 5070
 # 2 hours; this is just the HTTP request timeout for each individual call.
 _REQUEST_TIMEOUT = 60
 
+# Tries for each job call. Only griddle submits and polls jobs, and Cloud Tasks
+# does not retry a failed grid (#664), so the retries happen here.
+_JOB_ATTEMPTS = 3
+
+# The product list backs API requests, so it gets a shorter timeout and one
+# retry.
+_PRODUCTS_TIMEOUT = 15
+_PRODUCTS_ATTEMPTS = 2
+
+# After a failed refresh, serve the cached copy for this long before LFPS is
+# called again, so an outage does not slow every request.
+_PRODUCTS_RETRY_SECONDS = 300
+
 # LANDFIRE updates its product catalog only a handful of times a year,
 # so caching for an hour costs nothing in staleness
 LFPS_PRODUCTS_TTL_SECONDS = float(os.getenv("LFPS_PRODUCTS_TTL_SECONDS", 3600))
@@ -63,6 +77,7 @@ _SEASON_PATTERN = re.compile(rf"_({'|'.join(SEASON_CODES)})(\d{{2}})$")
 
 _products: list[LfpsProduct] | None = None
 _products_fetched_on: datetime | None = None
+_products_retry_after: datetime | None = None
 
 
 def _parse_season_suffix(layer_name: str) -> tuple[str | None, int | None]:
@@ -82,6 +97,10 @@ class LfpsJobFailedError(Exception):
     reason as one of the free-text ``messages`` entries on the job status
     response, not a structured error code, so there is nothing to map it to.
     """
+
+
+class LfpsUnavailableError(Exception):
+    """LFPS did not respond, or sent a response that could not be read."""
 
 
 class LfpsJobTimeoutError(Exception):
@@ -133,39 +152,60 @@ def list_products(refresh: bool = False) -> list[LfpsProduct]:
             ``LFPS_PRODUCTS_TTL_SECONDS``.
 
     Returns:
-        Every product LFPS currently serves.
-    """
-    global _products, _products_fetched_on
+        Every product LFPS currently serves. If a refresh fails, the cached
+        copy from the last successful fetch, which is then served without a
+        new fetch for ``_PRODUCTS_RETRY_SECONDS``.
 
+    Raises:
+        LfpsUnavailableError: The fetch failed and there is no cached copy.
+    """
+    global _products, _products_fetched_on, _products_retry_after
+
+    now = datetime.now(UTC)
     fresh = (
         _products_fetched_on is not None
-        and (datetime.now(UTC) - _products_fetched_on).total_seconds()
-        < LFPS_PRODUCTS_TTL_SECONDS
+        and (now - _products_fetched_on).total_seconds() < LFPS_PRODUCTS_TTL_SECONDS
     )
-    if _products is not None and fresh and not refresh:
+    backing_off = _products_retry_after is not None and now < _products_retry_after
+    if _products is not None and (fresh or backing_off) and not refresh:
         return _products
 
-    response = requests.get(f"{BASE_URL}/products", timeout=_REQUEST_TIMEOUT)
-    response.raise_for_status()
-    raw_products = response.json()["products"]
-
-    _products = []
-    for p in raw_products:
-        season, season_year = _parse_season_suffix(p["layerName"])
-        _products.append(
-            LfpsProduct(
-                layer_name=p["layerName"],
-                product_name=p["productName"],
-                theme=p["theme"],
-                acronym=p["acronym"],
-                version=p["version"],
-                conus=p["conus"],
-                geo_areas=p["geoAreas"],
-                season=season,
-                season_year=season_year,
-            )
+    try:
+        response = get_with_retries(
+            f"{BASE_URL}/products",
+            timeout=_PRODUCTS_TIMEOUT,
+            attempts=_PRODUCTS_ATTEMPTS,
         )
+        response.raise_for_status()
+        products = []
+        for p in response.json()["products"]:
+            season, season_year = _parse_season_suffix(p["layerName"])
+            products.append(
+                LfpsProduct(
+                    layer_name=p["layerName"],
+                    product_name=p["productName"],
+                    theme=p["theme"],
+                    acronym=p["acronym"],
+                    version=p["version"],
+                    conus=p["conus"],
+                    geo_areas=p["geoAreas"],
+                    season=season,
+                    season_year=season_year,
+                )
+            )
+    except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+        if _products is None:
+            raise LfpsUnavailableError(f"LFPS product list fetch failed: {e}") from e
+        _products_retry_after = now + timedelta(seconds=_PRODUCTS_RETRY_SECONDS)
+        logger.warning(
+            f"LFPS product list fetch failed ({e}); using the cached copy "
+            f"from {_products_fetched_on} until {_products_retry_after}"
+        )
+        return _products
+
+    _products = products
     _products_fetched_on = datetime.now(UTC)
+    _products_retry_after = None
     logger.info(f"Loaded LFPS product catalog: {len(_products)} products")
     return _products
 
@@ -180,6 +220,9 @@ def submit_job(layers: list[str], aoi: str) -> LfpsJob:
 
     Returns:
         The newly submitted job.
+
+    Raises:
+        LfpsUnavailableError: LFPS did not accept the job.
     """
     if not LANDFIRE_USER_EMAIL:
         raise RuntimeError("LANDFIRE_USER_EMAIL is not set")
@@ -189,11 +232,9 @@ def submit_job(layers: list[str], aoi: str) -> LfpsJob:
         "Area_of_Interest": aoi,
         "Output_Projection": _OUTPUT_PROJECTION,
     }
-    response = requests.get(
-        f"{BASE_URL}/job/submit", params=params, timeout=_REQUEST_TIMEOUT
-    )
-    response.raise_for_status()
-    return _parse_job(response.json())
+    # A retried submit can leave an orphan job on LFPS when the first request
+    # reached it; that job is a clip nobody downloads.
+    return _parse_job(_get_job_json(f"{BASE_URL}/job/submit", params=params))
 
 
 def poll_status(job_id: str) -> LfpsJob:
@@ -209,14 +250,9 @@ def poll_status(job_id: str) -> LfpsJob:
 
     Raises:
         LfpsJobFailedError: The job's status is ``Failed``.
+        LfpsUnavailableError: LFPS did not answer the status check.
     """
-    response = requests.get(
-        f"{BASE_URL}/job/status",
-        params={"JobId": job_id},
-        timeout=_REQUEST_TIMEOUT,
-    )
-    response.raise_for_status()
-    data = response.json()
+    data = _get_job_json(f"{BASE_URL}/job/status", params={"JobId": job_id})
 
     if data.get("status") == "Failed":
         descriptions = [m.get("description", "") for m in data.get("messages", [])]
@@ -237,10 +273,30 @@ def download(job: LfpsJob) -> bytes:
     Returns:
         The raw response content -- a zip of GeoTIFFs. Unzipping is left to
         the caller.
+
+    Raises:
+        LfpsUnavailableError: The download failed.
     """
-    response = requests.get(job.output_file, timeout=_REQUEST_TIMEOUT)
-    response.raise_for_status()
+    try:
+        response = get_with_retries(
+            job.output_file, timeout=_REQUEST_TIMEOUT, attempts=_JOB_ATTEMPTS
+        )
+        response.raise_for_status()
+    except requests.RequestException as e:
+        raise LfpsUnavailableError(f"LFPS output download failed: {e}") from e
     return response.content
+
+
+def _get_job_json(url: str, params: dict) -> dict:
+    """GET an LFPS job endpoint and return its JSON body."""
+    try:
+        response = get_with_retries(
+            url, params=params, timeout=_REQUEST_TIMEOUT, attempts=_JOB_ATTEMPTS
+        )
+        response.raise_for_status()
+        return response.json()
+    except (requests.RequestException, ValueError) as e:
+        raise LfpsUnavailableError(f"LFPS request to {url} failed: {e}") from e
 
 
 def _parse_job(data: dict) -> LfpsJob:

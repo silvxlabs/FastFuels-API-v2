@@ -47,8 +47,8 @@ def test_generator_sensitive_schema_titles_are_stable():
     assert "GeoJsonFeature" in titles
     assert schemas["CreateDomainRequestBody"]["title"] == "GeoJsonFeatureCollection"
     assert schemas["Domain"]["title"] == "Domain"
-    assert "PointCloudThreeDepCoverageResponse" in titles
-    assert "TopographyThreeDepCoverageResponse" in titles
+    assert "ThreeDepPointCloudCoverageResponse" in titles
+    assert "ThreeDepTopographyCoverageResponse" in titles
 
 
 def test_input_requirements_are_documented_and_name_real_fields():

@@ -24,8 +24,8 @@ from api.resources.point_clouds.schema import PointCloud, PointCloudType
 from api.resources.point_clouds.threedep.examples import CREATE_3DEP_OPENAPI_EXAMPLES
 from api.resources.point_clouds.threedep.schema import (
     CreateThreeDepPointCloudRequest,
-    ThreeDepCoverageResponse,
     ThreeDepDatasetCoverage,
+    ThreeDepPointCloudCoverageResponse,
     ThreeDepPointCloudSource,
 )
 from api.schema import JobStatus
@@ -208,7 +208,7 @@ async def create_3dep_point_cloud(
 
 @router.get(
     "/coverage",
-    response_model=ThreeDepCoverageResponse,
+    response_model=ThreeDepPointCloudCoverageResponse,
     summary="Check 3DEP lidar coverage for a domain",
 )
 async def check_3dep_point_cloud_coverage(domain: VerifiedDomain):
@@ -239,7 +239,7 @@ async def check_3dep_point_cloud_coverage(domain: VerifiedDomain):
     selection = await _resolve_coverage(domain, None)
     estimate = selection.estimated_point_count
 
-    return ThreeDepCoverageResponse(
+    return ThreeDepPointCloudCoverageResponse(
         available=bool(selection.datasets),
         coverage_fraction=selection.coverage_fraction,
         datasets=[

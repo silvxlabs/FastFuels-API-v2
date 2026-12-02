@@ -491,7 +491,8 @@ def decode_node(node: EptNode, payload: bytes) -> laspy.LasData:
 
     Decoding belongs to the same error ladder as the download: a truncated or
     corrupt node is a bad file from the archive, not a bug here, and it deserves
-    the same message as a failed fetch.
+    the same message as a failed fetch. It is not retryable: the archive serves
+    the same bytes again.
     """
     try:
         return laspy.read(io.BytesIO(payload))
@@ -499,7 +500,6 @@ def decode_node(node: EptNode, payload: bytes) -> laspy.LasData:
         raise ProcessingError(
             code="EPT_FETCH_FAILED",
             message="USGS 3DEP lidar for this area could not be read.",
-            suggestion="Try again shortly.",
+            suggestion="Select a different acquisition for this area.",
             traceback=f"{node.data_url}: {e}",
-            retryable=True,
         ) from e

@@ -195,7 +195,9 @@ def _submit_and_wait(
             time.sleep(_LFPS_POLL_DELAY_SECONDS)
             job = poll_status(job.job_id)
     except LfpsJobFailedError as e:
-        raise ProcessingError(code="LFPS_JOB_FAILED", message=str(e), retryable=True)
+        # LFPS ran the job and rejected it (for example a bad AOI), so the same
+        # request fails again.
+        raise ProcessingError(code="LFPS_JOB_FAILED", message=str(e))
     except LfpsUnavailableError as e:
         raise _lfps_unavailable() from e
 

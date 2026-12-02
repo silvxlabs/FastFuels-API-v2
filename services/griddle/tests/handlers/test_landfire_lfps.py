@@ -284,7 +284,7 @@ class TestFetchLfps:
 
         assert exc_info.value.code == "LFPS_JOB_FAILED"
         assert "bad AOI" in exc_info.value.message
-        assert exc_info.value.retryable is True
+        assert exc_info.value.retryable is False
 
     @patch("griddle.handlers.landfire_lfps.time.sleep")
     @patch("griddle.handlers.landfire_lfps.poll_status")

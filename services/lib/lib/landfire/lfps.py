@@ -24,7 +24,7 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from functools import cache
 
@@ -60,6 +60,10 @@ _JOB_ATTEMPTS = 3
 _PRODUCTS_TIMEOUT = 15
 _PRODUCTS_ATTEMPTS = 2
 
+# After a failed refresh, serve the cached copy for this long before LFPS is
+# called again, so an outage does not slow every request.
+_PRODUCTS_RETRY_SECONDS = 300
+
 # LANDFIRE updates its product catalog only a handful of times a year,
 # so caching for an hour costs nothing in staleness
 LFPS_PRODUCTS_TTL_SECONDS = float(os.getenv("LFPS_PRODUCTS_TTL_SECONDS", 3600))
@@ -73,6 +77,7 @@ _SEASON_PATTERN = re.compile(rf"_({'|'.join(SEASON_CODES)})(\d{{2}})$")
 
 _products: list[LfpsProduct] | None = None
 _products_fetched_on: datetime | None = None
+_products_retry_after: datetime | None = None
 
 
 def _parse_season_suffix(layer_name: str) -> tuple[str | None, int | None]:
@@ -148,19 +153,21 @@ def list_products(refresh: bool = False) -> list[LfpsProduct]:
 
     Returns:
         Every product LFPS currently serves. If a refresh fails, the cached
-        copy from the last successful fetch.
+        copy from the last successful fetch, which is then served without a
+        new fetch for ``_PRODUCTS_RETRY_SECONDS``.
 
     Raises:
         LfpsUnavailableError: The fetch failed and there is no cached copy.
     """
-    global _products, _products_fetched_on
+    global _products, _products_fetched_on, _products_retry_after
 
+    now = datetime.now(UTC)
     fresh = (
         _products_fetched_on is not None
-        and (datetime.now(UTC) - _products_fetched_on).total_seconds()
-        < LFPS_PRODUCTS_TTL_SECONDS
+        and (now - _products_fetched_on).total_seconds() < LFPS_PRODUCTS_TTL_SECONDS
     )
-    if _products is not None and fresh and not refresh:
+    backing_off = _products_retry_after is not None and now < _products_retry_after
+    if _products is not None and (fresh or backing_off) and not refresh:
         return _products
 
     try:
@@ -189,14 +196,16 @@ def list_products(refresh: bool = False) -> list[LfpsProduct]:
     except (requests.RequestException, ValueError, KeyError, TypeError) as e:
         if _products is None:
             raise LfpsUnavailableError(f"LFPS product list fetch failed: {e}") from e
+        _products_retry_after = now + timedelta(seconds=_PRODUCTS_RETRY_SECONDS)
         logger.warning(
             f"LFPS product list fetch failed ({e}); using the cached copy "
-            f"from {_products_fetched_on}"
+            f"from {_products_fetched_on} until {_products_retry_after}"
         )
         return _products
 
     _products = products
     _products_fetched_on = datetime.now(UTC)
+    _products_retry_after = None
     logger.info(f"Loaded LFPS product catalog: {len(_products)} products")
     return _products
 

@@ -86,6 +86,13 @@ def mock_response(json_body: dict, content: bytes = b"") -> MagicMock:
     return response
 
 
+@pytest.fixture(autouse=True)
+def _no_refresh_backoff():
+    """Each test starts outside the back-off that a failed refresh sets."""
+    with patch("lib.landfire.lfps._products_retry_after", None):
+        yield
+
+
 class TestListProducts:
     """Tests for product-catalog loading and its TTL cache."""
 
@@ -202,6 +209,42 @@ class TestListProducts:
                     result = list_products()
 
         assert result == cached
+
+    @patch("lib.http_retry.time.sleep")
+    def test_failed_refresh_backs_off_before_the_next_fetch(self, mock_sleep):
+        cached = [_make_product("OLD")]
+        expired = datetime.now(UTC) - timedelta(seconds=LFPS_PRODUCTS_TTL_SECONDS + 1)
+        with patch("lib.landfire.lfps._products", cached):
+            with patch("lib.landfire.lfps._products_fetched_on", expired):
+                with patch(
+                    "lib.landfire.lfps.requests.get",
+                    side_effect=requests.ConnectionError("refused"),
+                ) as mock_get:
+                    list_products()
+                    assert list_products() is cached
+                    assert mock_get.call_count == 2  # first call and its retry
+
+                    with patch(
+                        "lib.landfire.lfps._products_retry_after",
+                        datetime.now(UTC) - timedelta(seconds=1),
+                    ):
+                        list_products()
+                    assert mock_get.call_count == 4  # back-off over: fetch again
+
+    def test_refresh_ignores_the_back_off(self):
+        cached = [_make_product("OLD")]
+        with patch("lib.landfire.lfps._products", cached):
+            with patch(
+                "lib.landfire.lfps._products_retry_after",
+                datetime.now(UTC) + timedelta(seconds=60),
+            ):
+                with patch(
+                    "lib.landfire.lfps.requests.get",
+                    return_value=mock_response(make_products_response(["NEW"])),
+                ):
+                    result = list_products(refresh=True)
+
+        assert [p.layer_name for p in result] == ["NEW"]
 
     def test_unreadable_response_keeps_the_cached_copy(self):
         """A half-parsed list must not replace a good cached copy."""

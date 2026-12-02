@@ -13,8 +13,8 @@ from api.resources.grids.topography.schema import (
     CreateThreeDepTopographyRequest,
     LandfireTopographySource,
     LandfireTopographyVersion,
-    ThreeDepCoverageResponse,
     ThreeDepResolution,
+    ThreeDepTopographyCoverageResponse,
     ThreeDepTopographySource,
     TopographyBand,
     build_topography_bands,
@@ -454,17 +454,17 @@ class TestCreateThreeDepTopographyRequest:
             CreateThreeDepTopographyRequest(extent_buffer_cells=11)
 
 
-class TestThreeDepCoverageResponse:
+class TestThreeDepTopographyCoverageResponse:
     """Tests for the coverage pre-flight response model."""
 
     def test_unavailable_reason_defaults_to_none(self):
-        response = ThreeDepCoverageResponse(
+        response = ThreeDepTopographyCoverageResponse(
             resolution=10, available=True, tile_count=1, tiles=["a.tif"]
         )
         assert response.unavailable_reason is None
 
     def test_unknown_coverage(self):
-        response = ThreeDepCoverageResponse(
+        response = ThreeDepTopographyCoverageResponse(
             resolution=2,
             available=None,
             tile_count=0,
@@ -477,4 +477,4 @@ class TestThreeDepCoverageResponse:
     def test_available_is_required(self):
         """null must be explicit, not an omitted field."""
         with pytest.raises(ValidationError):
-            ThreeDepCoverageResponse(resolution=2, tile_count=0, tiles=[])
+            ThreeDepTopographyCoverageResponse(resolution=2, tile_count=0, tiles=[])

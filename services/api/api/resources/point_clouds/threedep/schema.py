@@ -104,7 +104,7 @@ class ThreeDepDatasetCoverage(BaseModel):
     )
 
 
-class ThreeDepCoverageResponse(BaseModel):
+class ThreeDepPointCloudCoverageResponse(BaseModel):
     """Response model for the 3DEP point cloud coverage pre-flight check."""
 
     available: bool = Field(
@@ -140,7 +140,6 @@ class ThreeDepCoverageResponse(BaseModel):
     )
 
     model_config = ConfigDict(
-        title="PointCloudThreeDepCoverageResponse",
         json_schema_extra={
             "examples": [
                 {

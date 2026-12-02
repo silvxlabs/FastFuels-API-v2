@@ -282,7 +282,7 @@ class TestThreeDepCoverageValidation:
         assert response.status_code == 404
 
 
-class TestThreeDepCoverageResponseStructure:
+class TestThreeDepTopographyCoverageResponseStructure:
     """Verify the response schema is correct."""
 
     def test_response_has_all_fields(self, client, blue_mtn_domain):

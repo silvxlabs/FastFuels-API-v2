@@ -10,7 +10,7 @@ LANDFIRE at 30m resolution or 3DEP at 1m/2m/10m/30m resolution.
 from enum import IntEnum, StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from api.resources.band_metadata import BandEnum, publish_band_defs
 from api.resources.grids.providers.landfire import LandfireSource
@@ -167,10 +167,8 @@ class CreateThreeDepTopographyRequest(CreateSourceGridRequestBase):
         return validate_no_duplicates(v)
 
 
-class ThreeDepCoverageResponse(BaseModel):
+class ThreeDepTopographyCoverageResponse(BaseModel):
     """Response model for 3DEP tile coverage pre-flight check."""
-
-    model_config = ConfigDict(title="TopographyThreeDepCoverageResponse")
 
     resolution: ThreeDepResolution = Field(description=THREEDEP_RESOLUTION_DESCRIPTION)
     available: bool | None = Field(

@@ -33,8 +33,8 @@ from api.resources.grids.topography.schema import (
     CreateLandfireTopographyRequest,
     CreateThreeDepTopographyRequest,
     LandfireTopographySource,
-    ThreeDepCoverageResponse,
     ThreeDepResolution,
+    ThreeDepTopographyCoverageResponse,
     ThreeDepTopographySource,
     build_topography_bands,
 )
@@ -259,7 +259,7 @@ async def create_3dep_topography(
 
 @router.get(
     "/3dep/coverage",
-    response_model=ThreeDepCoverageResponse,
+    response_model=ThreeDepTopographyCoverageResponse,
     summary="Check 3DEP tile coverage for a domain",
 )
 async def check_3dep_coverage(
@@ -325,7 +325,7 @@ async def check_3dep_coverage(
                 return _coverage_unknown(resolution)
         acquisition_dates = acquisition_dates or None
 
-    return ThreeDepCoverageResponse(
+    return ThreeDepTopographyCoverageResponse(
         resolution=resolution,
         available=len(tile_urls) > 0,
         coverage_fraction=coverage_fraction,
@@ -335,8 +335,10 @@ async def check_3dep_coverage(
     )
 
 
-def _coverage_unknown(resolution: ThreeDepResolution) -> ThreeDepCoverageResponse:
-    return ThreeDepCoverageResponse(
+def _coverage_unknown(
+    resolution: ThreeDepResolution,
+) -> ThreeDepTopographyCoverageResponse:
+    return ThreeDepTopographyCoverageResponse(
         resolution=resolution,
         available=None,
         tile_count=0,

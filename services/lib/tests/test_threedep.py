@@ -171,6 +171,15 @@ class TestDiscoverS1mTiles:
         config = mock_fs_class.call_args.kwargs["config_kwargs"]
         assert config["connect_timeout"] and config["read_timeout"]
         assert config["retries"]["max_attempts"] == 2
+        assert mock_fs_class.return_value.retries == 1  # no s3fs retries on top
+
+    def test_retry_setting_stays_on_the_s1m_instance(self):
+        """Other S3 readers keep the s3fs default of 5 tries."""
+        import s3fs
+
+        with patch.object(s3fs.S3FileSystem, "ls", return_value=[]):
+            discover_s1m_tiles(self._make_roi())
+        assert s3fs.S3FileSystem(anon=True).retries == 5
 
     @patch("s3fs.S3FileSystem")
     def test_deduplicates_acquisition_dates(self, mock_fs_class):

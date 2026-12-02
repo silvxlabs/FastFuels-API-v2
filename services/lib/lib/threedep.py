@@ -66,6 +66,10 @@ _S3_CONFIG = {
     "retries": {"max_attempts": 2, "mode": "standard"},
 }
 
+# s3fs runs its own retry loop (5 tries by default) around botocore's. One try
+# leaves botocore's 2 attempts as the only retries, about 30 s per tile at most.
+_S3FS_TRIES = 1
+
 
 def s1m_tile_path(ty: int, tx: int) -> tuple[str, str]:
     """Convert 10km tile indices to S1M S3 zone and tile directory names.
@@ -128,6 +132,9 @@ def discover_s1m_tiles(
     tile_max_y = int(math.floor(max_y / 10000))
 
     fs = s3fs.S3FileSystem(anon=True, config_kwargs=_S3_CONFIG)
+    # s3fs caches instances by their arguments, and only this function passes
+    # _S3_CONFIG, so this setting does not reach other S3 readers.
+    fs.retries = _S3FS_TRIES
     urls = []
     dates = []
 

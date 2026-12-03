@@ -10,6 +10,7 @@ RPC. They also check that the partition GeoJSON body parses to the same
 document as ``GeoDataFrame.to_json`` (#851).
 """
 
+import datetime
 import inspect
 import io
 import json
@@ -89,6 +90,15 @@ def _to_json(table: pa.Table, start_offset: int) -> bytes:
     return gdf.to_json().encode("utf-8")
 
 
+def _strict(body: bytes):
+    """Parsed JSON in which 1, 1.0 and true stay different."""
+    return json.loads(
+        body,
+        parse_int=lambda s: ("int", int(s)),
+        parse_float=lambda s: ("float", float(s)),
+    )
+
+
 def _assert_body_matches(gdf: gpd.GeoDataFrame, fast: bool = True) -> None:
     """Every partition parses to the ``to_json`` document.
 
@@ -103,7 +113,7 @@ def _assert_body_matches(gdf: gpd.GeoDataFrame, fast: bool = True) -> None:
         expected = _to_json(table, start_offset)
         if fast:
             assert body.startswith(b'{"type":"FeatureCollection"')
-            assert json.loads(body) == json.loads(expected)
+            assert _strict(body) == _strict(expected)
         else:
             assert body == expected
         start_offset += table.num_rows
@@ -287,6 +297,16 @@ def test_infinite_property_falls_back_to_to_json():
     _assert_body_matches(gdf, fast=False)
 
 
+def test_infinite_dictionary_property_falls_back_to_to_json():
+    """A dictionary-encoded float column reads back as a categorical."""
+    gdf = gpd.GeoDataFrame(
+        {"v": pd.Categorical([1.0, np.inf])},
+        geometry=[_polygon(0, 0), _polygon(5, 5)],
+        crs="EPSG:32612",
+    )
+    _assert_body_matches(gdf, fast=False)
+
+
 def test_nested_property_falls_back_to_to_json():
     """Struct properties may hold NaN, which json.dumps writes as ``NaN``."""
     gdf = gpd.GeoDataFrame(
@@ -317,17 +337,61 @@ def test_m_coordinates_fall_back_to_to_json():
     _assert_body_matches(gdf, fast=False)
 
 
-def test_datetime_property_raises_as_to_json_does():
-    """orjson and json.dumps both reject a Timestamp; the fallback keeps
-    ``to_json``'s error."""
+@pytest.mark.parametrize(
+    "column",
+    [
+        pd.to_datetime(["2024-01-01"]),
+        pa.array([datetime.date(2024, 1, 1)], pa.date32()),
+        pa.array([datetime.time(12, 30)], pa.time64("us")),
+    ],
+    ids=["timestamp", "date", "time"],
+)
+def test_temporal_property_raises_as_to_json_does(column):
+    """json.dumps rejects dates and times, and orjson writes some of them;
+    the fallback keeps ``to_json``'s error."""
     gdf = gpd.GeoDataFrame(
-        {"when": pd.to_datetime(["2024-01-01"])},
+        {
+            "when": pd.Series(
+                column,
+                dtype=None
+                if isinstance(column, pd.Index)
+                else pd.ArrowDtype(column.type),
+            )
+        },
         geometry=[_polygon(0, 0)],
         crs="EPSG:32612",
     )
     table = _row_groups(gdf).read_row_group(0)
-    with pytest.raises(TypeError, match="Timestamp"):
+    with pytest.raises(TypeError):
         features_cache._partition_geojson(table, 0)
+
+
+def test_mixed_float_dtypes_match_to_json():
+    """A nullable float column next to a numpy one."""
+    gdf = gpd.GeoDataFrame(
+        {"a": pd.array([1.5, None], dtype="Float64"), "b": [1.0, 2.0]},
+        geometry=[_polygon(0, 0), _polygon(5, 5)],
+        crs="EPSG:32612",
+    )
+    _assert_body_matches(gdf)
+
+
+@pytest.mark.parametrize(
+    "wkt",
+    [
+        "GEOMETRYCOLLECTION (POLYGON EMPTY, LINESTRING (0 0, 1 1))",
+        "GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (POLYGON EMPTY), POINT (1 2))",
+    ],
+    ids=["empty-member", "nested"],
+)
+def test_geometry_collection_with_empty_member_falls_back_to_to_json(wkt):
+    """GEOS and ``mapping`` write an empty member polygon differently."""
+    gdf = gpd.GeoDataFrame(
+        {"n": [1]},
+        geometry=[shapely.from_wkt(wkt)],
+        crs="EPSG:32612",
+    )
+    _assert_body_matches(gdf, fast=False)
 
 
 def test_read_partition_ids_and_size_cap(monkeypatch):

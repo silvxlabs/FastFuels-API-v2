@@ -25,6 +25,7 @@ import numpy as np
 import orjson
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import shapely
 
@@ -170,7 +171,7 @@ def _partition_geojson(table: pa.Table, start_offset: int) -> bytes:
 
     names = list(gdf.columns.drop(gdf.geometry.name))
     geometries = gdf.geometry.to_numpy()
-    if not _writers_agree(table, gdf, names, geometries):
+    if not _writers_agree(table, names, geometries):
         return gdf.to_json().encode("utf-8")
 
     # to_json writes no geometry for empty geometries.
@@ -194,25 +195,37 @@ def _partition_geojson(table: pa.Table, start_offset: int) -> bytes:
     try:
         return orjson.dumps(collection)
     except orjson.JSONEncodeError:
-        # A type orjson does not write as json.dumps does, e.g. a timestamp.
+        # A type orjson does not write, e.g. Decimal or bytes.
         return gdf.to_json().encode("utf-8")
 
 
-def _writers_agree(
-    table: pa.Table, gdf: gpd.GeoDataFrame, names: list[str], geometries: np.ndarray
-) -> bool:
+def _writers_agree(table: pa.Table, names: list[str], geometries: np.ndarray) -> bool:
     """False where shapely or orjson would write a value unlike ``to_json``.
 
     Both write non-finite numbers as null, where json.dumps writes NaN or
     Infinity, and GEOS drops M coordinates. Nested properties may hold NaN.
+    orjson writes dates and times, which json.dumps rejects. GEOS writes an
+    empty polygon in a GeometryCollection as ``[[]]``, ``mapping`` as ``[]``;
+    nested collections are not checked member by member, so they fall back too.
     """
-    nested = {f.name for f in table.schema if pa.types.is_nested(f.type)}
-    if nested.intersection(names):
+    fields = [f for f in table.schema if f.name in names]
+    if any(pa.types.is_nested(f.type) or pa.types.is_temporal(f.type) for f in fields):
         return False
-    floats = gdf[names].select_dtypes("floating").to_numpy()
-    if np.isinf(floats).any():
-        return False
+    for field in fields:
+        value_type = getattr(field.type, "value_type", field.type)  # dictionary
+        column = table[field.name]
+        if (
+            pa.types.is_floating(value_type)
+            and pc.any(pc.is_inf(column.cast(value_type))).as_py()
+        ):
+            return False
     if shapely.has_m(geometries).any():
+        return False
+    collection = shapely.GeometryType.GEOMETRYCOLLECTION
+    members = shapely.get_parts(
+        geometries[shapely.get_type_id(geometries) == collection]
+    )
+    if (shapely.is_empty(members) | (shapely.get_type_id(members) == collection)).any():
         return False
     xy = shapely.get_coordinates(geometries)
     xyz = shapely.get_coordinates(geometries[shapely.has_z(geometries)], include_z=True)

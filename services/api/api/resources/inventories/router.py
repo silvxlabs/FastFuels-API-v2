@@ -12,6 +12,8 @@ import traceback
 import uuid
 from datetime import datetime
 
+import pyarrow as pa
+import pyarrow.csv as pacsv
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -35,7 +37,11 @@ from api.db.documents import (
 )
 from api.dependencies import VerifiedDomain
 from api.quota import QUOTA_429_RESPONSE, enforce_create_quotas, register_dispatch
-from api.resources.inventories.cache import get_inventory_metadata, read_partition
+from api.resources.inventories.cache import (
+    get_inventory_metadata,
+    read_partition,
+    read_partition_table,
+)
 from api.resources.inventories.exports.router import router as exports_router
 from api.resources.inventories.modifications.router import (
     router as modifications_router,
@@ -667,9 +673,11 @@ async def _read_inventory_partition(
     inventory_id: str,
     partition_index: int,
     columns: str | None,
+    read=read_partition,
 ):
     """Authorize, validate, and read one partition of an inventory's Parquet
-    data. Returns the partition's dataframe alongside the inventory metadata.
+    data with ``read``. Returns what ``read`` returns (a dataframe by default)
+    alongside the inventory metadata.
     """
     _, snapshot = await get_document_async(
         COLLECTION,
@@ -712,8 +720,8 @@ async def _read_inventory_partition(
             )
 
     partition = meta.partitions[partition_index]
-    df = await read_partition(inventory_id, partition, columns=requested_columns)
-    return df, meta
+    data = await read(inventory_id, partition, columns=requested_columns)
+    return data, meta
 
 
 @router.get(
@@ -848,25 +856,25 @@ async def get_inventory_data_csv(
     - **422 Unprocessable Entity**: Inventory not completed, partition index
       out of range, invalid column names, or metadata not available.
     """
-    df, meta = await _read_inventory_partition(
-        request, domain, inventory_id, partition_index, columns
+    table, meta = await _read_inventory_partition(
+        request, domain, inventory_id, partition_index, columns, read_partition_table
     )
 
-    content = await asyncio.to_thread(_inventory_csv_body, df)
+    content = await asyncio.to_thread(_inventory_csv_body, table)
     return CsvResponse(
         content=content,
         headers={
             "X-Partition-Index": str(partition_index),
-            "X-Row-Count": str(len(df)),
+            "X-Row-Count": str(table.num_rows),
             "X-Total-Rows": str(meta.total_rows),
             "X-Num-Partitions": str(meta.num_partitions),
         },
     )
 
 
-def _inventory_csv_body(df) -> str:
-    buf = io.StringIO()
-    df.to_csv(buf, index=False)
+def _inventory_csv_body(table: pa.Table) -> bytes:
+    buf = io.BytesIO()
+    pacsv.write_csv(table, buf)
     return buf.getvalue()
 
 

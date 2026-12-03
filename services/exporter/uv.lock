@@ -445,7 +445,7 @@ requires-dist = [
     { name = "h5netcdf", extras = ["h5py"], specifier = ">=1.8" },
     { name = "lib", extras = ["firestore", "gcs", "zarr"], editable = "../lib" },
     { name = "pandas", specifier = ">=2.0.0" },
-    { name = "pyarrow", specifier = ">=15.0.0" },
+    { name = "pyarrow", specifier = ">=21.0.0" },
     { name = "pyogrio", specifier = ">=0.8.0" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8.0.0" },
     { name = "pytest-xdist", marker = "extra == 'test'", specifier = ">=3.5.0" },

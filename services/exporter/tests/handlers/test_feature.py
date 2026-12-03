@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import geopandas as gpd
 import numpy as np
+import pyarrow.parquet as pq
 import pyogrio
 import pytest
 import shapely
@@ -103,18 +104,39 @@ def assert_same_features(
     assert shift.max() <= tolerance
 
 
+def read_zipped_parquet(gcs_path: str) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(UPLOADS[gcs_path])) as zf:
+        (info,) = zf.infolist()
+        assert info.filename == "Tree_crowns.parquet"
+        assert info.compress_type == zipfile.ZIP_STORED
+        return zf.read(info)
+
+
 class TestExportParquet:
     @MOCK_UPLOAD
-    def test_zip_holds_the_blob_unchanged(self, _mock, blob, tmp_path):
-        blob(make_features())
+    def test_round_trips(self, _mock, blob):
+        gdf = blob(make_features())
         gcs_path = export_parquet(EXPORT, SOURCE, noop_progress)
 
         assert gcs_path.endswith("/test-export/Tree_crowns.zip")
-        with zipfile.ZipFile(io.BytesIO(UPLOADS[gcs_path])) as zf:
-            (info,) = zf.infolist()
-            assert info.filename == "Tree_crowns.parquet"
-            assert info.compress_type == zipfile.ZIP_STORED
-            assert zf.read(info) == (tmp_path / "blob.parquet").read_bytes()
+        data = read_zipped_parquet(gcs_path)
+        assert pq.ParquetFile(io.BytesIO(data)).num_row_groups == 3
+        result = gpd.read_parquet(io.BytesIO(data))
+        assert result.crs == CRS
+        assert result.index.tolist() == gdf.index.tolist()
+        assert_same_features(result, gdf)
+
+    @MOCK_UPLOAD
+    def test_geometry_has_native_type_with_crs(self, _mock, blob):
+        blob(make_features())
+        data = read_zipped_parquet(export_parquet(EXPORT, SOURCE, noop_progress))
+        parquet = pq.ParquetFile(io.BytesIO(data))
+
+        column = parquet.schema.column(parquet.schema_arrow.get_field_index("geometry"))
+        logical_type = str(column.logical_type)
+        assert logical_type.startswith("Geometry(crs=")
+        assert '"code":32611' in logical_type
+        assert b"geo" in parquet.schema_arrow.metadata
 
     @MOCK_UPLOAD
     def test_missing_blob_raises_and_uploads_nothing(self, _mock, tmp_path):
@@ -197,7 +219,8 @@ class TestExportShapefile:
 class TestEmptyFeature:
     @MOCK_UPLOAD
     @pytest.mark.parametrize(
-        "handler", [export_geopackage, export_geodatabase, export_shapefile]
+        "handler",
+        [export_parquet, export_geopackage, export_geodatabase, export_shapefile],
     )
     def test_writes_empty_layer(self, _mock, handler, blob):
         blob(make_features().iloc[:0])

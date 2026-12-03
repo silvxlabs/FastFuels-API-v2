@@ -5,8 +5,8 @@ Reads a feature's stored GeoParquet and writes it as zipped GeoParquet,
 GeoPackage, a zipped file geodatabase, or a zipped Shapefile.
 """
 
+import json
 import os
-import shutil
 import tempfile
 import time
 import zipfile
@@ -15,13 +15,40 @@ from pathlib import Path
 
 import fsspec
 import geopandas as gpd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from exporter.filename import sanitize_filename
 from exporter.storage import feature_blob_path, open_upload, upload_file
 from lib.config import EXPORTS_BUCKET
 
 LAYER = "export"
-COPY_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+class _GeoArrowWkb(pa.ExtensionType):
+    """GeoArrow WKB. Parquet writes it as the native GEOMETRY type, with its CRS."""
+
+    def __init__(self, metadata: bytes):
+        self._metadata = metadata
+        super().__init__(pa.binary(), "geoarrow.wkb")
+
+    def __arrow_ext_serialize__(self) -> bytes:
+        return self._metadata
+
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage_type, serialized):
+        return cls(serialized)
+
+
+def _native_geometry_schema(schema: pa.Schema) -> pa.Schema:
+    """Type each GeoParquet geometry column as Parquet's native GEOMETRY."""
+    geo = json.loads(schema.metadata[b"geo"])
+    for name, column in geo["columns"].items():
+        crs = column.get("crs")
+        metadata = json.dumps({"crs": crs} if crs is not None else {}).encode()
+        field = pa.field(name, _GeoArrowWkb(metadata))
+        schema = schema.set(schema.get_field_index(name), field)
+    return schema
 
 
 def _source_path(export: dict, source: dict) -> str:
@@ -65,9 +92,12 @@ def export_parquet(
     source: dict,
     progress: Callable[[str, int | None], None],
 ) -> str:
-    """Export a feature's GeoParquet, unchanged, in a zip.
+    """Export a feature's GeoParquet in a zip.
 
-    The file is already zstd-compressed, so the zip stores it as is.
+    The geometry has both the GeoParquet metadata and Parquet's native
+    GEOMETRY type, each with the CRS. GDAL 3.12 ignores the GeoParquet CRS
+    of a geopandas-written file, so QGIS needs the native type. The file is
+    zstd-compressed, so the zip stores it as is.
 
     Returns:
         GCS path to the exported ZIP file
@@ -81,14 +111,18 @@ def export_parquet(
     member_info.compress_type = zipfile.ZIP_STORED
     member_info.external_attr = 0o600 << 16
 
-    progress("Copying GeoParquet...", 30)
+    progress("Writing GeoParquet...", 30)
     with (
         fsspec.open(_source_path(export, source), "rb") as reader,
         open_upload(gcs_path) as f,
         zipfile.ZipFile(f, "w") as zf,
         zf.open(member_info, "w", force_zip64=True) as member,
     ):
-        shutil.copyfileobj(reader, member, COPY_CHUNK_BYTES)
+        parquet = pq.ParquetFile(reader)
+        schema = _native_geometry_schema(parquet.schema_arrow)
+        with pq.ParquetWriter(member, schema, compression="zstd") as writer:
+            for i in range(parquet.num_row_groups):
+                writer.write_table(parquet.read_row_group(i).cast(schema))
 
     return gcs_path
 

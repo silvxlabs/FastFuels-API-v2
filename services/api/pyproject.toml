@@ -34,6 +34,8 @@ dependencies = [
     "pytest-dependency>=0.6.0",
     "python-multipart>=0.0.22",
     "ring>=0.10.1",
+    # 2.1 adds has_m, used by the feature GeoJSON body.
+    "shapely>=2.1",
     "uvicorn>=0.40.0",
     "xarray>=2025.1.0",
     "zarr>=3.1.5",

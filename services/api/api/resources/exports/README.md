@@ -231,7 +231,11 @@ Feature and inventory exports share the `parquet` and `geopackage` names; the ex
 whether the source has `feature_id` or `inventory_id`. The exporter reads the stored blob at
 `gs://{FEATURES_BUCKET}/{domain_id}/{feature_id}.parquet`:
 
-- `parquet` zips the blob unchanged (`ZIP_STORED`; it is already zstd-compressed).
+- `parquet` rewrites the blob row group by row group into a zip (`ZIP_STORED`; zstd inside). The
+  geometry keeps its GeoParquet `geo` metadata and also gets Parquet's native GEOMETRY type with
+  the CRS. GDAL 3.12 (QGIS 4.2) ignores the GeoParquet CRS of a geopandas-written file, so without
+  the native type QGIS loads the layer with no CRS. pyarrow 20 and geopandas read both forms.
+  1,000,000 synthetic crowns: 0.9 s locally.
 - `geopackage`, `geodatabase` and `shapefile` read it with geopandas and write with GDAL
   (`to_file`) to tmpfs, then upload; the last two are zipped. The geodatabase keeps int64
   (`TARGET_ARCGIS_VERSION=ARCGIS_PRO_3_2_OR_LATER`) and promotes Polygon to MultiPolygon. Shapefile

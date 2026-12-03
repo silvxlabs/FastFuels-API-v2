@@ -11,6 +11,7 @@ import zipfile
 
 import gcsfs
 import geopandas as gpd
+import pyarrow.parquet as pq
 import pyogrio
 import pytest
 from exporter.filename import sanitize_filename
@@ -40,18 +41,21 @@ def read_layer(path) -> gpd.GeoDataFrame:
 
 
 @pytest.mark.parametrize("source_feature", [STATIC_ROADS], indirect=True)
-def test_parquet_is_the_stored_blob(feature_exporter_runner, source_feature):
+def test_parquet_has_native_geometry(
+    feature_exporter_runner, source_feature, static_roads
+):
     export = feature_exporter_runner(source_feature, "parquet")
 
-    domain_id, feature_id = source_feature
-    with gcsfs.GCSFileSystem().open(
-        f"gs://{FEATURES_BUCKET}/{domain_id}/{feature_id}.parquet", "rb"
-    ) as f:
-        blob = f.read()
     with zipfile.ZipFile(io.BytesIO(download(export, ".zip"))) as zf:
         (name,) = zf.namelist()
         assert name.endswith(".parquet")
-        assert zf.read(name) == blob
+        data = zf.read(name)
+    parquet = pq.ParquetFile(io.BytesIO(data))
+    column = parquet.schema.column(parquet.schema_arrow.get_field_index("geometry"))
+    assert str(column.logical_type).startswith("Geometry(crs=")
+    result = gpd.read_parquet(io.BytesIO(data))
+    assert result.crs == static_roads.crs
+    assert result.geometry.equals(static_roads.geometry)
 
 
 @pytest.mark.parametrize("source_feature", [STATIC_ROADS], indirect=True)

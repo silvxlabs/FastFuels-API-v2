@@ -11,7 +11,7 @@ dependencies = [
     "h5netcdf[h5py]>=1.8",
     "lib[firestore,gcs,zarr]",
     "pandas>=2.0.0",
-    "pyarrow>=15.0.0",
+    "pyarrow>=21.0.0",
     "pyogrio>=0.8.0",
     "rioxarray>=0.21.0",
     "scipy>=1.13",

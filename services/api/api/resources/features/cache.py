@@ -21,8 +21,12 @@ import asyncio
 import functools
 
 import geopandas as gpd
+import numpy as np
+import orjson
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+import shapely
 
 from api.resources.features.schema import (
     FeatureDataMetadata,
@@ -140,19 +144,79 @@ def _read_partition_sync(
         table = pf.read_row_group(partition_index)
     except pa.lib.ArrowInvalid as exc:
         raise InvalidFeatureParquet(str(exc)) from exc
+    start_offset = sum(
+        pf.metadata.row_group(j).num_rows for j in range(partition_index)
+    )
+    payload = _partition_geojson(table, start_offset)
+    if len(payload) > MAX_RESPONSE_BYTES:
+        raise PartitionTooLarge(len(payload), MAX_RESPONSE_BYTES)
+    return payload, table.num_rows, total
+
+
+def _partition_geojson(table: pa.Table, start_offset: int) -> bytes:
+    """One row group as a GeoJSON FeatureCollection.
+
+    Parses to the same document as ``gdf.to_json()``. The GEOS writer
+    (``shapely.to_geojson``) writes the geometries and orjson the rest. Where
+    the two writers would differ from ``to_json``, the partition falls back to
+    ``to_json``.
+    """
     gdf = gpd.GeoDataFrame.from_arrow(table)
     # `from_arrow` produces a fresh RangeIndex starting at 0 per row group.
     # Shift it by the sum of preceding row group sizes so the GeoJSON "id"
     # field stays continuous across partitions and matches what
     # ``gpd.read_parquet(<whole file>).to_json()`` would emit.
-    start_offset = sum(
-        pf.metadata.row_group(j).num_rows for j in range(partition_index)
-    )
     gdf.index = range(start_offset, start_offset + len(gdf))
-    payload = gdf.to_json().encode("utf-8")
-    if len(payload) > MAX_RESPONSE_BYTES:
-        raise PartitionTooLarge(len(payload), MAX_RESPONSE_BYTES)
-    return payload, len(gdf), total
+
+    names = list(gdf.columns.drop(gdf.geometry.name))
+    geometries = gdf.geometry.to_numpy()
+    if not _writers_agree(table, gdf, names, geometries):
+        return gdf.to_json().encode("utf-8")
+
+    # to_json writes no geometry for empty geometries.
+    missing = shapely.is_missing(geometries) | shapely.is_empty(geometries)
+    texts = shapely.to_geojson(np.where(missing, None, geometries))
+    # NaN and None become null, as to_json(na="null") does.
+    properties = gdf[names].astype(object)
+    properties[pd.isna(gdf[names]).to_numpy()] = None
+
+    # The empty collection carries to_json's top-level members, e.g. "crs".
+    collection = orjson.loads(gdf.iloc[:0].to_json())
+    collection["features"] = [
+        {
+            "id": str(fid),
+            "type": "Feature",
+            "properties": dict(zip(names, row)),
+            "geometry": None if text is None else orjson.Fragment(text),
+        }
+        for fid, row, text in zip(gdf.index, properties.to_numpy(), texts)
+    ]
+    try:
+        return orjson.dumps(collection)
+    except orjson.JSONEncodeError:
+        # A type orjson does not write as json.dumps does, e.g. a timestamp.
+        return gdf.to_json().encode("utf-8")
+
+
+def _writers_agree(
+    table: pa.Table, gdf: gpd.GeoDataFrame, names: list[str], geometries: np.ndarray
+) -> bool:
+    """False where shapely or orjson would write a value unlike ``to_json``.
+
+    Both write non-finite numbers as null, where json.dumps writes NaN or
+    Infinity, and GEOS drops M coordinates. Nested properties may hold NaN.
+    """
+    nested = {f.name for f in table.schema if pa.types.is_nested(f.type)}
+    if nested.intersection(names):
+        return False
+    floats = gdf[names].select_dtypes("floating").to_numpy()
+    if np.isinf(floats).any():
+        return False
+    if shapely.has_m(geometries).any():
+        return False
+    xy = shapely.get_coordinates(geometries)
+    xyz = shapely.get_coordinates(geometries[shapely.has_z(geometries)], include_z=True)
+    return bool(np.isfinite(xy).all() and np.isfinite(xyz).all())
 
 
 async def fetch_partition_geojson(

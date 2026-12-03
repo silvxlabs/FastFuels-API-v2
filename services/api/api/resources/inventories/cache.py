@@ -111,7 +111,9 @@ def drop_pandas_index_columns(table: pa.Table) -> pa.Table:
     """
     index = (table.schema.pandas_metadata or {}).get("index_columns", [])
     # A RangeIndex is stored as a dict, not as a column.
-    return table.drop_columns([c for c in index if isinstance(c, str)])
+    return table.drop_columns(
+        [c for c in index if isinstance(c, str) and c in table.column_names]
+    )
 
 
 def _partition_path(inventory_id: str, partition: PartitionMeta) -> str:

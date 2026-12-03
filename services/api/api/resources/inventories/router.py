@@ -873,6 +873,10 @@ async def get_inventory_data_csv(
 
 
 def _inventory_csv_body(table: pa.Table) -> bytes:
+    # write_csv writes a null in a one-column table as a blank line, which CSV
+    # readers skip; pandas writes it as "".
+    if table.num_columns == 1 and table.column(0).null_count:
+        return table.to_pandas().to_csv(index=False).encode()
     buf = io.BytesIO()
     pacsv.write_csv(table, buf)
     return buf.getvalue()

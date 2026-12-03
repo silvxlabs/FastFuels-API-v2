@@ -17,6 +17,7 @@ from api.resources.inventories import cache
 from api.resources.inventories.cache import (
     PartitionMeta,
     _read_row_group_sync,
+    drop_pandas_index_columns,
     read_partition_table,
 )
 from api.resources.inventories.router import (
@@ -119,7 +120,15 @@ def _write(layout: str, df: pd.DataFrame, path) -> list[tuple[str, int]]:
 
 @pytest.mark.parametrize("layout", ["dask", "dask_index", "pandas_index", "arrow"])
 @pytest.mark.parametrize(
-    "columns", [None, ["dbh", "label", "x"], ["category", "flag", "tree_id"]]
+    "columns",
+    [
+        None,
+        ["dbh", "label", "x"],
+        ["category", "flag", "tree_id"],
+        ["dbh"],
+        ["fia_species_code"],
+        ["height"],
+    ],
 )
 def test_csv_body_reads_like_to_csv(layout, columns, tmp_path, monkeypatch):
     """A CSV reader gets the same columns and values as from the old
@@ -148,3 +157,10 @@ def test_whole_number_float_column_reads_back_as_int():
     df = pd.read_csv(io.BytesIO(_inventory_csv_body(table)))
     assert df["height"].dtype == "int64"
     assert df["dbh"].dtype == "float64"
+
+
+def test_drop_index_columns_ignores_index_missing_from_file():
+    """The pandas metadata may name an index column the file does not hold."""
+    table = pa.Table.from_pandas(pd.DataFrame({"x": [1.0, 2.0]}, index=[5, 6]))
+    table = table.drop_columns(["__index_level_0__"])
+    assert drop_pandas_index_columns(table).column_names == ["x"]

@@ -449,11 +449,18 @@ async def _copy_inventory_data(
                 f"Source inventory {source_id} was deleted or modified during the copy."
             )
 
-        await update_document_async(
-            COLLECTION,
-            new_id,
-            {"status": JobStatus.completed.value, "modified_on": datetime.now()},
-        )
+        try:
+            await update_document_async(
+                COLLECTION,
+                new_id,
+                {"status": JobStatus.completed.value, "modified_on": datetime.now()},
+            )
+        except NotFound:
+            # The new inventory was deleted before the copy finished.
+            logger.info(
+                "Duplicate target %s no longer exists; skipping completion update",
+                new_id,
+            )
     except Exception:
         logger.exception("Failed to copy inventory data %s -> %s", source_id, new_id)
         try:

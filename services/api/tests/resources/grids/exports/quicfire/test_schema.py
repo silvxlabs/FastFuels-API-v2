@@ -265,6 +265,60 @@ def _georeference() -> dict:
     }
 
 
+def _surface_only_request_kwargs() -> dict:
+    """Return a valid surface-only QuicfireExportRequest as kwargs."""
+    kwargs = _minimal_request_kwargs()
+    del kwargs["canopy_bulk_density"]
+    del kwargs["canopy_moisture"]
+    return kwargs
+
+
+class TestSurfaceOnlyRequest:
+    def test_no_canopy_roles_is_valid(self):
+        request = QuicfireExportRequest(**_surface_only_request_kwargs())
+        assert request.canopy_bulk_density is None
+        assert request.canopy_moisture is None
+
+    @pytest.mark.parametrize("given", ["canopy_bulk_density", "canopy_moisture"])
+    def test_one_canopy_role_rejected(self, given):
+        kwargs = _surface_only_request_kwargs()
+        kwargs[given] = _minimal_request_kwargs()[given]
+        with pytest.raises(ValidationError) as exc:
+            QuicfireExportRequest(**kwargs)
+        assert "canopy_bulk_density and canopy_moisture" in str(exc.value)
+
+    def test_canopy_savr_rejected(self):
+        with pytest.raises(ValidationError) as exc:
+            QuicfireExportRequest(
+                **_surface_only_request_kwargs(),
+                canopy_savr=FieldSource(grid_id="tree", band="savr.foliage"),
+            )
+        assert "canopy_savr" in str(exc.value)
+
+    def test_canopy_savr_and_surface_savr_rejected(self):
+        with pytest.raises(ValidationError) as exc:
+            QuicfireExportRequest(
+                **_surface_only_request_kwargs(),
+                canopy_savr=FieldSource(grid_id="tree", band="savr.foliage"),
+                surface_savr=FieldSource(grid_id="lookup", band="savr.1hr"),
+            )
+        assert "canopy_savr" in str(exc.value)
+
+    def test_surface_savr_alone_accepted(self):
+        request = QuicfireExportRequest(
+            **_surface_only_request_kwargs(),
+            surface_savr=FieldSource(grid_id="lookup", band="savr.1hr"),
+        )
+        assert request.surface_savr is not None
+        assert request.canopy_savr is None
+
+    def test_merge_fields_accepted(self):
+        request = QuicfireExportRequest(
+            **_surface_only_request_kwargs(), moist_merge="weighted_avg"
+        )
+        assert request.moist_merge == "weighted_avg"
+
+
 class TestQuicfireExportSource:
     def test_minimal(self):
         source = QuicfireExportSource(
@@ -285,6 +339,16 @@ class TestQuicfireExportSource:
         assert source.georeference.shape == (37, 442, 654)
         assert source.georeference.z_resolution == 1.0
         assert source.georeference.z_origin == 0.0
+
+    def test_surface_only(self):
+        source = QuicfireExportSource(
+            domain_id="d1",
+            **_surface_only_request_kwargs(),
+            georeference=_georeference() | {"shape": [1, 442, 654]},
+        )
+        assert source.canopy_bulk_density is None
+        assert source.canopy_moisture is None
+        assert source.georeference.shape == (1, 442, 654)
 
     def test_name_is_pinned(self):
         # `name` is a Literal["quicfire"]; assigning anything else fails.

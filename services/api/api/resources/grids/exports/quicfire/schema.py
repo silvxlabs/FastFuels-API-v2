@@ -144,15 +144,15 @@ class QuicfireExportRequest(BaseModel):
         ),
     )
 
-    canopy_bulk_density: FieldSource = Field(
-        ...,
+    canopy_bulk_density: FieldSource | None = Field(
+        default=None,
         description=(
             "3D canopy bulk density (kg/m**3). Must reference a band on a 3D "
             "tree grid, e.g. 'bulk_density.foliage.live'."
         ),
     )
-    canopy_moisture: FieldSource = Field(
-        ...,
+    canopy_moisture: FieldSource | None = Field(
+        default=None,
         description=(
             "3D canopy fuel moisture (%). Typically a tree-grid band, e.g. "
             "'fuel_moisture.live'."
@@ -252,7 +252,23 @@ class QuicfireExportRequest(BaseModel):
         return data
 
     @model_validator(mode="after")
+    def canopy_pair_or_none(self) -> "QuicfireExportRequest":
+        if (self.canopy_bulk_density is None) != (self.canopy_moisture is None):
+            raise ValueError(
+                "canopy_bulk_density and canopy_moisture must both be provided "
+                "or both omitted. Omit both for a surface-only export."
+            )
+        return self
+
+    @model_validator(mode="after")
     def savr_pair_or_none(self) -> "QuicfireExportRequest":
+        if self.canopy_bulk_density is None:
+            if self.canopy_savr is not None:
+                raise ValueError(
+                    "canopy_savr needs canopy_bulk_density and canopy_moisture. "
+                    "A surface-only export takes surface_savr alone."
+                )
+            return self
         if (self.canopy_savr is None) != (self.surface_savr is None):
             raise ValueError(
                 "canopy_savr and surface_savr must both be provided or both "
@@ -274,8 +290,8 @@ class QuicfireExportSource(BaseModel):
 
     alignment: QUICFireExportAlignmentSpec
 
-    canopy_bulk_density: FieldSource
-    canopy_moisture: FieldSource
+    canopy_bulk_density: FieldSource | None = None
+    canopy_moisture: FieldSource | None = None
     canopy_savr: FieldSource | None = None
     surface_fuel_load: FieldSource
     surface_fuel_depth: FieldSource

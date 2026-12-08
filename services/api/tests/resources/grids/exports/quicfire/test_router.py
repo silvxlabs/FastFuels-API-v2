@@ -234,6 +234,14 @@ def _minimal_body(canopy_id: str, surface_id: str, moisture_id: str) -> dict:
     }
 
 
+def _surface_only_body(surface_id: str, moisture_id: str) -> dict:
+    return {
+        "surface_fuel_load": {"grid_id": surface_id, "band": "fuel_load.1hr"},
+        "surface_fuel_depth": {"grid_id": surface_id, "band": "fuel_depth"},
+        "surface_moisture": {"grid_id": moisture_id, "band": "fuel_moisture.1hr"},
+    }
+
+
 def _cleanup_export(firestore_client, export_id: str) -> None:
     firestore_client.collection(EXPORTS_COLLECTION).document(export_id).delete()
 
@@ -597,3 +605,135 @@ class TestQuicfireExportValidation:
         response = client.post(_route(domain_for_testing["id"]), json=body)
         assert response.status_code == 422
         assert "canopy_savr" in response.text or "surface_savr" in response.text
+
+
+# Surface-only mode (no canopy roles)
+
+
+class TestSurfaceOnlyQuicfireExport:
+    def test_surface_only_returns_one_layer_fire_grid(
+        self,
+        client,
+        firestore_client,
+        domain_for_testing,
+        surface_grid,
+        surface_moisture_grid,
+    ):
+        body = _surface_only_body(surface_grid["id"], surface_moisture_grid["id"])
+
+        response = client.post(_route(domain_for_testing["id"]), json=body)
+        assert response.status_code == 201, response.text
+
+        data = response.json()
+        assert data["source"]["canopy_bulk_density"] is None
+        assert data["source"]["canopy_moisture"] is None
+        geo = data["source"]["georeference"]
+        assert geo["shape"] == [1, NY, NX]
+        assert geo["z_resolution"] == 1.0
+        assert geo["z_origin"] == 0.0
+
+        _cleanup_export(firestore_client, data["id"])
+
+    def test_surface_only_with_topography_and_surface_savr(
+        self,
+        client,
+        firestore_client,
+        domain_for_testing,
+        surface_grid,
+        surface_moisture_grid,
+        topography_grid,
+    ):
+        body = _surface_only_body(surface_grid["id"], surface_moisture_grid["id"])
+        body["topography"] = {"grid_id": topography_grid["id"], "band": "elevation"}
+        body["surface_savr"] = {"grid_id": surface_grid["id"], "band": "savr.1hr"}
+
+        response = client.post(_route(domain_for_testing["id"]), json=body)
+        assert response.status_code == 201, response.text
+
+        data = response.json()
+        assert data["source"]["surface_savr"]["band"] == "savr.1hr"
+        assert data["source"]["canopy_savr"] is None
+        assert data["source"]["topography"]["grid_id"] == topography_grid["id"]
+
+        _cleanup_export(firestore_client, data["id"])
+
+    def test_surface_only_grid_target_dz(
+        self,
+        client,
+        firestore_client,
+        domain_for_testing,
+        surface_grid,
+        surface_moisture_grid,
+    ):
+        body = _surface_only_body(surface_grid["id"], surface_moisture_grid["id"])
+        body["alignment"] = {
+            "target": "grid",
+            "grid_id": surface_grid["id"],
+            "dz": 0.5,
+        }
+
+        response = client.post(_route(domain_for_testing["id"]), json=body)
+        assert response.status_code == 201, response.text
+
+        geo = response.json()["source"]["georeference"]
+        assert geo["shape"] == [1, NY, NX]
+        assert geo["z_resolution"] == 0.5
+
+        _cleanup_export(firestore_client, response.json()["id"])
+
+    @pytest.mark.parametrize("given", ["canopy_bulk_density", "canopy_moisture"])
+    def test_one_canopy_role_returns_422(
+        self,
+        client,
+        domain_for_testing,
+        canopy_grid,
+        surface_grid,
+        surface_moisture_grid,
+        given,
+    ):
+        body = _surface_only_body(surface_grid["id"], surface_moisture_grid["id"])
+        body[given] = _minimal_body(
+            canopy_grid["id"], surface_grid["id"], surface_moisture_grid["id"]
+        )[given]
+
+        response = client.post(_route(domain_for_testing["id"]), json=body)
+        assert response.status_code == 422
+        assert "canopy_bulk_density and canopy_moisture" in response.text
+
+    def test_canopy_savr_without_canopy_returns_422(
+        self,
+        client,
+        domain_for_testing,
+        canopy_grid,
+        surface_grid,
+        surface_moisture_grid,
+    ):
+        body = _surface_only_body(surface_grid["id"], surface_moisture_grid["id"])
+        body["canopy_savr"] = {"grid_id": canopy_grid["id"], "band": "savr.foliage"}
+        body["surface_savr"] = {"grid_id": surface_grid["id"], "band": "savr.1hr"}
+
+        response = client.post(_route(domain_for_testing["id"]), json=body)
+        assert response.status_code == 422
+        assert "canopy_savr needs canopy_bulk_density" in response.text
+
+    def test_coupled_grid_target_dz_mismatch_returns_422(
+        self,
+        client,
+        domain_for_testing,
+        canopy_grid,
+        surface_grid,
+        surface_moisture_grid,
+    ):
+        body = _minimal_body(
+            canopy_grid["id"], surface_grid["id"], surface_moisture_grid["id"]
+        )
+        # The canopy grid is 1 m vertical; a 0.5 m fire grid must be rejected.
+        body["alignment"] = {
+            "target": "grid",
+            "grid_id": surface_grid["id"],
+            "dz": 0.5,
+        }
+
+        response = client.post(_route(domain_for_testing["id"]), json=body)
+        assert response.status_code == 422
+        assert "vertical resolution mismatch" in response.text

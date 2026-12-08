@@ -3,8 +3,8 @@ api/v2/resources/grids/exports/quicfire/schema.py
 
 Schema models for the QUIC-Fire combined export endpoint.
 
-A QUIC-Fire export bundles surface fuel + canopy fuel + (optional) topography
-grids into a zip archive of `trees*.dat` files for QUIC-Fire input. Every
+A QUIC-Fire export bundles surface fuel + (optional) canopy fuel + (optional)
+topography grids into a zip archive of `trees*.dat` files for QUIC-Fire input. Every
 physical quantity QUIC-Fire needs is expressed as a `{grid_id, band}` role.
 
 Used at: POST /v2/domains/{domain_id}/grids/exports/quicfire
@@ -65,9 +65,10 @@ class QUICFireExportAlignmentDomainTarget(BaseModel):
         gt=0,
         description=(
             "Vertical fire-grid cell size, in meters. QUIC-Fire recommends 1 m. "
-            "Must equal the 3D tree grid's voxelization vertical resolution "
-            "(`resolution.vertical`): the exporter never resamples vertically, "
-            "so a mismatch is rejected with 422 rather than silently applied."
+            "With canopy roles, must equal the 3D tree grid's voxelization "
+            "vertical resolution (`resolution.vertical`): the exporter never "
+            "resamples vertically, so a mismatch is rejected with 422 rather "
+            "than silently applied."
         ),
     )
 
@@ -86,8 +87,8 @@ class QUICFireExportAlignmentGridTarget(BaseModel):
 
     Useful when role grids share a non-Domain-anchored lattice (e.g. all
     chained off a `target="native"` master grid). The referenced grid's
-    CRS, transform, and shape become the fire grid's horizontal lattice;
-    vertical cell size and layer count are taken from the canopy grid.
+    CRS, transform, and shape become the fire grid's horizontal lattice.
+    The layer count is taken from the canopy grid (1 with no canopy).
     """
 
     model_config = ConfigDict(json_schema_extra=input_requirements(grid("grid_id")))
@@ -98,6 +99,16 @@ class QUICFireExportAlignmentGridTarget(BaseModel):
         description=(
             "Existing grid whose horizontal lattice (CRS, transform, shape) "
             "the fire grid should match exactly."
+        ),
+    )
+    dz: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Vertical fire-grid cell size, in meters. If omitted, the 3D tree "
+            "grid's `resolution.vertical` is used, or 1 m for a surface-only "
+            "export. When set with canopy roles, it must equal the tree grid's "
+            "`resolution.vertical`, or the request is rejected with 422."
         ),
     )
 
@@ -111,9 +122,13 @@ QUICFireExportAlignmentSpec = Annotated[
 class QuicfireExportRequest(BaseModel):
     """Request body for creating a QUIC-Fire combined export.
 
-    Five required roles produce `treesrhof.dat`, `treesmoist.dat`, and
-    `treesfueldepth.dat`. `topography` (optional) produces `topo.dat`. The
-    SAVR pair (optional, both-or-neither) produces `treesss.dat`.
+    The three surface roles (required) and the canopy pair (optional,
+    both-or-neither) produce `treesrhof.dat`, `treesmoist.dat`, and
+    `treesfueldepth.dat`. `topography` (optional) produces `topo.dat`. SAVR
+    (optional) produces `treesss.dat`.
+
+    Omit both canopy roles for a surface-only export: every `.dat` file then
+    has one layer (`nz = 1`) holding the surface fuel.
 
     The fire grid is defined by the `alignment` field — either the Domain
     bounding box padded to `(dx, dy)` (with `dz` vertical), or the lattice
@@ -130,8 +145,9 @@ class QuicfireExportRequest(BaseModel):
     export at 1 m, for example, set `dx`/`dy` to 1 and build all role grids at
     1 m (2D grids at 1 m via their `alignment.resolution`, and the 3D tree
     grid at 1 m via `resolution.horizontal` — 3D grids cannot be resampled).
-    The same holds vertically: `alignment.dz` must equal the 3D tree grid's
-    `resolution.vertical`, or the request is rejected with 422.
+    The same holds vertically: with canopy roles, `alignment.dz` must equal
+    the 3D tree grid's `resolution.vertical`, or the request is rejected with
+    422.
     """
 
     alignment: QUICFireExportAlignmentSpec = Field(
@@ -144,26 +160,28 @@ class QuicfireExportRequest(BaseModel):
         ),
     )
 
-    canopy_bulk_density: FieldSource = Field(
-        ...,
+    canopy_bulk_density: FieldSource | None = Field(
+        default=None,
         description=(
             "3D canopy bulk density (kg/m**3). Must reference a band on a 3D "
-            "tree grid, e.g. 'bulk_density.foliage.live'."
+            "tree grid, e.g. 'bulk_density.foliage.live'. Give together with "
+            "`canopy_moisture`, or omit both for a surface-only export."
         ),
     )
-    canopy_moisture: FieldSource = Field(
-        ...,
+    canopy_moisture: FieldSource | None = Field(
+        default=None,
         description=(
             "3D canopy fuel moisture (%). Typically a tree-grid band, e.g. "
-            "'fuel_moisture.live'."
+            "'fuel_moisture.live'. Give together with `canopy_bulk_density`, "
+            "or omit both for a surface-only export."
         ),
     )
     canopy_savr: FieldSource | None = Field(
         default=None,
         description=(
-            "3D canopy SAVR (1/m), optional. When provided, must be paired "
-            "with `surface_savr`; together they produce `treesss.dat` in the "
-            "output zip."
+            "3D canopy SAVR (1/m), optional. Requires the canopy roles and "
+            "must be paired with `surface_savr`; together they produce "
+            "`treesss.dat` in the output zip."
         ),
     )
     surface_fuel_load: FieldSource = Field(
@@ -189,7 +207,11 @@ class QuicfireExportRequest(BaseModel):
     )
     surface_savr: FieldSource | None = Field(
         default=None,
-        description=("2D surface SAVR (1/m), optional. Pairs with `canopy_savr`."),
+        description=(
+            "2D surface SAVR (1/m), optional. With canopy roles, pairs with "
+            "`canopy_savr`. In a surface-only export, give it alone to produce "
+            "`treesss.dat`."
+        ),
     )
     topography: FieldSource | None = Field(
         default=None,
@@ -201,7 +223,8 @@ class QuicfireExportRequest(BaseModel):
         description=(
             "How to combine canopy and surface bulk density at the bottom slab "
             "(k=0). Currently only 'sum' is supported: "
-            "`merged[0] = canopy[0] + surface_load / dz`. Mass-additive."
+            "`merged[0] = canopy[0] + surface_load / dz`. Mass-additive. "
+            "No effect in a surface-only export."
         ),
     )
     moist_merge: Literal["max", "weighted_avg"] = Field(
@@ -214,7 +237,7 @@ class QuicfireExportRequest(BaseModel):
             "`'weighted_avg'`: "
             "`merged[0] = (canopy_rhof[0] * canopy_moist[0] + surface_rhof_layer * surface_moist) / "
             "(canopy_rhof[0] + surface_rhof_layer)` (both moistures already "
-            "converted to fraction)."
+            "converted to fraction). No effect in a surface-only export."
         ),
     )
     savr_merge: Literal["weighted_avg"] = Field(
@@ -252,7 +275,23 @@ class QuicfireExportRequest(BaseModel):
         return data
 
     @model_validator(mode="after")
+    def canopy_pair_or_none(self) -> "QuicfireExportRequest":
+        if (self.canopy_bulk_density is None) != (self.canopy_moisture is None):
+            raise ValueError(
+                "canopy_bulk_density and canopy_moisture must both be provided "
+                "or both omitted. Omit both for a surface-only export."
+            )
+        return self
+
+    @model_validator(mode="after")
     def savr_pair_or_none(self) -> "QuicfireExportRequest":
+        if self.canopy_bulk_density is None:
+            if self.canopy_savr is not None:
+                raise ValueError(
+                    "canopy_savr needs canopy_bulk_density and canopy_moisture. "
+                    "A surface-only export takes surface_savr alone."
+                )
+            return self
         if (self.canopy_savr is None) != (self.surface_savr is None):
             raise ValueError(
                 "canopy_savr and surface_savr must both be provided or both "
@@ -274,8 +313,8 @@ class QuicfireExportSource(BaseModel):
 
     alignment: QUICFireExportAlignmentSpec
 
-    canopy_bulk_density: FieldSource
-    canopy_moisture: FieldSource
+    canopy_bulk_density: FieldSource | None = None
+    canopy_moisture: FieldSource | None = None
     canopy_savr: FieldSource | None = None
     surface_fuel_load: FieldSource
     surface_fuel_depth: FieldSource
@@ -292,7 +331,7 @@ class QuicfireExportSource(BaseModel):
         description=(
             "The fire grid — CRS, affine transform, (z, height, width) shape, "
             "vertical cell size, and vertical origin — resolved from "
-            "`alignment` and the canopy grid at request time. Every `.dat` "
+            "`alignment` and the canopy grid (if any) at request time. Every `.dat` "
             "file in the exported zip is written on this grid."
         ),
     )

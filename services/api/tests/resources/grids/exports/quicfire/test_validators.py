@@ -10,6 +10,7 @@ live in `test_router.py`.
 
 import pytest
 from api.resources.grids.exports.alignment import domain_crs_string
+from api.resources.grids.exports.quicfire import validators
 from api.resources.grids.exports.quicfire.schema import (
     FieldSource,
     QuicfireExportRequest,
@@ -22,6 +23,7 @@ from api.resources.grids.exports.quicfire.validators import (
     _check_role_contract,
     _iter_roles,
     _make_source,
+    validate_quicfire_request,
 )
 from fastapi import HTTPException
 
@@ -587,6 +589,143 @@ class TestMakeSource:
         assert source.topography.grid_id == "t"
         assert source.canopy_savr.band == "savr.foliage"
         assert source.surface_savr.band == "savr.1hr"
+
+
+def _surface_only_request(
+    alignment_override: dict | None = None,
+) -> QuicfireExportRequest:
+    kwargs = {
+        "surface_fuel_load": FieldSource(grid_id="surface", band="fuel_load.1hr"),
+        "surface_fuel_depth": FieldSource(grid_id="surface", band="fuel_depth"),
+        "surface_moisture": FieldSource(grid_id="surface", band="fuel_moisture.1hr"),
+    }
+    if alignment_override is not None:
+        kwargs["alignment"] = alignment_override
+    return QuicfireExportRequest(**kwargs)
+
+
+def _fire_grid_domain() -> dict:
+    """A Domain whose bbox is exactly the canonical fire-grid footprint."""
+    return {
+        "id": "test-domain",
+        "bbox": [
+            _ORIGIN_X,
+            _ORIGIN_Y - _NY * _DX,
+            _ORIGIN_X + _NX * _DX,
+            _ORIGIN_Y,
+        ],
+        "crs": {"type": "name", "properties": {"name": _CRS}},
+    }
+
+
+class TestSurfaceOnly:
+    def test_iter_roles_lists_only_surface_roles(self):
+        names = [n for n, _ in _iter_roles(_surface_only_request())]
+        assert names == ["surface_fuel_load", "surface_fuel_depth", "surface_moisture"]
+
+    def test_fire_grid_is_one_layer_with_alignment_dz(self):
+        req = _surface_only_request(
+            alignment_override={"target": "domain", "dx": _DX, "dy": _DX, "dz": 0.5}
+        )
+        fg = _build_fire_grid(req, _fire_grid_domain(), None, None)
+        assert fg["nz"] == 1
+        assert fg["z_origin"] == 0.0
+        assert fg["dz"] == 0.5
+        assert (fg["nx"], fg["ny"]) == (_NX, _NY)
+
+    def test_grid_target_fire_grid_defaults_dz_to_one(self):
+        ref_doc = _grid_doc(shape=(_NY, _NX))
+        req = _surface_only_request(
+            alignment_override={"target": "grid", "grid_id": "master"}
+        )
+        fg = _build_fire_grid(req, _fire_grid_domain(), None, ref_doc)
+        assert fg["nz"] == 1
+        assert fg["z_origin"] == 0.0
+        assert fg["dz"] == 1.0
+
+    def test_make_source_stores_null_canopy_roles(self):
+        fire_grid = dict(_FIRE_GRID) | {"nz": 1}
+        source = _make_source(_surface_only_request(), "test-domain", fire_grid)
+        assert source.canopy_bulk_density is None
+        assert source.canopy_moisture is None
+        assert source.georeference.shape == (1, _NY, _NX)
+
+    @pytest.mark.asyncio
+    async def test_validate_request_without_canopy(self, monkeypatch):
+        surface = _surface_doc(
+            bands=_surface_doc()["bands"]
+            + [
+                {
+                    "key": "fuel_moisture.1hr",
+                    "type": "continuous",
+                    "unit": "%",
+                    "index": 3,
+                }
+            ]
+        )
+
+        async def fake_load_all_grids(_request, _owner_id, _domain_id):
+            return {"surface": surface}
+
+        monkeypatch.setattr(validators, "_load_all_grids", fake_load_all_grids)
+        source = await validate_quicfire_request(
+            _surface_only_request(), "owner", _fire_grid_domain()
+        )
+        assert source.canopy_bulk_density is None
+        assert source.georeference.shape == (1, _NY, _NX)
+        assert source.georeference.z_resolution == _DZ
+        assert source.georeference.z_origin == 0.0
+
+
+class TestGridTargetDz:
+    def test_given_dz_used_without_canopy(self):
+        req = _surface_only_request(
+            alignment_override={"target": "grid", "grid_id": "master", "dz": 0.5}
+        )
+        fg = _build_fire_grid(
+            req, _fire_grid_domain(), None, _grid_doc(shape=(_NY, _NX))
+        )
+        assert fg["dz"] == 0.5
+
+    def test_given_dz_used_with_canopy(self):
+        req = _minimal_request(
+            alignment_override={"target": "grid", "grid_id": "master", "dz": 0.5}
+        )
+        canopy = _canopy_doc(z_resolution=0.5)
+        fg = _build_fire_grid(
+            req,
+            _fire_grid_domain(),
+            canopy["georeference"],
+            _grid_doc(shape=(_NY, _NX)),
+        )
+        assert fg["dz"] == 0.5
+        # Matches the canopy, so no error.
+        _check_3d_role_vertical(
+            canopy,
+            FieldSource(grid_id="canopy", band="bulk_density.foliage.live"),
+            "canopy_bulk_density",
+            fg,
+        )
+
+    def test_given_dz_not_matching_canopy_rejected(self):
+        req = _minimal_request(
+            alignment_override={"target": "grid", "grid_id": "master", "dz": 0.5}
+        )
+        canopy = _canopy_doc(z_resolution=1.0)
+        fg = _build_fire_grid(
+            req,
+            _fire_grid_domain(),
+            canopy["georeference"],
+            _grid_doc(shape=(_NY, _NX)),
+        )
+        with pytest.raises(HTTPException) as exc:
+            _check_3d_role_vertical(
+                canopy,
+                FieldSource(grid_id="canopy", band="bulk_density.foliage.live"),
+                "canopy_bulk_density",
+                fg,
+            )
+        assert exc.value.status_code == 422
 
 
 class TestRoleContractTable:

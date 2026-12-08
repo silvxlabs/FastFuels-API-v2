@@ -49,6 +49,14 @@ EXAMPLE_QUICFIRE_EXPLICIT_MERGE = {
     "name": "QUIC-Fire inputs (explicit merge fields)",
 }
 
+EXAMPLE_QUICFIRE_SURFACE_ONLY = {
+    "surface_fuel_load": {"grid_id": "lookup_abc", "band": "fuel_load.1hr"},
+    "surface_fuel_depth": {"grid_id": "lookup_abc", "band": "fuel_depth"},
+    "surface_moisture": {"grid_id": "uniform_def", "band": "fuel_moisture.1hr"},
+    "topography": {"grid_id": "topo_xyz", "band": "elevation"},
+    "name": "QUIC-Fire inputs (surface fuel only)",
+}
+
 EXAMPLE_QUICFIRE_GRID_ALIGNED = {
     **EXAMPLE_QUICFIRE_MINIMAL,
     "alignment": {"target": "grid", "grid_id": "master_native_fbfm40"},
@@ -58,9 +66,9 @@ EXAMPLE_QUICFIRE_GRID_ALIGNED = {
 CREATE_QUICFIRE_EXPORT_OPENAPI_EXAMPLES = {
     "minimal": {
         "value": EXAMPLE_QUICFIRE_MINIMAL,
-        "summary": "Minimal: surface + canopy fuel only (default 2 m / 1 m fire grid)",
+        "summary": "Surface and canopy fuel (default 2 m / 1 m fire grid)",
         "description": (
-            "The smallest valid QUIC-Fire export request. Alignment defaults "
+            "The smallest valid request with canopy fuel. Alignment defaults "
             "to Domain-anchored at QUIC-Fire's recommended values "
             "(dx=dy=2 m, dz=1 m). Produces treesrhof.dat, treesmoist.dat, "
             "treesfueldepth.dat, metadata.json, and domain.geojson."
@@ -96,8 +104,8 @@ CREATE_QUICFIRE_EXPORT_OPENAPI_EXAMPLES = {
         "value": EXAMPLE_QUICFIRE_WITH_SAVR,
         "summary": "With terrain and SAVR",
         "description": (
-            "Adds treesss.dat to the output zip. Requires both canopy_savr "
-            "and surface_savr to be provided together."
+            "Adds treesss.dat to the output zip. With canopy roles, "
+            "canopy_savr and surface_savr must be provided together."
         ),
     },
     "explicit_merge": {
@@ -107,6 +115,15 @@ CREATE_QUICFIRE_EXPORT_OPENAPI_EXAMPLES = {
             "Same as 'with_savr' but with the surface/canopy stitching fields "
             "set explicitly. `moist_merge='weighted_avg'` opts into mass-"
             "weighted moisture at k=0 (default is `'max'`, which matches v1)."
+        ),
+    },
+    "surface_only": {
+        "value": EXAMPLE_QUICFIRE_SURFACE_ONLY,
+        "summary": "Surface fuel only (no canopy)",
+        "description": (
+            "Omit both canopy roles. Every .dat file has one layer (nz=1) "
+            "holding the surface fuel: treesrhof.dat is fuel_load / dz. Add "
+            "surface_savr alone to also get treesss.dat."
         ),
     },
     "grid_aligned": {

@@ -19,6 +19,11 @@ Surface and canopy values are merged at the bottom slab (k=0):
 - ``savr`` (1/m, mass-weighted): converted to particle size scale (m)
   via ``2/SAVR`` before write
 
+A surface-only export (no canopy roles) has a one-layer fire grid (nz=1).
+Each file holds the surface layer alone: ``rhof = surface_load / dz``,
+``moist = surface moisture / 100``, ``fueldepth = surface_depth``, and
+``treesss = 2 / surface_savr`` when ``surface_savr`` is set.
+
 Oversized role grids are cropped to the fire-grid extent by integer
 slicing — never resampled.
 
@@ -32,7 +37,8 @@ Output zip layout (flat):
     metadata.json
     domain.geojson
     topo.dat       (only when topography role provided)
-    treesss.dat    (only when both SAVR roles provided)
+    treesss.dat    (only when both SAVR roles provided, or surface_savr in a
+                    surface-only export)
 """
 
 import json
@@ -130,6 +136,29 @@ def export_quicfire(
             arr[raw == da.rio.nodata] = 0.0
         return arr
 
+    if source.get("canopy_bulk_density") is None:
+        # Surface-only: read every role before the upload starts, so a missing
+        # grid or band fails without touching GCS.
+        progress("Loading surface bands...", 10)
+        load = read(open_band(source["surface_fuel_load"], rank=2))
+        moist = read(open_band(source["surface_moisture"], rank=2)) / 100.0
+        depth = read(open_band(source["surface_fuel_depth"], rank=2))
+        nbytes = ny * nx * np.dtype(np.float32).itemsize
+        records = [
+            ("treesrhof.dat", 20, nbytes, [_prep_3d(load[np.newaxis] / dz)]),
+            ("treesmoist.dat", 40, nbytes, [_prep_3d(moist[np.newaxis])]),
+            ("treesfueldepth.dat", 55, nbytes, [_prep_3d(depth[np.newaxis])]),
+        ]
+        if source.get("surface_savr"):
+            savr = read(open_band(source["surface_savr"], rank=2))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                size = np.where(savr > 0, 2.0 / savr, 0.0)
+            records.append(("treesss.dat", 65, nbytes, [_prep_3d(size[np.newaxis])]))
+        if source.get("topography"):
+            topo = read(open_band(source["topography"], rank=2))
+            records.append(("topo.dat", None, topo.size * 4, [_prep_2d(topo)]))
+        return _write_zip(export, source, georeference, progress, records)
+
     # Open every role before the upload starts, so a missing grid or band
     # fails without touching GCS.
     canopy_rhof = open_band(source["canopy_bulk_density"], rank=3)
@@ -200,6 +229,27 @@ def export_quicfire(
                 yield np.where(savr > 0, 2.0 / savr, 0.0).astype(np.float32)
 
     nbytes_3d = nz * ny * nx * np.dtype(np.float32).itemsize
+    records = [
+        ("treesrhof.dat", 20, nbytes_3d, map(_prep_3d, rhof_slabs())),
+        ("treesmoist.dat", 40, nbytes_3d, map(_prep_3d, moist_slabs())),
+        ("treesfueldepth.dat", 55, nbytes_3d, map(_prep_3d, fueldepth_slabs())),
+    ]
+    if canopy_savr is not None:
+        records.append(("treesss.dat", 65, nbytes_3d, map(_prep_3d, treesss_slabs())))
+    if topo_arr is not None:
+        records.append(("topo.dat", None, topo_arr.size * 4, [_prep_2d(topo_arr)]))
+    return _write_zip(export, source, georeference, progress, records)
+
+
+def _write_zip(
+    export: dict,
+    source: dict,
+    georeference: dict,
+    progress: Callable[[str, int | None], None],
+    records: list[tuple[str, int | None, int, Iterable[np.ndarray]]],
+) -> str:
+    """Stream the export zip to GCS: domain.geojson, one Fortran record per
+    ``(name, percent, nbytes, parts)`` entry, then metadata.json."""
     with (
         _open_upload(export) as (gcs_path, fp),
         zipfile.ZipFile(fp, "w", zipfile.ZIP_DEFLATED) as zf,
@@ -210,21 +260,10 @@ def export_quicfire(
             zf.write(geojson_path, "domain.geojson")
 
         try:
-            progress("Writing treesrhof.dat...", 20)
-            _write_record(zf, "treesrhof.dat", nbytes_3d, map(_prep_3d, rhof_slabs()))
-            progress("Writing treesmoist.dat...", 40)
-            _write_record(zf, "treesmoist.dat", nbytes_3d, map(_prep_3d, moist_slabs()))
-            progress("Writing treesfueldepth.dat...", 55)
-            _write_record(
-                zf, "treesfueldepth.dat", nbytes_3d, map(_prep_3d, fueldepth_slabs())
-            )
-            if canopy_savr is not None:
-                progress("Writing treesss.dat...", 65)
-                _write_record(
-                    zf, "treesss.dat", nbytes_3d, map(_prep_3d, treesss_slabs())
-                )
-            if topo_arr is not None:
-                _write_record(zf, "topo.dat", topo_arr.size * 4, [_prep_2d(topo_arr)])
+            for name, percent, nbytes, parts in records:
+                if percent is not None:
+                    progress(f"Writing {name}...", percent)
+                _write_record(zf, name, nbytes, parts)
         except (ProcessingError, FileNotFoundError):
             raise
         except Exception as e:

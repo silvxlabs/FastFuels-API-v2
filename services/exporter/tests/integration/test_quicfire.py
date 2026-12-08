@@ -293,3 +293,72 @@ class TestQuicfireExportWeightedAvgMoist:
         np.testing.assert_allclose(
             moist[1:], expected_bands["canopy_moist_frac"][1:], atol=1e-6
         )
+
+
+class TestQuicfireExportSurfaceOnly:
+    """No canopy roles: every file is one layer holding the surface fuel.
+    A 0.5 m `dz` makes the `fuel_load / dz` division visible. Requires its own
+    exporter invocation."""
+
+    _SURF_DZ = 0.5
+
+    @pytest.fixture(scope="class")
+    def surface_only_export(self, quicfire_sources, quicfire_exporter_runner):
+        export = quicfire_exporter_runner(
+            quicfire_sources,
+            source_overrides={
+                "canopy_bulk_density": None,
+                "canopy_moisture": None,
+                "georeference": {
+                    "crs": "EPSG:32611",
+                    "transform": [_DX, 0.0, 720226.0, 0.0, -_DX, 5190646.0],
+                    "shape": [1, _NY, _NX],
+                    "z_resolution": self._SURF_DZ,
+                    "z_origin": 0.0,
+                },
+            },
+        )
+        out_dir = _download_and_extract(export)
+        yield out_dir
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+    @staticmethod
+    def _read_one_layer(path: Path) -> np.ndarray:
+        with FortranFile(str(path), "r") as ff:
+            return ff.read_record(dtype=np.float32).reshape(1, _NY, _NX)
+
+    def test_expected_files_present(self, surface_only_export):
+        names = {p.name for p in surface_only_export.iterdir()}
+        assert {
+            "treesrhof.dat",
+            "treesmoist.dat",
+            "treesfueldepth.dat",
+            "metadata.json",
+            "domain.geojson",
+        } <= names
+        assert "treesss.dat" not in names
+        assert "topo.dat" not in names
+
+    def test_treesrhof_is_surface_load_over_dz(
+        self, surface_only_export, expected_bands
+    ):
+        rhof = self._read_one_layer(surface_only_export / "treesrhof.dat")
+        np.testing.assert_allclose(
+            rhof[0], expected_bands["surf_load"] / self._SURF_DZ, atol=1e-6
+        )
+
+    def test_treesmoist_is_surface_fraction(self, surface_only_export, expected_bands):
+        moist = self._read_one_layer(surface_only_export / "treesmoist.dat")
+        np.testing.assert_allclose(
+            moist[0], expected_bands["surf_moist_frac"], atol=1e-6
+        )
+
+    def test_treesfueldepth_is_surface_depth(self, surface_only_export, expected_bands):
+        depth = self._read_one_layer(surface_only_export / "treesfueldepth.dat")
+        np.testing.assert_allclose(depth[0], expected_bands["surf_depth"], atol=1e-6)
+
+    def test_metadata_records_one_layer(self, surface_only_export):
+        meta = json.loads((surface_only_export / "metadata.json").read_text())
+        assert meta["fire_grid"]["nz"] == 1
+        assert meta["fire_grid"]["dz"] == self._SURF_DZ
+        assert meta["source"]["canopy_bulk_density"] is None

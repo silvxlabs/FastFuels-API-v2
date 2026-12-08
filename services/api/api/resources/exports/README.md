@@ -74,10 +74,18 @@ POST /v2/domains/{domain_id}/grids/exports/geotiff
 POST /v2/domains/{domain_id}/grids/exports/quicfire
 ```
 
-Each role is `{grid_id, band}`. Five roles are required (`canopy_bulk_density`,
-`canopy_moisture`, `surface_fuel_load`, `surface_fuel_depth`, `surface_moisture`)
-and three are optional (`topography`, `canopy_savr`, `surface_savr`). The SAVR
-roles are paired — supply both or neither.
+Each role is `{grid_id, band}`. Three roles are required (`surface_fuel_load`,
+`surface_fuel_depth`, `surface_moisture`). The canopy roles (`canopy_bulk_density`,
+`canopy_moisture`) are paired — supply both or neither. `topography`,
+`canopy_savr`, and `surface_savr` are optional. With canopy roles, the SAVR
+roles are paired too.
+
+Omit both canopy roles for a surface-only export. The fire grid is then one
+layer (`nz = 1`, `z_origin = 0`), and each `.dat` file holds only the surface
+fuel: `treesrhof = fuel_load / dz`, `treesmoist = moisture / 100`,
+`treesfueldepth = depth`, and `treesss = 2 / surface_savr` when
+`surface_savr` is given. `canopy_savr` is rejected. The merge fields have no
+effect. This matches the v1 surface-only QUIC-Fire export.
 
 ```json
 {

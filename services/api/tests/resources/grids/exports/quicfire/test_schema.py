@@ -94,6 +94,25 @@ class TestAlignmentGridTarget:
             QUICFireExportAlignmentGridTarget(target="grid")
 
 
+class TestAlignmentGridTargetDz:
+    def test_dz_defaults_to_none(self):
+        target = QUICFireExportAlignmentGridTarget(target="grid", grid_id="master")
+        assert target.dz is None
+
+    def test_dz_accepted(self):
+        target = QUICFireExportAlignmentGridTarget(
+            target="grid", grid_id="master", dz=0.5
+        )
+        assert target.dz == 0.5
+
+    @pytest.mark.parametrize("bad_dz", [0, -1.0])
+    def test_non_positive_dz_rejected(self, bad_dz):
+        with pytest.raises(ValidationError):
+            QUICFireExportAlignmentGridTarget(
+                target="grid", grid_id="master", dz=bad_dz
+            )
+
+
 class TestAlignmentOnRequest:
     """Alignment is discriminated on `target` at the request level."""
 

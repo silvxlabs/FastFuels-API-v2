@@ -677,6 +677,57 @@ class TestSurfaceOnly:
         assert source.georeference.z_origin == 0.0
 
 
+class TestGridTargetDz:
+    def test_given_dz_used_without_canopy(self):
+        req = _surface_only_request(
+            alignment_override={"target": "grid", "grid_id": "master", "dz": 0.5}
+        )
+        fg = _build_fire_grid(
+            req, _fire_grid_domain(), None, _grid_doc(shape=(_NY, _NX))
+        )
+        assert fg["dz"] == 0.5
+
+    def test_given_dz_used_with_canopy(self):
+        req = _minimal_request(
+            alignment_override={"target": "grid", "grid_id": "master", "dz": 0.5}
+        )
+        canopy = _canopy_doc(z_resolution=0.5)
+        fg = _build_fire_grid(
+            req,
+            _fire_grid_domain(),
+            canopy["georeference"],
+            _grid_doc(shape=(_NY, _NX)),
+        )
+        assert fg["dz"] == 0.5
+        # Matches the canopy, so no error.
+        _check_3d_role_vertical(
+            canopy,
+            FieldSource(grid_id="canopy", band="bulk_density.foliage.live"),
+            "canopy_bulk_density",
+            fg,
+        )
+
+    def test_given_dz_not_matching_canopy_rejected(self):
+        req = _minimal_request(
+            alignment_override={"target": "grid", "grid_id": "master", "dz": 0.5}
+        )
+        canopy = _canopy_doc(z_resolution=1.0)
+        fg = _build_fire_grid(
+            req,
+            _fire_grid_domain(),
+            canopy["georeference"],
+            _grid_doc(shape=(_NY, _NX)),
+        )
+        with pytest.raises(HTTPException) as exc:
+            _check_3d_role_vertical(
+                canopy,
+                FieldSource(grid_id="canopy", band="bulk_density.foliage.live"),
+                "canopy_bulk_density",
+                fg,
+            )
+        assert exc.value.status_code == 422
+
+
 class TestRoleContractTable:
     """Static contract — make sure no role drifts silently."""
 

@@ -86,8 +86,8 @@ class QUICFireExportAlignmentGridTarget(BaseModel):
 
     Useful when role grids share a non-Domain-anchored lattice (e.g. all
     chained off a `target="native"` master grid). The referenced grid's
-    CRS, transform, and shape become the fire grid's horizontal lattice;
-    vertical cell size and layer count are taken from the canopy grid.
+    CRS, transform, and shape become the fire grid's horizontal lattice.
+    The layer count is taken from the canopy grid (1 with no canopy).
     """
 
     model_config = ConfigDict(json_schema_extra=input_requirements(grid("grid_id")))
@@ -98,6 +98,16 @@ class QUICFireExportAlignmentGridTarget(BaseModel):
         description=(
             "Existing grid whose horizontal lattice (CRS, transform, shape) "
             "the fire grid should match exactly."
+        ),
+    )
+    dz: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Vertical fire-grid cell size, in meters. If omitted, the 3D tree "
+            "grid's `resolution.vertical` is used, or 1 m for a surface-only "
+            "export. When set with canopy roles, it must equal the tree grid's "
+            "`resolution.vertical`, or the request is rejected with 422."
         ),
     )
 

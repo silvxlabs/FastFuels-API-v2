@@ -126,11 +126,11 @@ def _build_fire_grid(
 ) -> dict:
     """Construct the fire-grid spec. `nz` and `z_origin` come from the canopy,
     or are `1` and `0.0` for a surface-only export (`canopy_geo is None`).
-    The vertical cell size `dz` comes from `request.alignment.dz` for the
-    domain target (the exporter later requires the canopy grid's
-    `z_resolution` to match it). The grid target has no `dz` knob: `dz` comes
-    from the canopy, or is 1.0 for a surface-only export. The horizontal
-    lattice comes from `request.alignment`.
+    The vertical cell size `dz` comes from `request.alignment.dz` (the
+    exporter later requires the canopy grid's `z_resolution` to match it).
+    The grid target's `dz` is optional: if omitted, it comes from the canopy,
+    or is 1.0 for a surface-only export. The horizontal lattice comes from
+    `request.alignment`.
 
     `alignment_grid_doc` must be supplied when
     `request.alignment.target == "grid"` and ignored otherwise.
@@ -149,7 +149,12 @@ def _build_fire_grid(
         assert alignment_grid_doc is not None, (
             "alignment_grid_doc is required when alignment.target='grid'"
         )
-        dz = 1.0 if canopy_geo is None else float(canopy_geo["z_resolution"])
+        if request.alignment.dz is not None:
+            dz = float(request.alignment.dz)
+        elif canopy_geo is not None:
+            dz = float(canopy_geo["z_resolution"])
+        else:
+            dz = 1.0
         lattice = build_grid_lattice(alignment_grid_doc, request.alignment.grid_id)
 
     return lattice | {"nz": nz, "dz": dz, "z_origin": z_origin}

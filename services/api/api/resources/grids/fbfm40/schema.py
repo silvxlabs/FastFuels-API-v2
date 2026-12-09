@@ -16,8 +16,8 @@ from pydantic import Field, field_validator, model_validator
 from api.resources.grids.providers.landfire import (
     LANDFIRE_DISTURBANCE_RELEASES,
     BoundaryScatter,
-    LandfireDisturbancePlan,
-    LandfireDisturbanceRequest,
+    DisturbancePlan,
+    DisturbanceRequest,
     LandfireSource,
     NonBurnableFuelModel,
     check_no_duplicate_non_burnable,
@@ -66,7 +66,7 @@ class LandfireFbfm40Source(LandfireSource):
     description: Literal[
         "LANDFIRE FBFM40 fuel model codes (Scott-Burgan 40 classification)"
     ] = "LANDFIRE FBFM40 fuel model codes (Scott-Burgan 40 classification)"
-    disturbance: LandfireDisturbancePlan | None = None
+    disturbance: DisturbancePlan | None = None
     remove_non_burnable: list[str] | None = None
     boundary_scatter: BoundaryScatter | None = None
     season: str | None = Field(
@@ -106,12 +106,15 @@ class CreateLandfireFbfm40Request(CreateSourceGridRequestBase):
             "reported back as `year`."
         ),
     )
-    disturbance: LandfireDisturbanceRequest | None = Field(
+    disturbance: DisturbanceRequest | None = Field(
         default=None,
         description=(
-            f"For domains the LANDFIRE {_RELEASES['newest']} release doesn't fully cover "
-            f"yet, update the {_RELEASES['baseline']} version for recent disturbance "
-            f"(`version` must be {_RELEASES['baseline']}; can't be used with `season`)."
+            "Update the fuel model for disturbance from LANDFIRE, a "
+            "user-supplied grid, or a disturbance feature. LANDFIRE's disturbance updates "
+            f"version {_RELEASES['baseline']} where the {_RELEASES['newest']} "
+            "release doesn't fully cover the domain yet; user-supplied FDist grids "
+            f"or polygons can be applied to {_RELEASES['baseline']} or {_RELEASES['newest']}. Can't "
+            "be used with `season`."
         ),
     )
     remove_non_burnable: list[NonBurnableFuelModel] | None = None
@@ -158,6 +161,12 @@ class CreateLandfireFbfm40Request(CreateSourceGridRequestBase):
                 f"{self.version}."
             )
 
+        return self
+
+    @model_validator(mode="after")
+    def check_no_disturbance_with_season(self):
+        if self.season is not None and self.disturbance is not None:
+            raise ValueError("`disturbance` can't be used with `season`.")
         return self
 
 

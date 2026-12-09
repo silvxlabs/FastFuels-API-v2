@@ -8,6 +8,7 @@ These examples are used in:
 domain_id comes from the URL path parameter, not the request body.
 """
 
+from api.resources.grids.providers.landfire import LANDFIRE_DISTURBANCE_RELEASES
 from lib.landfire import LANDFIRE_VERSIONS
 
 EXAMPLE_FBFM13_MINIMAL = {}
@@ -47,6 +48,33 @@ EXAMPLE_FBFM13_LATEST_RELEASE = {
 EXAMPLE_FBFM13_DISTURBANCE = {
     "name": "FBFM13 with recent disturbance",
     "disturbance": {"source": "landfire"},
+}
+
+EXAMPLE_FBFM13_DISTURBANCE_LDIST_GRID = {
+    "name": "FBFM13 with an edited LDist grid",
+    "version": LANDFIRE_DISTURBANCE_RELEASES["fbfm13"]["baseline"],
+    "disturbance": {
+        "source": "grid",
+        "grid_id": "REPLACE_WITH_GRID_ID",
+        "band": "annual_disturbance",
+    },
+}
+
+EXAMPLE_FBFM13_DISTURBANCE_FDIST_GRID = {
+    "name": "FBFM13 with an FDist grid",
+    "version": LANDFIRE_DISTURBANCE_RELEASES["fbfm13"]["baseline"],
+    "disturbance": {
+        "source": "grid",
+        "grid_id": "REPLACE_WITH_GRID_ID",
+        "band": "fdist",
+        "include_landfire": False,
+    },
+}
+
+EXAMPLE_FBFM13_DISTURBANCE_FEATURE = {
+    "name": "FBFM13 with disturbance polygons",
+    "version": LANDFIRE_DISTURBANCE_RELEASES["fbfm13"]["newest"],
+    "disturbance": {"source": "feature", "feature_id": "REPLACE_WITH_FEATURE_ID"},
 }
 
 CREATE_LANDFIRE_FBFM13_OPENAPI_EXAMPLES = {
@@ -118,13 +146,43 @@ CREATE_LANDFIRE_FBFM13_OPENAPI_EXAMPLES = {
     },
     "with_disturbance": {
         "value": EXAMPLE_FBFM13_DISTURBANCE,
-        "summary": "Updated for recent disturbance",
+        "summary": "Updated for LANDFIRE disturbance",
         "description": (
-            "For domains the newest LANDFIRE release doesn't fully cover yet, "
-            "updates the previous release's fuel model for recent LANDFIRE "
-            "disturbance. Rejected with 422 where the newest release already "
-            "fully covers the domain. Check coverage first with "
+            "For domains where the newest LANDFIRE release isn't fully available "
+            "yet, update the previous release's fuel model for recent LANDFIRE "
+            "disturbance. Check coverage first with "
             "/grids/fbfm13/landfire/coverage."
+        ),
+    },
+    "with_disturbance_ldist_grid": {
+        "value": EXAMPLE_FBFM13_DISTURBANCE_LDIST_GRID,
+        "summary": "Updated with an edited LDist grid",
+        "description": (
+            "Like the LANDFIRE disturbance example, but uses an edited LDist "
+            "grid in place of LANDFIRE's. Create an LDist grid to edit with "
+            "/grids/disturbance/annual/landfire."
+        ),
+    },
+    "with_disturbance_fdist_grid": {
+        "value": EXAMPLE_FBFM13_DISTURBANCE_FDIST_GRID,
+        "summary": "Updated with an FDist grid only",
+        "description": (
+            "Updates the fuel model with a user's FDist grid. With "
+            "`include_landfire` false, only that grid is applied. With it "
+            "true, LANDFIRE's disturbance is applied too, and the user's FDist "
+            "grid replaces it wherever it marks a disturbance."
+        ),
+    },
+    "with_disturbance_feature": {
+        "value": EXAMPLE_FBFM13_DISTURBANCE_FEATURE,
+        "summary": "Updated with disturbance polygons",
+        "description": (
+            "Updates LANDFIRE fuels with uploaded disturbance polygons. Where "
+            "the newest LANDFIRE release is available, only the polygons are "
+            "applied to it. Where it isn't fully available yet, set `version` "
+            "to the previous release; LANDFIRE's disturbance is then applied "
+            "too, and the polygons replace it where they overlap. Upload "
+            "polygons with /features/disturbance/geojson."
         ),
     },
 }

@@ -9,14 +9,15 @@ directories and inherit from LandfireSource.
 """
 
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from api.resources.grids.alignment import (
     GridAlignmentDomainTarget,
     GridAlignmentSpecification,
 )
+from api.resources.input_requirements import feature, grid, input_requirements
 from lib.landfire import CoverageStatus, LandfireRelease
 
 # Disturbance adjustment brings a fuel model up to date where LANDFIRE's newest
@@ -72,9 +73,74 @@ class LandfireDisturbanceRequest(BaseModel):
     stores that choice on the grid as a `LandfireDisturbancePlan`.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     source: Literal["landfire"] = Field(
-        description="Where the disturbance comes from. Only 'landfire' is supported."
+        description="Where the disturbance comes from: LANDFIRE."
     )
+
+
+class GridDisturbanceRequest(BaseModel):
+    """Disturbance from a grid the user owns."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra=input_requirements(grid("grid_id", dims=2)),
+    )
+
+    source: Literal["grid"] = Field(
+        description="Where the disturbance comes from: a disturbance grid."
+    )
+    grid_id: str = Field(
+        description="ID of a completed 2D disturbance grid in the same domain, holding `band`."
+    )
+    band: str = Field(
+        description=(
+            "Key of the band to use: an `annual_disturbance` band (an edited "
+            "LDist grid, used in place of LANDFIRE's LDist) or an `fdist` band "
+            "(FDist codes). The last FDist digit counts back from the year "
+            "being mapped: 1 is that year, 2 the four before, 3 the five before "
+            "those. Codes: https://landfire.gov/fuel/fdist."
+        )
+    )
+    include_landfire: bool = Field(
+        default=True,
+        description=(
+            "Whether LANDFIRE's own disturbance is applied too, beneath the grid's "
+            "codes. Can only be false for an `fdist` band."
+        ),
+    )
+    ldist_version: str | None = Field(
+        title="LDist Version",
+        default=None,
+        description=(
+            "The year the LANDFIRE LDist codes are from, e.g. '2025'. Needed "
+            "when the user supplies the LDist grid, such as an upload. Only for an "
+            "`annual_disturbance` band; not used with `fdist`."
+        ),
+    )
+
+
+class FeatureDisturbanceRequest(BaseModel):
+    """Disturbance from a disturbance feature the user uploaded."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra=input_requirements(feature("feature_id", type="disturbance")),
+    )
+
+    source: Literal["feature"] = Field(
+        description="Where the disturbance comes from: a disturbance feature."
+    )
+    feature_id: str = Field(
+        description="ID of a completed `disturbance` feature in the same domain."
+    )
+
+
+DisturbanceRequest = Annotated[
+    LandfireDisturbanceRequest | GridDisturbanceRequest | FeatureDisturbanceRequest,
+    Field(discriminator="source"),
+]
 
 
 class LandfireDisturbancePlan(BaseModel):
@@ -88,11 +154,94 @@ class LandfireDisturbancePlan(BaseModel):
         description="Applies the latest annual disturbance on top of last year's FDist.",
     )
     ldist_version: str = Field(
-        description="LANDFIRE annual disturbance (LDist) release applied."
+        title="LDist Version",
+        description="LANDFIRE annual disturbance (LDist) release applied.",
     )
     fdist_version: str = Field(
-        description="LANDFIRE FDist release applied beneath the LDist."
+        title="FDist Version",
+        description="LANDFIRE FDist release applied beneath the LDist.",
     )
+
+
+class GridDisturbancePlan(GridDisturbanceRequest):
+    """The adjustment resolved from a user's grid, stored on the grid's source."""
+
+    # The request's settings don't apply to a stored plan.
+    model_config = ConfigDict(extra="ignore", json_schema_extra=None)
+
+    checksum: str | None = Field(
+        default=None,
+        description=(
+            "The disturbance grid's `checksum` when this grid was created. "
+            "Compare it with that grid's current `checksum` to tell whether it "
+            "has changed since."
+        ),
+    )
+    mode: Literal["ldist_and_last_year_fdist"] | None = Field(
+        default=None,
+        description=(
+            "How LANDFIRE's disturbance is built. Null when only the user's "
+            "codes are applied."
+        ),
+    )
+    ldist_version: str | None = Field(
+        title="LDist Version",
+        default=None,
+        description=(
+            "LANDFIRE annual disturbance (LDist) release applied or, for an "
+            "`annual_disturbance` band, the release its codes come from. Null "
+            "when only the user's codes are applied."
+        ),
+    )
+    fdist_version: str | None = Field(
+        title="FDist Version",
+        default=None,
+        description=(
+            "LANDFIRE FDist release applied. Null when only the user's codes "
+            "are applied."
+        ),
+    )
+
+
+class FeatureDisturbancePlan(FeatureDisturbanceRequest):
+    """The adjustment resolved from a user's feature, stored on the grid's source."""
+
+    # The request's settings don't apply to a stored plan.
+    model_config = ConfigDict(extra="ignore", json_schema_extra=None)
+
+    include_landfire: bool = Field(
+        description=(
+            "Whether LANDFIRE's own disturbance is applied too, beneath the polygons."
+        )
+    )
+    mode: Literal["ldist_and_last_year_fdist"] | None = Field(
+        default=None,
+        description=(
+            "How LANDFIRE's disturbance is built. Null when only the polygons "
+            "are applied."
+        ),
+    )
+    ldist_version: str | None = Field(
+        title="LDist Version",
+        default=None,
+        description=(
+            "LANDFIRE annual disturbance (LDist) release applied. Null when "
+            "only the polygons are applied."
+        ),
+    )
+    fdist_version: str | None = Field(
+        title="FDist Version",
+        default=None,
+        description=(
+            "LANDFIRE FDist release applied. Null when only the polygons are applied."
+        ),
+    )
+
+
+DisturbancePlan = Annotated[
+    LandfireDisturbancePlan | GridDisturbancePlan | FeatureDisturbancePlan,
+    Field(discriminator="source"),
+]
 
 
 class LandfireSource(BaseModel):

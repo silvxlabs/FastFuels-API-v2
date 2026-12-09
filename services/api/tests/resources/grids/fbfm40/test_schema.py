@@ -378,11 +378,25 @@ class TestDisturbance:
 
     def test_request_rejects_unknown_source(self):
         with pytest.raises(ValidationError):
-            CreateLandfireFbfm40Request(disturbance={"source": "feature"})
+            CreateLandfireFbfm40Request(disturbance={"source": "unknown"})
 
     def test_request_rejects_missing_source(self):
         with pytest.raises(ValidationError):
             CreateLandfireFbfm40Request(disturbance={})
+
+    @pytest.mark.parametrize(
+        "disturbance",
+        [
+            {"source": "landfire"},
+            {"source": "grid", "grid_id": "grid-1", "band": "fdist"},
+            {"source": "feature", "feature_id": "feature-1"},
+        ],
+    )
+    def test_request_rejects_disturbance_with_season(self, disturbance):
+        with pytest.raises(ValidationError, match="can't be used with `season`"):
+            CreateLandfireFbfm40Request(
+                version="2025", season="SP", disturbance=disturbance
+            )
 
     def test_source_defaults_to_none(self):
         assert LandfireFbfm40Source(version="2024").model_dump()["disturbance"] is None

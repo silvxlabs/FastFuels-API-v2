@@ -37,6 +37,7 @@ from griddle.handlers.landfire import (
     fetch_fccs,
     fetch_topography,
     scatter_categorical_boundaries,
+    scatter_fuel_model_dataset,
 )
 from pyproj import Transformer
 from rasterio.transform import from_origin
@@ -2275,6 +2276,75 @@ class TestFetchCanopyLandfire:
             fetch_canopy_landfire(
                 roi=roi, version="1999", bands=["chm"], progress=MagicMock()
             )
+
+
+class TestScatterFuelModelDataset:
+    """scatter_fuel_model_dataset scatters a grid after its modifications
+    are applied, so modified areas are feathered like any boundary (#861)."""
+
+    @staticmethod
+    def _fbfm_dataset(values):
+        da = xr.DataArray(
+            values,
+            dims=("y", "x"),
+            coords={
+                "y": np.arange(values.shape[0])[::-1] * 2.0,
+                "x": np.arange(values.shape[1]) * 2.0,
+            },
+        )
+        da = da.rio.write_crs("EPSG:5070").rio.write_nodata(-9999)
+        return xr.Dataset({"fbfm": da})
+
+    @staticmethod
+    def _painted(code):
+        """LANDFIRE 102 everywhere, a 165 left half, a painted rectangle."""
+        values = np.full((60, 60), 102, dtype=np.int16)
+        values[:, :20] = 165
+        values[20:40, 30:50] = code
+        return values
+
+    def test_modified_rectangle_edges_are_scattered(self):
+        values = self._painted(121)
+        ds = self._fbfm_dataset(values.copy())
+
+        result = scatter_fuel_model_dataset(ds, "fbfm40", {"depth": 10, "seed": 42})
+
+        scattered = result["fbfm"].values
+        # The rectangle's left edge (column 30) is no longer a straight line:
+        # some rows gained or lost painted cells near it.
+        edge = (scattered[20:40, 25:35] == 121) != (values[20:40, 25:35] == 121)
+        assert edge.any()
+        assert set(np.unique(scattered)) <= {102, 121, 165}
+
+    def test_painted_non_burnable_stays_exactly_as_painted(self):
+        values = self._painted(98)
+        ds = self._fbfm_dataset(values.copy())
+
+        result = scatter_fuel_model_dataset(ds, "fbfm40", {"depth": 10, "seed": 42})
+
+        scattered = result["fbfm"].values
+        painted = values == 98
+        np.testing.assert_array_equal(scattered[painted], 98)
+        assert not (scattered[~painted] == 98).any()
+        # The burnable boundary elsewhere is still scattered.
+        assert (scattered[:, 10:30] != values[:, 10:30]).any()
+
+    def test_uses_the_products_variable_and_codes(self):
+        for product, variable, protected in (
+            ("fbfm13", "fbfm13", FBFM_NON_BURNABLE),
+            ("fbfm40", "fbfm", FBFM_NON_BURNABLE),
+            ("fccs", "fccs", FCCS_BARE_GROUND),
+        ):
+            ds = self._fbfm_dataset(self._painted(121)).rename({"fbfm": variable})
+            scatter = {"depth": 5, "seed": 1}
+            with patch(
+                "griddle.handlers.landfire._apply_boundary_scatter",
+                side_effect=lambda da, *a: da,
+            ) as mock_scatter:
+                scatter_fuel_model_dataset(ds, product, scatter)
+
+            assert mock_scatter.call_args.args[0].name == variable
+            assert mock_scatter.call_args.args[1:] == (scatter, protected)
 
 
 class TestScatterCategoricalBoundaries:

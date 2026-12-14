@@ -588,6 +588,41 @@ def _apply_boundary_scatter(
     return data.copy(data=scattered)
 
 
+# Fuel model products that take boundary_scatter: product -> (Dataset
+# variable, codes the scatter must not move).
+_SCATTER_PRODUCTS = {
+    "fbfm13": ("fbfm13", FBFM_NON_BURNABLE),
+    "fbfm40": ("fbfm", FBFM_NON_BURNABLE),
+    "fccs": ("fccs", FCCS_BARE_GROUND),
+}
+
+
+def scatter_fuel_model_dataset(
+    ds: xr.Dataset,
+    product: str,
+    boundary_scatter: dict,
+) -> xr.Dataset:
+    """Apply boundary scatter to a fetched fuel model Dataset.
+
+    The fetch functions scatter their own output. This is for a grid whose
+    modifications must be applied first (#861): its fetch runs without
+    scatter, and the scatter runs here once, on the modified grid, so
+    modified areas are feathered like every other boundary.
+
+    Args:
+        ds: Dataset from fetch_fbfm13, fetch_fbfm40, fetch_fccs or
+            fetch_disturbed_fuel.
+        product: "fbfm13", "fbfm40" or "fccs".
+        boundary_scatter: The source's boundary_scatter dict.
+
+    Returns:
+        ``ds`` with its fuel model variable scattered.
+    """
+    variable, protected = _SCATTER_PRODUCTS[product]
+    ds[variable] = _apply_boundary_scatter(ds[variable], boundary_scatter, protected)
+    return ds
+
+
 def fetch_fbfm13(
     roi: gpd.GeoDataFrame,
     progress: Callable[[str, int | None], None],

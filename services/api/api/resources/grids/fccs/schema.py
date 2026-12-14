@@ -85,7 +85,8 @@ class CreateLandfireFccsRequest(CreateSourceGridRequestBase):
             "natural-looking transitions between fuelbed types instead of "
             "the staircase edges that nearest-neighbor resampling produces "
             "at sub-30m resolutions. Bare ground (fuelbed 0) is protected "
-            "from scattering."
+            "from scattering. Modifications are applied before the "
+            "scatter, so modified areas get ragged edges too."
         ),
     )
 

@@ -12,6 +12,7 @@ from griddle.dispatch import (
     handle_canopy,
     handle_compose,
     handle_fosberg,
+    handle_generate,
     handle_landfire,
     handle_lookup,
     handle_pim,
@@ -1065,6 +1066,114 @@ class TestHandleUniform:
         progress.assert_called()
         call_args = progress.call_args_list[0][0]
         assert "uniform" in call_args[0].lower()
+
+
+class TestDispatchHandlerGenerate:
+    """Tests for dispatch_handler routing to generate."""
+
+    @patch("griddle.dispatch.handle_generate")
+    def test_routes_generate_source(self, mock_handle_generate):
+        """dispatch_handler routes generate source to handle_generate."""
+        mock_result = MagicMock()
+        mock_handle_generate.return_value = mock_result
+        mock_gdf = MagicMock(spec=gpd.GeoDataFrame)
+        progress = MagicMock()
+
+        grid = {
+            "source": {
+                "name": "generate",
+                "bands": [
+                    {"key": "fuel_moisture.1hr", "distribution": {"type": "constant"}}
+                ],
+                "resolution": 2.0,
+            },
+            "domain_id": "test-domain-id",
+        }
+
+        result = dispatch_handler(grid, mock_gdf, progress)
+
+        mock_handle_generate.assert_called_once_with(mock_gdf, grid["source"], progress)
+        assert result == mock_result
+
+
+class TestHandleGenerate:
+    """Tests for handle_generate function."""
+
+    @pytest.fixture
+    def source(self):
+        return {
+            "bands": [
+                {
+                    "key": "fuel_depth",
+                    "distribution": {"type": "uniform", "low": 0.1, "high": 0.5},
+                }
+            ],
+            "resolution": 2.0,
+            "seed": 42,
+            "correlations": [{"bands": ["a", "b"], "coefficient": 0.5}],
+        }
+
+    @patch("griddle.dispatch.generate.generate_from_specs")
+    def test_routes_to_handler(self, mock_generate, source):
+        """handle_generate calls generate_from_specs with correct params."""
+        mock_gdf = MagicMock(spec=gpd.GeoDataFrame)
+        mock_result = MagicMock()
+        mock_generate.return_value = (mock_result, [])
+        progress = MagicMock()
+
+        result = handle_generate(mock_gdf, source, progress)
+
+        mock_generate.assert_called_once_with(
+            domain_gdf=mock_gdf,
+            bands=source["bands"],
+            resolution=2.0,
+            progress=progress,
+            correlations=source["correlations"],
+            seed=42,
+        )
+        assert result == mock_result
+
+    @patch("griddle.dispatch.generate.generate_from_specs")
+    def test_correlations_and_seed_are_optional(self, mock_generate, source):
+        """A source without correlations or seed passes None for both."""
+        mock_generate.return_value = (MagicMock(), [])
+        del source["correlations"]
+        del source["seed"]
+
+        handle_generate(MagicMock(spec=gpd.GeoDataFrame), source, MagicMock())
+
+        kwargs = mock_generate.call_args.kwargs
+        assert kwargs["correlations"] is None
+        assert kwargs["seed"] is None
+
+    @patch("griddle.dispatch.generate.generate_from_specs")
+    def test_warnings_are_stored_on_the_source(self, mock_generate, source):
+        """Warnings from the handler end up in source["warnings"]."""
+        mock_generate.return_value = (MagicMock(), ["drifted"])
+
+        handle_generate(MagicMock(spec=gpd.GeoDataFrame), source, MagicMock())
+
+        assert source["warnings"] == ["drifted"]
+
+    @patch("griddle.dispatch.generate.generate_from_specs")
+    def test_no_warnings_key_when_there_are_none(self, mock_generate, source):
+        """A clean run leaves the source without a warnings key."""
+        mock_generate.return_value = (MagicMock(), [])
+
+        handle_generate(MagicMock(spec=gpd.GeoDataFrame), source, MagicMock())
+
+        assert "warnings" not in source
+
+    @patch("griddle.dispatch.generate.generate_from_specs")
+    def test_calls_progress_callback(self, mock_generate, source):
+        """handle_generate reports progress."""
+        mock_generate.return_value = (MagicMock(), [])
+        progress = MagicMock()
+
+        handle_generate(MagicMock(spec=gpd.GeoDataFrame), source, progress)
+
+        progress.assert_called()
+        assert "generat" in progress.call_args_list[0][0][0].lower()
 
 
 class TestDispatchHandlerCanopy:

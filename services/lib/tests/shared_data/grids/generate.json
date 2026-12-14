@@ -1,0 +1,99 @@
+{
+  "bands": [
+    {
+      "index": 0,
+      "key": "fuel_load.1hr",
+      "type": "continuous",
+      "unit": null
+    },
+    {
+      "index": 1,
+      "key": "fuel_load.10hr",
+      "type": "continuous",
+      "unit": null
+    },
+    {
+      "index": 2,
+      "key": "fuel_depth",
+      "type": "continuous",
+      "unit": null
+    },
+    {
+      "index": 3,
+      "key": "fuel_moisture.1hr",
+      "type": "continuous",
+      "unit": null
+    }
+  ],
+  "chunks": {
+    "count": null,
+    "count_by_axis": null,
+    "shape": [
+      512,
+      512
+    ]
+  },
+  "description": "",
+  "error": null,
+  "georeference": null,
+  "modifications": [],
+  "name": "test-generate",
+  "progress": null,
+  "source": {
+    "bands": [
+      {
+        "key": "fuel_load.1hr",
+        "distribution": {
+          "type": "lognormal",
+          "mean": 0.3,
+          "std": 0.2
+        },
+        "patch_size": 20,
+        "speckle": 0.1
+      },
+      {
+        "key": "fuel_load.10hr",
+        "distribution": {
+          "type": "normal",
+          "mean": 0.5,
+          "std": 0.2
+        },
+        "patch_size": 20,
+        "speckle": 0.1
+      },
+      {
+        "key": "fuel_depth",
+        "distribution": {
+          "type": "triangular",
+          "low": 0.1,
+          "mode": 0.3,
+          "high": 0.6
+        },
+        "patch_size": 20,
+        "speckle": 0.1
+      },
+      {
+        "key": "fuel_moisture.1hr",
+        "distribution": {
+          "type": "constant",
+          "value": 8
+        }
+      }
+    ],
+    "correlations": [
+      {
+        "bands": ["fuel_load.1hr", "fuel_load.10hr"],
+        "coefficient": 0.8
+      },
+      {
+        "bands": ["fuel_load.1hr", "fuel_depth"],
+        "coefficient": -0.4
+      }
+    ],
+    "name": "generate",
+    "resolution": 2.0,
+    "seed": 42
+  },
+  "status": "pending",
+  "tags": []
+}

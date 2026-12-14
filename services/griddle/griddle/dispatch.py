@@ -16,6 +16,7 @@ from griddle.handlers import (
     chm_point_cloud,
     compose,
     fosberg,
+    generate,
     landfire,
     layerset,
     lookup,
@@ -127,6 +128,8 @@ def dispatch_handler(
             return handle_pim(domain_gdf, source, progress_callback)
         case "uniform":
             return handle_uniform(domain_gdf, source, progress_callback)
+        case "generate":
+            return handle_generate(domain_gdf, source, progress_callback)
         case "canopy":
             return handle_canopy(
                 domain_gdf, source, progress_callback, domain_id=grid["domain_id"]
@@ -460,6 +463,32 @@ def handle_uniform(
         resolution=source["resolution"],
         progress=progress,
     )
+
+
+def handle_generate(
+    domain_gdf: gpd.GeoDataFrame,
+    source: dict,
+    progress: Callable[[str, int | None], None],
+) -> xr.Dataset:
+    """Handle generate source grids.
+
+    Warnings from building the grid are stored on the source, so the user sees
+    them when they fetch the grid.
+    """
+    progress("Generating grid...", 10)
+
+    dataset, core_warnings = generate.generate_from_specs(
+        domain_gdf=domain_gdf,
+        bands=source["bands"],
+        resolution=source["resolution"],
+        progress=progress,
+        correlations=source.get("correlations"),
+        seed=source.get("seed"),
+    )
+    if core_warnings:
+        source["warnings"] = core_warnings
+
+    return dataset
 
 
 def _load_point_cloud_doc(point_cloud_id: str) -> dict:

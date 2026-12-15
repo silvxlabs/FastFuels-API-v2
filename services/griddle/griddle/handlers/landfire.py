@@ -379,7 +379,7 @@ def _fetch_fuel_model(
     demand via LFPS.
 
     Shared by fetch_fbfm13/40/fccs, which each apply their own
-    post-processing (remove_non_burnable, boundary_scatter) on top.
+    post-processing (remove_non_burnable) on top.
 
     Args:
         roi: GeoDataFrame defining the region of interest.
@@ -602,12 +602,17 @@ def scatter_fuel_model_dataset(
     product: str,
     boundary_scatter: dict,
 ) -> xr.Dataset:
-    """Apply boundary scatter to a fetched fuel model Dataset.
+    """Apply boundary scatter to a fuel model Dataset.
 
-    The fetch functions scatter their own output. This is for a grid whose
-    modifications must be applied first (#861): its fetch runs without
-    scatter, and the scatter runs here once, on the modified grid, so
-    modified areas are feathered like every other boundary.
+    The fetch functions do not scatter. The scatter runs here once, after
+    any modifications (#861), so modified areas get the same ragged edges as
+    the rest. Scattering before the modifications leaves them with hard,
+    straight edges, and scattering twice would feather the LANDFIRE
+    boundaries twice.
+
+    Non-burnable codes (91-99 for FBFM, 0 for FCCS) are protected, so
+    non-burnable areas painted by a modification (roads, water) keep their
+    exact shape and don't spread.
 
     Args:
         ds: Dataset from fetch_fbfm13, fetch_fbfm40, fetch_fccs or
@@ -628,7 +633,6 @@ def fetch_fbfm13(
     progress: Callable[[str, int | None], None],
     version: str = LANDFIRE_VERSIONS["fbfm13"]["default"],
     remove_non_burnable: list[str] | None = None,
-    boundary_scatter: dict | None = None,
     extent_buffer_cells: int = 0,
     alignment: dict | None = None,
     target_grid_doc: dict | None = None,
@@ -669,9 +673,6 @@ def fetch_fbfm13(
         filtered = fill_non_burnable(data.values, non_burnable_keys, data.rio.nodata)
         data = data.copy(data=filtered)
 
-    if boundary_scatter:
-        data = _apply_boundary_scatter(data, boundary_scatter, FBFM_NON_BURNABLE)
-
     return _to_dataset({"fbfm13": data})
 
 
@@ -680,7 +681,6 @@ def fetch_fbfm40(
     progress: Callable[[str, int | None], None],
     version: str = LANDFIRE_VERSIONS["fbfm40"]["default"],
     remove_non_burnable: list[str] | None = None,
-    boundary_scatter: dict | None = None,
     extent_buffer_cells: int = 0,
     alignment: dict | None = None,
     target_grid_doc: dict | None = None,
@@ -724,9 +724,6 @@ def fetch_fbfm40(
         filtered = fill_non_burnable(data.values, non_burnable_keys, data.rio.nodata)
         data = data.copy(data=filtered)
 
-    if boundary_scatter:
-        data = _apply_boundary_scatter(data, boundary_scatter, FBFM_NON_BURNABLE)
-
     return _to_dataset({"fbfm": data})
 
 
@@ -735,7 +732,6 @@ def fetch_fccs(
     progress: Callable[[str, int | None], None],
     version: str = LANDFIRE_VERSIONS["fccs"]["default"],
     remove_bare_ground: bool = False,
-    boundary_scatter: dict | None = None,
     extent_buffer_cells: int = 0,
     alignment: dict | None = None,
     target_grid_doc: dict | None = None,
@@ -773,9 +769,6 @@ def fetch_fccs(
     if remove_bare_ground:
         filtered = fill_non_burnable(data.values, [0], data.rio.nodata)
         data = data.copy(data=filtered)
-
-    if boundary_scatter:
-        data = _apply_boundary_scatter(data, boundary_scatter, FCCS_BARE_GROUND)
 
     return _to_dataset({"fccs": data})
 
@@ -817,7 +810,6 @@ def fetch_disturbed_fuel(
     progress: Callable[[str, int | None], None],
     remove_non_burnable: list[str] | None = None,
     remove_bare_ground: bool = False,
-    boundary_scatter: dict | None = None,
     extent_buffer_cells: int = 0,
     alignment: dict | None = None,
     target_grid_doc: dict | None = None,
@@ -843,7 +835,6 @@ def fetch_disturbed_fuel(
             applied to the updated grid.
         remove_bare_ground: fccs only -- as in fetch_fccs, applied to the
             updated grid.
-        boundary_scatter: As in fetch_fbfm13/40/fccs, applied to the updated grid.
         extent_buffer_cells: Result-grid cells of buffer around the ROI.
         alignment: Alignment specification dict. Defaults to
             ``{"target": "domain"}``.
@@ -974,10 +965,6 @@ def fetch_disturbed_fuel(
 
     if remove_bare_ground:
         data = data.copy(data=fill_non_burnable(data.values, [0], data.rio.nodata))
-
-    if boundary_scatter:
-        protected = FCCS_BARE_GROUND if fuel_model == "fccs" else FBFM_NON_BURNABLE
-        data = _apply_boundary_scatter(data, boundary_scatter, protected)
 
     return _to_dataset({band_key: data})
 

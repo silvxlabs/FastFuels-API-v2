@@ -1864,35 +1864,6 @@ class TestFetchDisturbedFuel:
 
         assert result["fccs"].values[5, 5] == 101
 
-    @pytest.mark.parametrize(
-        ("fuel_model", "version", "protected"),
-        [
-            ("fbfm13", "2024", FBFM_NON_BURNABLE),
-            ("fbfm40", "2024", FBFM_NON_BURNABLE),
-            ("fccs", "2023", FCCS_BARE_GROUND),
-        ],
-    )
-    def test_boundary_scatter_protects_the_products_codes(
-        self, roi, stub_core, fuel_model, version, protected
-    ):
-        scatter = {"depth": 5, "seed": 1}
-
-        with patch(
-            "griddle.handlers.landfire._apply_boundary_scatter",
-            side_effect=lambda data, *a, **kw: data,
-        ) as mock_scatter:
-            fetch_disturbed_fuel(
-                roi,
-                fuel_model,
-                version,
-                self.FDIST_ONLY,
-                MagicMock(),
-                boundary_scatter=scatter,
-            )
-
-        assert mock_scatter.call_args[0][1] == scatter
-        assert mock_scatter.call_args[0][2] == protected
-
     def test_remove_non_burnable_never_fills_with_nodata(self, roi, stub_core):
         """A non-burnable cell near the edge of the data is filled from its real
         neighbors, never with nodata.

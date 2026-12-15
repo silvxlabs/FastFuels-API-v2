@@ -11,6 +11,11 @@ from __future__ import annotations
 
 import os
 
+from dotenv import find_dotenv, load_dotenv
+
+# This module can be imported before lib.config, so load .env here too.
+load_dotenv(find_dotenv(usecwd=True))
+
 # Contact email logged for LANDFIRE Product Service
 LANDFIRE_USER_EMAIL = os.getenv("LANDFIRE_USER_EMAIL")
 

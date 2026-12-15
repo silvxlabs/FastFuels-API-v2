@@ -18,7 +18,9 @@ import xarray as xr
 from affine import Affine
 from griddle.modifications import (
     _resolve_band,
+    apply_in_place_modifications,
     apply_modifications,
+    record_applied_modifications,
 )
 from shapely.geometry import LineString, MultiPolygon, Polygon
 
@@ -1014,3 +1016,81 @@ def test_combined_spatial_and_attribute_conditions():
     assert (arr[:5, 5:] == 1.0).all()  # top-right = was 1.0, attribute mismatch
     assert (arr[5:, :5] == 2.0).all()  # bottom-left = was 2.0, outside polygon
     assert (arr[5:, 5:] == 1.0).all()  # bottom-right = neither
+
+
+# ------------------------------------------- in-place edit of an existing grid
+
+
+def _whole_grid_rule(modifier: str, value: float) -> dict:
+    """A rule that applies ``modifier`` with ``value`` to every cell."""
+    return {
+        "conditions": [],
+        "actions": [{"band": "fuel_load.1hr", "modifier": modifier, "value": value}],
+    }
+
+
+def test_apply_in_place_modifications_edits_the_stored_grid():
+    stored = _flat_dataset(1.0)
+    grid = {
+        "id": "g",
+        "domain_id": "d",
+        "pending_modifications": [_whole_grid_rule("replace", 0.0)],
+    }
+    progress = MagicMock()
+
+    with patch("griddle.modifications.load_zarr", return_value=stored) as mock_load:
+        result = apply_in_place_modifications(grid, progress)
+
+    mock_load.assert_called_once_with("g")
+    assert (result["fuel_load.1hr"].values == 0.0).all()
+    progress.assert_called_once_with("Applying modifications...", 40)
+
+
+def test_apply_in_place_modifications_applies_only_the_pending_rules():
+    """Rules already applied are not applied again. The stored grid already
+    holds the "add 1" (1 became 2). Applying only the pending "multiply by 2"
+    gives 4; re-applying the add as well would give 6."""
+    stored = _flat_dataset(2.0)
+    grid = {
+        "id": "g",
+        "domain_id": "d",
+        "modifications": [_whole_grid_rule("add", 1.0)],
+        "pending_modifications": [_whole_grid_rule("multiply", 2.0)],
+    }
+
+    with patch("griddle.modifications.load_zarr", return_value=stored):
+        result = apply_in_place_modifications(grid, MagicMock())
+
+    assert (result["fuel_load.1hr"].values == 4.0).all()
+
+
+def test_record_applied_modifications_moves_pending_into_applied():
+    applied = _whole_grid_rule("replace", 5.0)
+    pending = _whole_grid_rule("add", 1.0)
+    grid = {"modifications": [applied], "pending_modifications": [pending]}
+
+    assert record_applied_modifications(grid) == {
+        "modifications": [applied, pending],
+        "pending_modifications": [],
+    }
+
+
+@pytest.mark.parametrize("no_applied", [None, []])
+def test_record_applied_modifications_with_nothing_applied_yet(no_applied):
+    pending = _whole_grid_rule("add", 1.0)
+    grid = {"modifications": no_applied, "pending_modifications": [pending]}
+
+    assert record_applied_modifications(grid) == {
+        "modifications": [pending],
+        "pending_modifications": [],
+    }
+
+
+def test_record_applied_modifications_does_not_change_the_grid():
+    applied = _whole_grid_rule("replace", 5.0)
+    pending = _whole_grid_rule("add", 1.0)
+    grid = {"modifications": [applied], "pending_modifications": [pending]}
+
+    record_applied_modifications(grid)
+
+    assert grid == {"modifications": [applied], "pending_modifications": [pending]}

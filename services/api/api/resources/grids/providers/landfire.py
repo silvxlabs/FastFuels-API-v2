@@ -46,7 +46,9 @@ class BoundaryScatter(BaseModel):
     (e.g. fuel model types) instead of the staircase edges that
     nearest-neighbor resampling produces. The swap probability halves with
     each cell of distance from the boundary. Non-burnable codes are
-    protected from scattering.
+    protected from scattering. When the grid has modifications, they are
+    applied first and the scatter runs once on the modified grid, so
+    modified areas get the same ragged edges as the rest of the grid.
     """
 
     depth: int = Field(

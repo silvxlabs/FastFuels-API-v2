@@ -24,6 +24,7 @@ import rasterio.features
 import xarray as xr
 from shapely.geometry import GeometryCollection, mapping, shape
 
+from griddle.storage import load_zarr
 from lib.config import FEATURES_BUCKET, FEATURES_COLLECTION
 from lib.domain_utils import buffer_gdf
 from lib.errors import ProcessingError
@@ -67,6 +68,49 @@ def apply_modifications(
     for mod in modifications:
         _apply_single_modification(ds, mod, domain_id, feature_cache)
     return ds
+
+
+def apply_in_place_modifications(
+    grid: dict,
+    progress_callback: Callable[[str, int | None], None],
+) -> xr.Dataset:
+    """Edit an existing grid: apply its queued modifications to its stored data.
+
+    Used when the grid document carries ``pending_modifications`` (#277),
+    meaning the grid already has rendered data. This loads the grid's own
+    stored zarr and applies only the queued delta. It never re-fetches from
+    the upstream source, which may have drifted and would silently change
+    cells the modifications don't touch.
+
+    No boundary scatter: the stored data was scattered when the grid was
+    created, and scattering all of it again would also move boundaries the
+    modifications didn't touch.
+
+    Args:
+        grid: Grid document from Firestore
+        progress_callback: Function to report progress (message, percent)
+
+    Returns:
+        The stored Dataset with the pending modifications applied
+    """
+    progress_callback("Applying modifications...", 40)
+    ds = load_zarr(grid["id"])
+    return apply_modifications(ds, grid["pending_modifications"], grid["domain_id"])
+
+
+def record_applied_modifications(grid: dict) -> dict:
+    """Fields that move the queued modifications into the grid's applied list.
+
+    Returned as ``extra`` for update_status, so they are written in the same
+    update as status=completed and the applied list always matches the stored
+    data (#319). A failed run never gets here, so pending_modifications stays
+    intact and the grid remains retryable.
+    """
+    return {
+        "modifications": (grid.get("modifications") or [])
+        + grid["pending_modifications"],
+        "pending_modifications": [],
+    }
 
 
 def _apply_single_modification(

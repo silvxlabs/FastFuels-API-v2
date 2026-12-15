@@ -122,7 +122,9 @@ class CreateLandfireFbfm40Request(CreateSourceGridRequestBase):
             "ragged, natural-looking transitions between fuel model types "
             "instead of the staircase edges that nearest-neighbor "
             "resampling produces at sub-30m resolutions. Non-burnable "
-            "fuel model codes are protected from scattering."
+            "fuel model codes are protected from scattering. "
+            "Modifications are applied before the scatter, so modified "
+            "areas get ragged edges too."
         ),
     )
     season: LandfireSeason | None = Field(

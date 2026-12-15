@@ -128,7 +128,6 @@ class TestHandleLandfire:
             progress,
             "2023",
             remove_non_burnable=None,
-            boundary_scatter=None,
             extent_buffer_cells=0,
             alignment={"target": "domain"},
             target_grid_doc=None,
@@ -180,7 +179,6 @@ class TestHandleLandfire:
             progress,
             "2022",
             remove_non_burnable=None,
-            boundary_scatter=None,
             extent_buffer_cells=0,
             alignment={"target": "domain"},
             target_grid_doc=None,
@@ -246,7 +244,6 @@ class TestHandleLandfire:
             progress,
             "2023",
             remove_bare_ground=False,
-            boundary_scatter=None,
             extent_buffer_cells=0,
             alignment={"target": "domain"},
             target_grid_doc=None,
@@ -270,7 +267,6 @@ class TestHandleLandfire:
             progress,
             "2023",
             remove_bare_ground=True,
-            boundary_scatter=None,
             extent_buffer_cells=0,
             alignment={"target": "domain"},
             target_grid_doc=None,
@@ -360,7 +356,6 @@ class TestHandleLandfire:
             "2024",
             plan,
             progress,
-            boundary_scatter=None,
             extent_buffer_cells=0,
             alignment={"target": "domain"},
             target_grid_doc=None,
@@ -535,6 +530,82 @@ class TestDispatchHandler:
 
         mock_handle_lookup.assert_called_once_with(grid, grid["source"], progress)
         assert result == mock_result
+
+
+class TestDispatchHandlerModificationsAndScatter:
+    """dispatch_handler applies modifications, then scatters once, so modified
+    areas get the same ragged edges as the rest of the grid (#861)."""
+
+    SCATTER = {"depth": 10, "seed": 42}
+    MODIFICATIONS = [
+        {
+            "conditions": [{"source": "geometry", "operator": "within"}],
+            "actions": [{"attribute": "fbfm", "modifier": "replace", "value": 165}],
+        }
+    ]
+
+    def _run(self, modifications=None, boundary_scatter=None):
+        """Run dispatch_handler with each step mocked.
+
+        Each step returns a different value, so the result shows which steps
+        ran and in what order. Returns (result, calls), where ``calls``
+        records the steps as source_handler, modify and scatter.
+        """
+        source = {"name": "landfire", "product": "fbfm40"}
+        if boundary_scatter:
+            source["boundary_scatter"] = boundary_scatter
+        grid = {"source": source, "domain_id": "test-domain-id"}
+        if modifications:
+            grid["modifications"] = modifications
+
+        calls = MagicMock()
+        calls.source_handler.return_value = "fetched"
+        calls.modify.return_value = "modified"
+        calls.scatter.return_value = "scattered"
+        with (
+            patch("griddle.dispatch._run_source_handler", calls.source_handler),
+            patch("griddle.dispatch.apply_modifications", calls.modify),
+            patch(
+                "griddle.dispatch.landfire.scatter_fuel_model_dataset", calls.scatter
+            ),
+        ):
+            result = dispatch_handler(
+                grid, MagicMock(spec=gpd.GeoDataFrame), MagicMock()
+            )
+        return result, calls
+
+    def test_modifications_run_before_the_scatter(self):
+        result, calls = self._run(self.MODIFICATIONS, self.SCATTER)
+
+        assert [c[0] for c in calls.mock_calls] == [
+            "source_handler",
+            "modify",
+            "scatter",
+        ]
+        calls.modify.assert_called_once_with(
+            "fetched", self.MODIFICATIONS, "test-domain-id"
+        )
+        calls.scatter.assert_called_once_with("modified", "fbfm40", self.SCATTER)
+        assert result == "scattered"
+
+    def test_modifications_without_scatter(self):
+        result, calls = self._run(self.MODIFICATIONS)
+
+        assert [c[0] for c in calls.mock_calls] == ["source_handler", "modify"]
+        assert result == "modified"
+
+    def test_scatter_without_modifications(self):
+        result, calls = self._run(boundary_scatter=self.SCATTER)
+
+        assert [c[0] for c in calls.mock_calls] == ["source_handler", "scatter"]
+        calls.scatter.assert_called_once_with("fetched", "fbfm40", self.SCATTER)
+        assert result == "scattered"
+
+    def test_neither_returns_the_source_handler_result(self):
+        result, calls = self._run()
+
+        assert [c[0] for c in calls.mock_calls] == ["source_handler"]
+        assert result == "fetched"
 
 
 class TestHandleCompose:

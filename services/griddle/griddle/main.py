@@ -18,9 +18,11 @@ from flask import Request
 
 from griddle.attributions import add_attributions, source_attributions
 from griddle.dispatch import dispatch_handler, update_grid_metadata
-from griddle.handlers.landfire import scatter_fuel_model_dataset
-from griddle.modifications import apply_modifications
-from griddle.storage import delete_zarr, load_zarr, save_zarr
+from griddle.modifications import (
+    apply_in_place_modifications,
+    record_applied_modifications,
+)
+from griddle.storage import delete_zarr, save_zarr
 from griddle.summarize import summarize_dataset
 from lib.config import DOMAINS_COLLECTION, GRIDS_COLLECTION
 from lib.domain_utils import EmptyDomainError, InvalidGeometryError, parse_domain_gdf
@@ -74,49 +76,6 @@ SOURCE_NOT_FOUND_MESSAGE = (
     "A required input resource was not found. It may have been deleted "
     "before processing completed."
 )
-
-
-def _deferred_boundary_scatter(grid: dict) -> dict | None:
-    """The boundary_scatter to run after modifications, if any.
-
-    Order of operations for a LANDFIRE fuel model grid (fbfm13, fbfm40,
-    fccs) with boundary_scatter (#861):
-
-    - No modifications: the handler does everything, unchanged.
-        fetch -> fill non-burnable -> scatter
-    - With modifications: the handler skips its scatter, and
-      process_grid_request runs it once on the modified grid.
-        fetch -> fill non-burnable -> apply modifications -> scatter
-
-    Either way the scatter runs exactly once. Scattering LANDFIRE first and
-    then stamping the modifications on top (the old order) leaves modified
-    areas with hard, straight edges. Scattering a second time after the
-    modifications would feather LANDFIRE boundaries twice, so they would
-    look different from the modified ones.
-
-    Non-burnable codes (91-99 for FBFM, 0 for FCCS) are protected by the
-    scatter, so non-burnable areas painted by a modification (roads,
-    water) keep their exact shape and don't spread.
-
-    Only grid creation goes through here. Modifying an existing grid (the
-    pending_modifications path) applies no scatter: its stored data is
-    already scattered, and scattering all of it again would also move
-    boundaries the modifications didn't touch.
-
-    Returns:
-        The source's boundary_scatter dict when it must wait for the
-        modifications, otherwise None (the handler scatters, if at all).
-    """
-    source = grid["source"]
-    if not grid.get("modifications"):
-        return None
-    if source.get("name") != "landfire" or source.get("product") not in (
-        "fbfm13",
-        "fbfm40",
-        "fccs",
-    ):
-        return None
-    return source.get("boundary_scatter") or None
 
 
 def load_grid(grid_id: str) -> dict:
@@ -364,39 +323,17 @@ def process_grid_request(request: Request):
         completion_extra = None
 
         if pending_modifications:
-            # In-place modification (#277): the grid already has rendered
-            # data. Load its own zarr and apply only the queued delta —
-            # never re-fetch from the upstream source, which may have
-            # drifted and would silently change untouched cells.
-            # No boundary_scatter here; see _deferred_boundary_scatter.
-            update_progress(grid_id, "Applying modifications...", 40)
-            result = load_zarr(grid_id)
-            apply_modifications(result, pending_modifications, grid["domain_id"])
-
-            # Merge the applied delta into the cumulative ledger atomically
-            # with status=completed, so the ledger always equals the applied
-            # data (#319). A failed run leaves pending_modifications intact,
-            # keeping the grid retryable.
-            completion_extra = {
-                "modifications": (grid.get("modifications") or [])
-                + pending_modifications,
-                "pending_modifications": [],
-            }
+            # Edit to an existing grid (#277): never re-fetch the source
+            result = apply_in_place_modifications(grid, make_progress_callback(grid_id))
+            completion_extra = record_applied_modifications(grid)
         else:
             # Load and parse domain
             domain_gdf = _load_domain(grid["domain_id"])
 
-            # Dispatch to handler. A scatter that must wait for the
-            # modifications is held back from the handler (#861).
-            deferred_scatter = _deferred_boundary_scatter(grid)
-            handler_grid = grid
-            if deferred_scatter:
-                handler_grid = {
-                    **grid,
-                    "source": {**grid["source"], "boundary_scatter": None},
-                }
+            # Dispatch to handler (source handler, then modifications, then
+            # boundary scatter)
             progress_callback = make_progress_callback(grid_id)
-            result = dispatch_handler(handler_grid, domain_gdf, progress_callback)
+            result = dispatch_handler(grid, domain_gdf, progress_callback)
 
             # Write back enriched source metadata (e.g., 3DEP tile provenance)
             # with the source data's attributions, added to any already on the
@@ -408,20 +345,6 @@ def process_grid_request(request: Request):
             update_grid_metadata(
                 grid_id, {"source": grid["source"], "attributions": attributions}
             )
-
-            # Apply modifications if present
-            if grid.get("modifications"):
-                update_progress(grid_id, "Applying modifications...", 80)
-                result = apply_modifications(
-                    result, grid["modifications"], grid["domain_id"]
-                )
-
-            # Scatter the modified grid as one unit, so modified areas are
-            # feathered like every other fuel boundary.
-            if deferred_scatter:
-                result = scatter_fuel_model_dataset(
-                    result, grid["source"]["product"], deferred_scatter
-                )
 
         # Compute band summaries and per-band nodata from the final data —
         # after modifications, so both describe what is actually stored —

@@ -24,6 +24,7 @@ from griddle.handlers import (
     threedep,
     uniform,
 )
+from griddle.modifications import apply_modifications
 from lib.config import GRIDS_COLLECTION, POINT_CLOUDS_COLLECTION
 from lib.errors import ProcessingError
 from lib.firestore import (
@@ -98,7 +99,10 @@ def dispatch_handler(
     domain_gdf: gpd.GeoDataFrame,
     progress_callback: Callable[[str, int | None], None],
 ) -> xr.Dataset:
-    """Route to appropriate handler based on source type.
+    """Build a grid: source handler, then modifications, then boundary scatter.
+
+    Modifications and scatter are optional and run in that order, so any
+    scatter applies to the modified grid.
 
     Args:
         grid: Grid document from Firestore
@@ -107,6 +111,33 @@ def dispatch_handler(
 
     Returns:
         Dataset with processed grid data
+
+    Raises:
+        ProcessingError: If source type is unknown or processing fails
+    """
+    ds = _run_source_handler(grid, domain_gdf, progress_callback)
+
+    if grid.get("modifications"):
+        progress_callback("Applying modifications...", 80)
+        ds = apply_modifications(ds, grid["modifications"], grid["domain_id"])
+
+    # Last, so modified areas get the same ragged edges as the rest (#861).
+    source = grid["source"]
+    if source.get("boundary_scatter"):
+        progress_callback("Scattering fuel model boundaries...", 85)
+        ds = landfire.scatter_fuel_model_dataset(
+            ds, source["product"], source["boundary_scatter"]
+        )
+
+    return ds
+
+
+def _run_source_handler(
+    grid: dict,
+    domain_gdf: gpd.GeoDataFrame,
+    progress_callback: Callable[[str, int | None], None],
+) -> xr.Dataset:
+    """Route to appropriate handler based on source type.
 
     Raises:
         ProcessingError: If source type is unknown or processing fails

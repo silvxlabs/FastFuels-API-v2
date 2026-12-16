@@ -43,3 +43,14 @@ class TestValidateSourceSize:
         detail = exc.value.detail
         assert "606,689 horizontal cells (703 × 863, 2.43 km²)" in detail
         assert "limited to 600,000 cells: 2.40 km² at this grid's cell size" in detail
+
+    def test_exactly_2_m_cells_are_allowed_with_float_error(self):
+        validate_source_size(_grid(100, 100, resolution=2.0000000000000004), "g1")
+        validate_source_size(_grid(100, 100, resolution=1.0), "g1")
+
+    def test_cells_larger_than_2_m_are_rejected(self):
+        with pytest.raises(HTTPException) as exc:
+            validate_source_size(_grid(100, 100, resolution=2.5), "g1")
+        assert exc.value.status_code == 422
+        assert "2.5 m horizontal cells" in exc.value.detail
+        assert "limited to 2 m cells" in exc.value.detail

@@ -4,6 +4,7 @@ api/v2/resources/grids/utils.py
 Shared validation and computation utilities for grid endpoints.
 """
 
+import asyncio
 from collections.abc import Sequence
 from math import ceil, hypot, isclose
 
@@ -13,6 +14,7 @@ from pydantic import BaseModel
 from api.db.documents import firestore_client, get_document_async
 from api.quota import OutsideSource, raise_source_unavailable
 from api.resources.exports.schema import GridExportFormat
+from api.resources.features.schema import FeatureType
 from api.resources.grids.alignment import (
     GridAlignmentGridTarget,
     GridAlignmentSpecification,
@@ -27,6 +29,12 @@ from api.resources.grids.providers.landfire import (
     LANDFIRE_DISTURBANCE_FDIST_VERSION,
     LANDFIRE_DISTURBANCE_LDIST_VERSION,
     LANDFIRE_DISTURBANCE_RELEASES,
+    DisturbancePlan,
+    DisturbanceRequest,
+    FeatureDisturbancePlan,
+    FeatureDisturbanceRequest,
+    GridDisturbancePlan,
+    GridDisturbanceRequest,
     LandfireDisturbancePlan,
     LandfireDisturbanceRequest,
 )
@@ -193,17 +201,248 @@ def validate_naip_chm_year_coverage(year: int, domain: dict) -> None:
     )
 
 
-def resolve_disturbance_plan(
+async def resolve_disturbance_plan(
     product: str,
     version: str,
     domain: dict,
-    disturbance: LandfireDisturbanceRequest | None,
-) -> LandfireDisturbancePlan | None:
+    disturbance: DisturbanceRequest | None,
+    owner_id: str,
+) -> DisturbancePlan | None:
     """Resolve a disturbance request into the plan stored on the grid.
+
+    Raises:
+        HTTPException(422): The grid or feature can't be used, or `version`
+            or the domain doesn't fit the disturbance source.
+        HTTPException(503): LFPS did not respond (`SOURCE_UNAVAILABLE`).
+    """
+    if isinstance(disturbance, LandfireDisturbanceRequest):
+        return await _resolve_landfire_disturbance(product, version, domain)
+    if isinstance(disturbance, GridDisturbanceRequest):
+        return await _resolve_grid_disturbance(
+            product, version, domain, disturbance, owner_id
+        )
+    if isinstance(disturbance, FeatureDisturbanceRequest):
+        return await _resolve_feature_disturbance(
+            product, version, domain, disturbance, owner_id
+        )
+    return None
+
+
+async def _resolve_landfire_disturbance(
+    product: str, version: str, domain: dict, hint: str = ""
+) -> LandfireDisturbancePlan:
+    """Resolve LANDFIRE's own disturbance into a plan.
+
+    `hint` is added to the end of the error when it can't be applied.
+    """
+    await asyncio.to_thread(
+        _check_landfire_restrictions, product, version, domain, hint
+    )
+    return LandfireDisturbancePlan(
+        ldist_version=LANDFIRE_DISTURBANCE_LDIST_VERSION,
+        fdist_version=LANDFIRE_DISTURBANCE_FDIST_VERSION,
+    )
+
+
+async def _resolve_grid_disturbance(
+    product: str,
+    version: str,
+    domain: dict,
+    disturbance: GridDisturbanceRequest,
+    owner_id: str,
+) -> GridDisturbancePlan:
+    """Resolve a user's LDist or FDist grid into a plan.
+
+    An LDist band is always combined with LANDFIRE's FDist, so LANDFIRE's
+    restrictions apply. An FDist band can be applied alone.
+    """
+    grid = await _get_disturbance_input(
+        GRIDS_COLLECTION, "grid", disturbance.grid_id, owner_id, domain["id"]
+    )
+    validate_grid_input(disturbance, "grid_id", grid)
+    validate_grid_has_band(grid, disturbance.grid_id, disturbance.band)
+
+    quantity = band_quantity(disturbance.band)
+    if quantity == "annual_disturbance":
+        if not disturbance.include_landfire:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    "`include_landfire` can't be false for an "
+                    "'annual_disturbance' band: LANDFIRE's FDist is needed to "
+                    "age last year's disturbances by a year."
+                ),
+            )
+        _check_ldist_version(disturbance, grid)
+        own_codes_hint = ""
+    elif quantity == "fdist":
+        if disturbance.ldist_version is not None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    "`ldist_version` only applies to an 'annual_disturbance' band."
+                ),
+            )
+        own_codes_hint = (
+            " To apply only your own codes, set `include_landfire` to false."
+        )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Disturbance band {disturbance.band!r} must be an "
+                f"'annual_disturbance' or 'fdist' band."
+            ),
+        )
+
+    plan = {**disturbance.model_dump(), "checksum": grid.get("checksum")}
+    if disturbance.include_landfire:
+        landfire = await _resolve_landfire_disturbance(
+            product, version, domain, own_codes_hint
+        )
+        plan |= landfire.model_dump(exclude={"source"})
+    else:
+        _check_own_disturbance_version(product, version)
+    return GridDisturbancePlan(**plan)
+
+
+async def _resolve_feature_disturbance(
+    product: str,
+    version: str,
+    domain: dict,
+    disturbance: FeatureDisturbanceRequest,
+    owner_id: str,
+) -> FeatureDisturbancePlan:
+    """Resolve a user's disturbance polygons into a plan.
+
+    The version decides whether LANDFIRE's disturbance is applied beneath
+    them: always on the baseline, where polygons alone would leave LANDFIRE's
+    older disturbances un-aged; never on the newest release, which already
+    includes it.
+    """
+    feature = await _get_disturbance_input(
+        FEATURES_COLLECTION, "feature", disturbance.feature_id, owner_id, domain["id"]
+    )
+    if feature.get("type") != FeatureType.disturbance:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Feature {disturbance.feature_id} is a {feature.get('type')!r} "
+                f"feature; `feature_id` must name a 'disturbance' feature."
+            ),
+        )
+
+    _check_own_disturbance_version(product, version)
+    include_landfire = (
+        str(version) == LANDFIRE_DISTURBANCE_RELEASES[product]["baseline"]
+    )
+    plan = {**disturbance.model_dump(), "include_landfire": include_landfire}
+    if include_landfire:
+        landfire = await _resolve_landfire_disturbance(
+            product,
+            version,
+            domain,
+            " Your disturbance polygons are applied on top of it.",
+        )
+        plan |= landfire.model_dump(exclude={"source"})
+    return FeatureDisturbancePlan(**plan)
+
+
+async def _get_disturbance_input(
+    collection: str, kind: str, document_id: str, owner_id: str, domain_id: str
+) -> dict:
+    """The caller's completed grid or feature.
+
+    Raises:
+        HTTPException(422): It is missing, owned by another user, in another
+            domain, or not completed. The id is a value in the request body,
+            so a bad one is a validation error, not a 404 (per #279).
+    """
+    try:
+        _, snapshot = await get_document_async(
+            collection,
+            document_id,
+            owner_id=owner_id,
+            domain_id=domain_id,
+            document_status="completed",
+        )
+    except HTTPException as e:
+        if e.status_code != status.HTTP_404_NOT_FOUND:
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Disturbance {kind} {document_id!r} doesn't exist in this domain.",
+        ) from e
+    return snapshot.to_dict()
+
+
+def _check_ldist_version(disturbance: GridDisturbanceRequest, grid: dict) -> None:
+    """Check the LDist release the codes of a user's LDist band come from.
+
+    The request states it, or the grid's own source does when LANDFIRE's LDist
+    is where the grid came from.
+
+    Raises:
+        HTTPException(422): Neither states it, they disagree, or it isn't the
+            release LANDFIRE's FDist is paired with.
+    """
+    source = grid.get("source") or {}
+    from_landfire = (
+        source.get("name") == "landfire"
+        and source.get("product") == "annual_disturbance"
+    )
+    recorded = source.get("version") if from_landfire else None
+    version = disturbance.ldist_version or recorded
+
+    if version is None:
+        detail = (
+            f"Grid {disturbance.grid_id} doesn't record which LANDFIRE LDist "
+            f"release its codes come from; set `ldist_version`."
+        )
+    elif recorded is not None and version != recorded:
+        detail = (
+            f"`ldist_version` is {version!r}, but grid {disturbance.grid_id} "
+            f"comes from LDist {recorded!r}."
+        )
+    elif version != LANDFIRE_DISTURBANCE_LDIST_VERSION:
+        detail = (
+            f"The codes must come from LDist "
+            f"{LANDFIRE_DISTURBANCE_LDIST_VERSION!r}, not {version!r}."
+        )
+    else:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail
+    )
+
+
+def _check_own_disturbance_version(product: str, version: str) -> None:
+    """Reject a version a user's own disturbance can't be applied to.
+
+    Raises:
+        HTTPException(422): `version` is neither the baseline nor the newest
+            release of `product`.
+    """
+    releases = LANDFIRE_DISTURBANCE_RELEASES[product]
+    baseline, newest = releases["baseline"], releases["newest"]
+    if str(version) not in (baseline, newest):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Your own disturbance can be applied to {product!r} version "
+                f"{baseline!r} or {newest!r}, not {str(version)!r}."
+            ),
+        )
+
+
+def _check_landfire_restrictions(
+    product: str, version: str, domain: dict, hint: str = ""
+) -> None:
+    """Reject a request that LANDFIRE's disturbance can't be applied to.
 
     Disturbance adjustment only applies to a domain LANDFIRE's newest
     release doesn't fully cover yet, starting from `product`'s baseline
-    version.
+    version. `hint` is added to the end of the error message.
 
     This is a plain sync function -- `covers_annual` makes a real HTTP call
     to LFPS, so async callers should wrap it with `asyncio.to_thread(...)`.
@@ -213,9 +452,6 @@ def resolve_disturbance_plan(
             the newest release already fully covers the domain.
         HTTPException(503): LFPS did not respond (`SOURCE_UNAVAILABLE`).
     """
-    if not isinstance(disturbance, LandfireDisturbanceRequest):
-        return None
-
     version = str(version)
     releases = LANDFIRE_DISTURBANCE_RELEASES[product]
     baseline, newest = releases["baseline"], releases["newest"]
@@ -226,7 +462,7 @@ def resolve_disturbance_plan(
             detail=(
                 f"Disturbance adjustment for {product!r} starts from version "
                 f"{baseline!r}, not {version!r}; omit `version` or set it to "
-                f"{baseline!r}."
+                f"{baseline!r}.{hint}"
             ),
         )
 
@@ -241,14 +477,9 @@ def resolve_disturbance_plan(
             detail=(
                 f"Disturbance adjustment isn't needed: {product!r} version "
                 f"{newest!r} already fully covers this domain; create the grid "
-                f"with that version instead."
+                f"with that version instead.{hint}"
             ),
         )
-
-    return LandfireDisturbancePlan(
-        ldist_version=LANDFIRE_DISTURBANCE_LDIST_VERSION,
-        fdist_version=LANDFIRE_DISTURBANCE_FDIST_VERSION,
-    )
 
 
 def resolve_modification_fuel_model_labels(

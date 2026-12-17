@@ -164,11 +164,14 @@ class TestLandfireSourceUnavailable:
             patch(f"{UTILS}.covers_annual", side_effect=LfpsUnavailableError("x")),
             pytest.raises(HTTPException) as exc,
         ):
-            resolve_disturbance_plan(
-                "fbfm40",
-                LANDFIRE_DISTURBANCE_RELEASES["fbfm40"]["baseline"],
-                make_domain_data(),
-                LandfireDisturbanceRequest(source="landfire"),
+            asyncio.run(
+                resolve_disturbance_plan(
+                    "fbfm40",
+                    LANDFIRE_DISTURBANCE_RELEASES["fbfm40"]["baseline"],
+                    make_domain_data(),
+                    LandfireDisturbanceRequest(source="landfire"),
+                    "owner",
+                )
             )
         _assert_lfps_503(exc, "the grid was not created")
 

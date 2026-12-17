@@ -215,7 +215,7 @@ class TestDisturbance:
 
     def test_request_rejects_unknown_source(self):
         with pytest.raises(ValidationError):
-            CreateLandfireFbfm13Request(disturbance={"source": "feature"})
+            CreateLandfireFbfm13Request(disturbance={"source": "unknown"})
 
     def test_request_rejects_missing_source(self):
         with pytest.raises(ValidationError):

@@ -84,7 +84,8 @@ async def create_landfire_fccs(
     - **description**: (optional) Description.
     - **tags**: (optional) Tags for organizing grids.
     - **version**: (optional) LANDFIRE version. Default: "2023".
-    - **disturbance**: (optional) Update for recent LANDFIRE disturbance.
+    - **disturbance**: (optional) Update for disturbance from LANDFIRE, a
+      user-supplied grid, or a disturbance feature.
     - **remove_bare_ground**: (optional) Remove bare ground cells (fuelbed ID 0),
                               replaced by neighboring majority. Default: False.
 
@@ -108,12 +109,12 @@ async def create_landfire_fccs(
             body.version,
             domain,
         )
-    disturbance_plan = await asyncio.to_thread(
-        resolve_disturbance_plan,
+    disturbance_plan = await resolve_disturbance_plan(
         "fccs",
         body.version,
         domain,
         body.disturbance,
+        owner_id,
     )
 
     grid_id = uuid.uuid4().hex

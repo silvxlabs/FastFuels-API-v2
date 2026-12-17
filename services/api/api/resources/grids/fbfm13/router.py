@@ -77,7 +77,8 @@ async def create_landfire_fbfm13(
     - **description**: (optional) Description.
     - **tags**: (optional) Tags for organizing grids.
     - **version**: (optional) LANDFIRE version. Default: "2024".
-    - **disturbance**: (optional) Update for recent LANDFIRE disturbance.
+    - **disturbance**: (optional) Update for disturbance from LANDFIRE, a
+      user-supplied grid, or a disturbance feature.
 
     ## Response
 
@@ -100,12 +101,12 @@ async def create_landfire_fbfm13(
             domain,
         )
 
-    disturbance_plan = await asyncio.to_thread(
-        resolve_disturbance_plan,
+    disturbance_plan = await resolve_disturbance_plan(
         "fbfm13",
         body.version,
         domain,
         body.disturbance,
+        owner_id,
     )
 
     grid_id = uuid.uuid4().hex

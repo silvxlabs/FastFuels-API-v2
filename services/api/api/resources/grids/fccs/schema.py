@@ -16,8 +16,8 @@ from pydantic import Field
 from api.resources.grids.providers.landfire import (
     LANDFIRE_DISTURBANCE_RELEASES,
     BoundaryScatter,
-    LandfireDisturbancePlan,
-    LandfireDisturbanceRequest,
+    DisturbancePlan,
+    DisturbanceRequest,
     LandfireSource,
 )
 from api.resources.grids.schema import Band, BandType, CreateSourceGridRequestBase
@@ -49,7 +49,7 @@ class LandfireFccsSource(LandfireSource):
 
     product: Literal["fccs"] = "fccs"
     description: Literal["LANDFIRE FCCS fuelbed IDs"] = "LANDFIRE FCCS fuelbed IDs"
-    disturbance: LandfireDisturbancePlan | None = None
+    disturbance: DisturbancePlan | None = None
     remove_bare_ground: bool = False
     boundary_scatter: BoundaryScatter | None = None
 
@@ -69,12 +69,15 @@ class CreateLandfireFccsRequest(CreateSourceGridRequestBase):
             "is instead fetched on demand from LANDFIRE Product Service."
         ),
     )
-    disturbance: LandfireDisturbanceRequest | None = Field(
+    disturbance: DisturbanceRequest | None = Field(
         default=None,
         description=(
-            f"For domains the LANDFIRE {_RELEASES['newest']} release doesn't fully cover "
-            f"yet, update the {_RELEASES['baseline']} version for recent disturbance "
-            f"(`version` must be {_RELEASES['baseline']})."
+            "Update the fuel model for disturbance from LANDFIRE, a "
+            "user-supplied grid, or a disturbance feature. LANDFIRE's "
+            f"disturbance updates version {_RELEASES['baseline']} where the "
+            f"{_RELEASES['newest']} release doesn't fully cover the domain yet; "
+            "user-supplied FDist grids or polygons can be applied to "
+            f"{_RELEASES['baseline']} or {_RELEASES['newest']}."
         ),
     )
     remove_bare_ground: bool = False

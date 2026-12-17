@@ -37,7 +37,7 @@
   "error": null,
   "georeference": null,
   "modifications": [],
-  "name": "test-generate",
+  "name": "test-sample",
   "progress": null,
   "source": {
     "bands": [
@@ -90,7 +90,7 @@
         "coefficient": -0.4
       }
     ],
-    "name": "generate",
+    "name": "sample",
     "resolution": 2.0,
     "seed": 42
   },

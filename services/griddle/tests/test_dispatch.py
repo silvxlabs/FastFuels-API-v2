@@ -12,11 +12,11 @@ from griddle.dispatch import (
     handle_canopy,
     handle_compose,
     handle_fosberg,
-    handle_generate,
     handle_landfire,
     handle_lookup,
     handle_pim,
     handle_resample,
+    handle_sample,
     handle_uniform,
     update_grid_metadata,
 )
@@ -1068,20 +1068,20 @@ class TestHandleUniform:
         assert "uniform" in call_args[0].lower()
 
 
-class TestDispatchHandlerGenerate:
-    """Tests for dispatch_handler routing to generate."""
+class TestDispatchHandlerSample:
+    """Tests for dispatch_handler routing to sample."""
 
-    @patch("griddle.dispatch.handle_generate")
-    def test_routes_generate_source(self, mock_handle_generate):
-        """dispatch_handler routes generate source to handle_generate."""
+    @patch("griddle.dispatch.handle_sample")
+    def test_routes_sample_source(self, mock_handle_sample):
+        """dispatch_handler routes sample source to handle_sample."""
         mock_result = MagicMock()
-        mock_handle_generate.return_value = mock_result
+        mock_handle_sample.return_value = mock_result
         mock_gdf = MagicMock(spec=gpd.GeoDataFrame)
         progress = MagicMock()
 
         grid = {
             "source": {
-                "name": "generate",
+                "name": "sample",
                 "bands": [
                     {"key": "fuel_moisture.1hr", "distribution": {"type": "constant"}}
                 ],
@@ -1092,12 +1092,12 @@ class TestDispatchHandlerGenerate:
 
         result = dispatch_handler(grid, mock_gdf, progress)
 
-        mock_handle_generate.assert_called_once_with(mock_gdf, grid["source"], progress)
+        mock_handle_sample.assert_called_once_with(mock_gdf, grid["source"], progress)
         assert result == mock_result
 
 
-class TestHandleGenerate:
-    """Tests for handle_generate function."""
+class TestHandleSample:
+    """Tests for handle_sample function."""
 
     @pytest.fixture
     def source(self):
@@ -1113,17 +1113,17 @@ class TestHandleGenerate:
             "correlations": [{"bands": ["a", "b"], "coefficient": 0.5}],
         }
 
-    @patch("griddle.dispatch.generate.generate_from_specs")
-    def test_routes_to_handler(self, mock_generate, source):
-        """handle_generate calls generate_from_specs with correct params."""
+    @patch("griddle.dispatch.sample.sample_from_specs")
+    def test_routes_to_handler(self, mock_sample, source):
+        """handle_sample calls sample_from_specs with correct params."""
         mock_gdf = MagicMock(spec=gpd.GeoDataFrame)
         mock_result = MagicMock()
-        mock_generate.return_value = (mock_result, [])
+        mock_sample.return_value = (mock_result, [])
         progress = MagicMock()
 
-        result = handle_generate(mock_gdf, source, progress)
+        result = handle_sample(mock_gdf, source, progress)
 
-        mock_generate.assert_called_once_with(
+        mock_sample.assert_called_once_with(
             domain_gdf=mock_gdf,
             bands=source["bands"],
             resolution=2.0,
@@ -1133,47 +1133,47 @@ class TestHandleGenerate:
         )
         assert result == mock_result
 
-    @patch("griddle.dispatch.generate.generate_from_specs")
-    def test_correlations_and_seed_are_optional(self, mock_generate, source):
+    @patch("griddle.dispatch.sample.sample_from_specs")
+    def test_correlations_and_seed_are_optional(self, mock_sample, source):
         """A source without correlations or seed passes None for both."""
-        mock_generate.return_value = (MagicMock(), [])
+        mock_sample.return_value = (MagicMock(), [])
         del source["correlations"]
         del source["seed"]
 
-        handle_generate(MagicMock(spec=gpd.GeoDataFrame), source, MagicMock())
+        handle_sample(MagicMock(spec=gpd.GeoDataFrame), source, MagicMock())
 
-        kwargs = mock_generate.call_args.kwargs
+        kwargs = mock_sample.call_args.kwargs
         assert kwargs["correlations"] is None
         assert kwargs["seed"] is None
 
-    @patch("griddle.dispatch.generate.generate_from_specs")
-    def test_warnings_are_stored_on_the_source(self, mock_generate, source):
+    @patch("griddle.dispatch.sample.sample_from_specs")
+    def test_warnings_are_stored_on_the_source(self, mock_sample, source):
         """Warnings from the handler end up in source["warnings"]."""
-        mock_generate.return_value = (MagicMock(), ["drifted"])
+        mock_sample.return_value = (MagicMock(), ["drifted"])
 
-        handle_generate(MagicMock(spec=gpd.GeoDataFrame), source, MagicMock())
+        handle_sample(MagicMock(spec=gpd.GeoDataFrame), source, MagicMock())
 
         assert source["warnings"] == ["drifted"]
 
-    @patch("griddle.dispatch.generate.generate_from_specs")
-    def test_no_warnings_key_when_there_are_none(self, mock_generate, source):
+    @patch("griddle.dispatch.sample.sample_from_specs")
+    def test_no_warnings_key_when_there_are_none(self, mock_sample, source):
         """A clean run leaves the source without a warnings key."""
-        mock_generate.return_value = (MagicMock(), [])
+        mock_sample.return_value = (MagicMock(), [])
 
-        handle_generate(MagicMock(spec=gpd.GeoDataFrame), source, MagicMock())
+        handle_sample(MagicMock(spec=gpd.GeoDataFrame), source, MagicMock())
 
         assert "warnings" not in source
 
-    @patch("griddle.dispatch.generate.generate_from_specs")
-    def test_calls_progress_callback(self, mock_generate, source):
-        """handle_generate reports progress."""
-        mock_generate.return_value = (MagicMock(), [])
+    @patch("griddle.dispatch.sample.sample_from_specs")
+    def test_calls_progress_callback(self, mock_sample, source):
+        """handle_sample reports progress."""
+        mock_sample.return_value = (MagicMock(), [])
         progress = MagicMock()
 
-        handle_generate(MagicMock(spec=gpd.GeoDataFrame), source, progress)
+        handle_sample(MagicMock(spec=gpd.GeoDataFrame), source, progress)
 
         progress.assert_called()
-        assert "generat" in progress.call_args_list[0][0][0].lower()
+        assert "sampl" in progress.call_args_list[0][0][0].lower()
 
 
 class TestDispatchHandlerCanopy:

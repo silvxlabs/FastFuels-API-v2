@@ -1,7 +1,7 @@
 """
-Integration tests for generate grid processing.
+Integration tests for sample grid processing.
 
-Tests the full griddle pipeline with generated grids. No remote data is
+Tests the full griddle pipeline with sampled grids. No remote data is
 fetched, so these are fast.
 """
 
@@ -11,9 +11,9 @@ from scipy.stats import spearmanr
 BAND_ORDER = ["fuel_load.1hr", "fuel_load.10hr", "fuel_depth", "fuel_moisture.1hr"]
 
 
-def test_generate_bands_and_layout(griddle_runner):
-    """Generated grid has every band on the domain's lattice."""
-    ds = griddle_runner("blue_mtn.json", "generate.json", timeout=120).ds
+def test_sample_bands_and_layout(griddle_runner):
+    """Sampled grid has every band on the domain's lattice."""
+    ds = griddle_runner("blue_mtn.json", "sample.json", timeout=120).ds
 
     # Zarr returns variables alphabetically, so the listed order isn't kept
     # here. The handler's own tests check that order.
@@ -27,9 +27,9 @@ def test_generate_bands_and_layout(griddle_runner):
     assert ds.rio.width > 100
 
 
-def test_generate_constant_band(griddle_runner):
+def test_sample_constant_band(griddle_runner):
     """The constant band is a whole-number int32 band holding the value."""
-    ds = griddle_runner("blue_mtn.json", "generate.json", timeout=120).ds
+    ds = griddle_runner("blue_mtn.json", "sample.json", timeout=120).ds
 
     band = ds["fuel_moisture.1hr"]
     assert band.dtype == np.int32
@@ -37,9 +37,9 @@ def test_generate_constant_band(griddle_runner):
     assert (band.values == 8).all()
 
 
-def test_generate_sampled_bands_follow_their_distributions(griddle_runner):
+def test_sample_bands_follow_their_distributions(griddle_runner):
     """Sampled bands are float32 with values near the requested distribution."""
-    ds = griddle_runner("blue_mtn.json", "generate.json", timeout=120).ds
+    ds = griddle_runner("blue_mtn.json", "sample.json", timeout=120).ds
 
     for name in ("fuel_load.1hr", "fuel_load.10hr", "fuel_depth"):
         assert ds[name].dtype == np.float32
@@ -52,9 +52,9 @@ def test_generate_sampled_bands_follow_their_distributions(griddle_runner):
     assert float(ds["fuel_depth"].max()) <= 0.6
 
 
-def test_generate_correlations_have_the_requested_sign(griddle_runner):
+def test_sample_correlations_have_the_requested_sign(griddle_runner):
     """Correlated bands move together (or apart) roughly as requested."""
-    ds = griddle_runner("blue_mtn.json", "generate.json", timeout=120).ds
+    ds = griddle_runner("blue_mtn.json", "sample.json", timeout=120).ds
 
     load_1hr = ds["fuel_load.1hr"].values.ravel()
     load_10hr = ds["fuel_load.10hr"].values.ravel()

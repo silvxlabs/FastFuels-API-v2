@@ -16,12 +16,12 @@ from griddle.handlers import (
     chm_point_cloud,
     compose,
     fosberg,
-    generate,
     landfire,
     layerset,
     lookup,
     pim,
     resample,
+    sample,
     threedep,
     uniform,
 )
@@ -128,8 +128,8 @@ def dispatch_handler(
             return handle_pim(domain_gdf, source, progress_callback)
         case "uniform":
             return handle_uniform(domain_gdf, source, progress_callback)
-        case "generate":
-            return handle_generate(domain_gdf, source, progress_callback)
+        case "sample":
+            return handle_sample(domain_gdf, source, progress_callback)
         case "canopy":
             return handle_canopy(
                 domain_gdf, source, progress_callback, domain_id=grid["domain_id"]
@@ -465,19 +465,19 @@ def handle_uniform(
     )
 
 
-def handle_generate(
+def handle_sample(
     domain_gdf: gpd.GeoDataFrame,
     source: dict,
     progress: Callable[[str, int | None], None],
 ) -> xr.Dataset:
-    """Handle generate source grids.
+    """Handle sample source grids.
 
     Warnings from building the grid are stored on the source, so the user sees
     them when they fetch the grid.
     """
-    progress("Generating grid...", 10)
+    progress("Sampling grid...", 10)
 
-    dataset, core_warnings = generate.generate_from_specs(
+    dataset, core_warnings = sample.sample_from_specs(
         domain_gdf=domain_gdf,
         bands=source["bands"],
         resolution=source["resolution"],

@@ -1,5 +1,5 @@
 """
-Generate grid handler.
+Sample grid handler.
 
 Creates grids where each band is filled from a statistical distribution, with
 optional patches and correlations between bands. The values come from
@@ -19,7 +19,7 @@ from lib.alignment import lattice_from_bounds
 from lib.errors import ProcessingError
 
 
-def generate_from_specs(
+def sample_from_specs(
     domain_gdf: gpd.GeoDataFrame,
     bands: list[dict],
     resolution: float,
@@ -27,7 +27,7 @@ def generate_from_specs(
     correlations: list[dict] | None = None,
     seed: int | None = None,
 ) -> tuple[xr.Dataset, list[str]]:
-    """Generate a grid for the given domain.
+    """Sample a grid for the given domain.
 
     Args:
         domain_gdf: GeoDataFrame defining the region of interest. Must be
@@ -47,14 +47,14 @@ def generate_from_specs(
     Raises:
         ProcessingError: If a band or correlation setting is invalid.
     """
-    progress("Preparing generated grid...", 10)
+    progress("Preparing sampled grid...", 10)
 
     minx, miny, _, _ = domain_gdf.total_bounds
     transform, (height, width) = lattice_from_bounds(
         tuple(domain_gdf.total_bounds), resolution
     )
 
-    progress("Generating grid...", 40)
+    progress("Sampling grid...", 40)
 
     # A null setting is left out, so core applies its default.
     sampled_bands = {
@@ -78,7 +78,7 @@ def generate_from_specs(
                 )
         except ValueError as e:
             raise ProcessingError(
-                code="INVALID_GENERATE_GRID",
+                code="INVALID_SAMPLE_GRID",
                 message=str(e),
                 suggestion="Check the band distributions and correlations.",
             )

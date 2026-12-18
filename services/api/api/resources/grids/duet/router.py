@@ -112,6 +112,9 @@ async def create_duet_grid(
     grows grass as a function of shade and litter cover — so litter accumulates
     under and downwind of crowns, and grass fills the gaps between them.
 
+    DUET is developed by Los Alamos National Laboratory (LANL). Its source code
+    is at [lanl/Trees](https://github.com/lanl/Trees).
+
     ## What DUET does and does not give you
 
     DUET supplies the **spatial pattern** of surface fuels, keyed to real canopy

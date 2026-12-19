@@ -305,6 +305,10 @@ DUET_REQUIRED_SOURCE_BANDS = ("bulk_density.foliage.live", "spcd", "fuel_moistur
 DUET_MAX_YEARS_SINCE_BURN = 25
 DUET_MAX_HORIZONTAL_CELLS = 600_000
 
+# DUET's litter spreading is unstable on horizontal cells larger than 2 m and
+# gives negative litter there (#865).
+DUET_MAX_CELL_SIZE = 2.0
+
 
 class DuetSourceBase(BaseModel):
     """Fields shared by the DUET request and the persisted source."""

@@ -271,7 +271,7 @@ def _write_duet_inputs(work: Path, ds: xr.Dataset, source: dict, grid_id: str) -
 
     write_array_to_dat(foliage, "treesrhof.dat", work, dtype=np.float32)
     write_array_to_dat(moisture, "treesmoist.dat", work, dtype=np.float32)
-    write_array_to_dat(spcd, "treesspcd.dat", work, dtype=np.int32)
+    write_array_to_dat(spcd, "treesspcd.dat", work, dtype=np.int16)
 
     nz, ny, nx = foliage.shape
     hr = _horizontal_resolution(ds)

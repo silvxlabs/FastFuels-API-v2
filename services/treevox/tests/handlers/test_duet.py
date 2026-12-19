@@ -313,6 +313,25 @@ class TestWriteDuetInputs:
             expected
         )
 
+    def test_species_codes_are_written_as_two_byte_integers(self, tmp_path):
+        # DUET reads treesspcd.dat as one integer*2 record. Written as int32,
+        # it reads each code followed by a zero and drops most of the canopy.
+        ds = _source_dataset(nz=6, ny=8, nx=10, spcd=122)
+        handler._write_duet_inputs(
+            tmp_path,
+            ds,
+            {"years_since_burn": 5, "wind_direction": 0.0, "wind_variability": 0.0},
+            "g1",
+        )
+        raw = (tmp_path / "treesspcd.dat").read_bytes()
+        n = 6 * 8 * 10
+        assert len(raw) == 4 + 2 * n + 4
+        head = np.frombuffer(raw[:4], dtype="<i4")[0]
+        tail = np.frombuffer(raw[-4:], dtype="<i4")[0]
+        assert head == tail == 2 * n
+        codes = np.frombuffer(raw[4:-4], dtype="<i2").reshape(6, 8, 10)
+        np.testing.assert_array_equal(codes, ds[handler.SPCD_BAND].values)
+
 
 class TestSuppressCheckerboard:
     """DUET alternates loading between neighbouring > 1 m cells (#754)."""

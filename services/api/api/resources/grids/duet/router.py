@@ -26,6 +26,7 @@ from api.dependencies import VerifiedDomain
 from api.quota import QUOTA_429_RESPONSE, enforce_create_quotas, register_dispatch
 from api.resources.grids.duet.examples import CREATE_DUET_OPENAPI_EXAMPLES
 from api.resources.grids.duet.schema import (
+    DUET_MAX_CELL_SIZE,
     DUET_MAX_HORIZONTAL_CELLS,
     CreateDuetRequest,
     DuetSource,
@@ -43,20 +44,34 @@ COLLECTION = GRIDS_COLLECTION
 
 
 def validate_source_size(grid_data: dict, grid_id: str) -> None:
-    """Reject a source grid with more horizontal cells than DUET can run.
+    """Reject a source grid with larger or more horizontal cells than DUET can run.
 
-    The cell count (height × width) is read from the georeference. The error
-    also gives the grid's area and the largest area allowed at its cell size,
-    since that is what a user changes to fit.
+    The cell size and count (height × width) are read from the georeference.
+    The count error also gives the grid's area and the largest area allowed at
+    its cell size, since that is what a user changes to fit.
 
     Raises:
-        HTTPException(422): If the grid has more than 600,000 horizontal cells.
+        HTTPException(422): If the grid's horizontal cells are larger than 2 m,
+            or it has more than 600,000 of them.
     """
     georeference = grid_data["georeference"]
+    a, b, _, d, e, _ = georeference["transform"]
+    # The tolerance lets a 2 m transform with float error through.
+    cell_size = max(abs(a), abs(e))
+    if cell_size > DUET_MAX_CELL_SIZE + 1e-6:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Grid {grid_id} has {cell_size:g} m horizontal cells, but DUET "
+                f"grids are limited to {DUET_MAX_CELL_SIZE:g} m cells. Voxelize a "
+                f"tree grid at a horizontal resolution of "
+                f"{DUET_MAX_CELL_SIZE:g} m or finer, and run DUET on that."
+            ),
+        )
+
     _, height, width = georeference["shape"]
     cells = height * width
     if cells > DUET_MAX_HORIZONTAL_CELLS:
-        a, b, _, d, e, _ = georeference["transform"]
         cell_area = abs(a * e - b * d)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -97,6 +112,9 @@ async def create_duet_grid(
     grows grass as a function of shade and litter cover — so litter accumulates
     under and downwind of crowns, and grass fills the gaps between them.
 
+    DUET is developed by Los Alamos National Laboratory (LANL). Its source code
+    is at [lanl/Trees](https://github.com/lanl/Trees).
+
     ## What DUET does and does not give you
 
     DUET supplies the **spatial pattern** of surface fuels, keyed to real canopy
@@ -110,6 +128,7 @@ async def create_duet_grid(
     - **source_grid_id**: (required) A completed 3D tree grid carrying the
       `bulk_density.foliage.live`, `spcd`, and `fuel_moisture.live` bands,
       with at most 600,000 horizontal cells (2.4 km² at 2 m, 0.6 km² at 1 m).
+      Its horizontal cells must be 2 m or smaller.
       Create one with `POST /grids/voxelize/inventory/tree`, requesting those
       three bands — `spcd` in particular is not voxelized by default.
     - **years_since_burn**: (required) Years of litter accumulation to simulate,

@@ -11,7 +11,7 @@ ship — binary, libgfortran5, amd64, the real memory and timeout — and testin
 the developer's laptop. CI sets ``DEPLOYMENT_ENV`` to the deploy environment, so
 CI is always ``deployed``.
 
-Two runner fixtures, one per handler:
+Three runner fixtures, one per handler:
 
 - ``treevox_runner`` — stages a tree inventory parquet (either copied from a
   static fixture in GCS or uploaded from a caller-supplied DataFrame), creates
@@ -19,6 +19,8 @@ Two runner fixtures, one per handler:
   cleans up on teardown.
 - ``duet_runner`` — takes a completed 3D tree grid from ``treevox_runner`` and
   runs DUET against it, returning the 2D surface grid.
+- ``lfmc_runner`` — takes a completed 3D tree grid from ``treevox_runner`` and
+  writes its live fuel moisture as a new 3D grid.
 
 Real integration tests should use ``static_inventory="static-test-blue-mtn-..."``
 to point at fixture data produced by ``services/api/tests/e2e``. The ``trees=``
@@ -509,6 +511,120 @@ def duet_runner():
             delete_document(GRIDS_COLLECTION, grid_id)
         except Exception:
             pass
+
+
+@pytest.fixture
+def lfmc_runner():
+    """Compute the live fuel moisture of a completed 3D tree grid.
+
+    ``trees`` is uploaded as the source inventory of ``inventory_column``;
+    ``source_inventory_id`` names an inventory that exists.
+
+    Usage::
+
+        def test_lfmc(treevox_runner, lfmc_runner):
+            canopy = treevox_runner(
+                static_inventory="static-test-blue-mtn-pim-inventory",
+                bands=["bulk_density.foliage.live"],
+            )
+            result = lfmc_runner(canopy, {"method": "uniform", "value": 90})
+    """
+    grid_ids: list[str] = []
+    inventory_ids: list[str] = []
+    datasets: list[xr.Dataset] = []
+
+    def _run(
+        canopy: TreevoxResult,
+        lfmc: dict,
+        trees: pd.DataFrame | None = None,
+        source_inventory_id: str | None = None,
+        expect_failed: bool = False,
+        timeout: int = 600,
+    ) -> TreevoxResult:
+        source = {
+            "operation": "lfmc",
+            "input": "grid",
+            "entity": "canopy",
+            "source_canopy_grid_id": canopy.grid_id,
+            "source_canopy_grid_checksum": uuid4().hex,
+            "date": "2026-08-28",
+            "lfmc": lfmc,
+        }
+        if trees is not None:
+            source_inventory_id = f"test-{uuid4().hex}"
+            _upload_parquet(trees, f"gs://{INVENTORIES_BUCKET}/{source_inventory_id}")
+            inventory_ids.append(source_inventory_id)
+        if source_inventory_id is not None:
+            source["source_inventory_id"] = source_inventory_id
+            source["source_inventory_checksum"] = uuid4().hex
+
+        grid_id = f"test-{uuid4().hex}"
+        grid_data = {
+            "id": grid_id,
+            "domain_id": canopy.grid["domain_id"],
+            "name": "",
+            "description": "",
+            "status": "pending",
+            "created_on": datetime.now(),
+            "modified_on": datetime.now(),
+            "source": source,
+            "bands": [
+                {
+                    "key": "fuel_moisture.live",
+                    "type": "continuous",
+                    "unit": "%",
+                    "index": 0,
+                }
+            ],
+            "modifications": [],
+            "georeference": None,
+            "chunks": None,
+            "tags": [],
+        }
+        set_document(GRIDS_COLLECTION, grid_id, grid_data)
+        grid_ids.append(grid_id)
+
+        _run_treevox(grid_id)
+
+        if DEPLOYMENT_ENV != "local":
+            grid = _poll_for_completion(grid_id, timeout=timeout)
+        else:
+            _, snapshot = get_document(GRIDS_COLLECTION, grid_id)
+            grid = snapshot.to_dict()
+
+        if expect_failed:
+            assert grid["status"] == "failed", (
+                f"Expected failed, got {grid['status']}: {grid.get('error')}"
+            )
+            return TreevoxResult(ds=xr.Dataset(), grid_id=grid_id, grid=grid)
+
+        assert grid["status"] == "completed", (
+            f"Expected completed, got {grid['status']}: {grid.get('error')}"
+        )
+        ds = xr.open_zarr(
+            f"gs://{GRIDS_BUCKET}/{grid_id}", consolidated=True, decode_coords="all"
+        )
+        datasets.append(ds)
+        return TreevoxResult(ds=ds, grid_id=grid_id, grid=grid)
+
+    yield _run
+
+    for ds in datasets:
+        ds.close()
+
+    for grid_id in grid_ids:
+        gcs_path = f"gs://{GRIDS_BUCKET}/{grid_id}"
+        if exists(gcs_path):
+            delete_directory(gcs_path)
+        try:
+            delete_document(GRIDS_COLLECTION, grid_id)
+        except Exception:
+            pass
+
+    for inventory_id in inventory_ids:
+        gcs_path = f"gs://{INVENTORIES_BUCKET}/{inventory_id}"
+        if exists(gcs_path):
+            delete_directory(gcs_path)
 
 
 @pytest.fixture(autouse=True, scope="session")

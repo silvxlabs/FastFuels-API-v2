@@ -65,6 +65,8 @@ class TestCanBeNode:
             "features/building/geojson",
             "features/disturbance/geojson",
             "features/layerset/geojson",
+            # Workflows themselves
+            "workflows",
         }
 
 

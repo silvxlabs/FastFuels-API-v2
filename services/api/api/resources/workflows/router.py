@@ -1,0 +1,456 @@
+"""
+api/v2/resources/workflows/router.py
+
+Router for the Workflow resource. These endpoints only save: nothing here starts
+a job.
+"""
+
+import asyncio
+import uuid
+from collections import Counter
+from datetime import UTC, datetime
+from typing import Annotated
+
+from fastapi import APIRouter, Body, HTTPException, Query, Request, status
+
+from api.db.documents import (
+    get_document_async,
+    list_documents_async,
+    update_document_async,
+)
+from api.dependencies import VerifiedDomain
+from api.quota import QUOTA_429_RESPONSE, enforce_create_quotas
+from api.resources.workflows.examples import CREATE_WORKFLOW_OPENAPI_EXAMPLES
+from api.resources.workflows.schema import (
+    CreateWorkflowRequest,
+    ListWorkflowsResponse,
+    UpdateWorkflowRequest,
+    Workflow,
+    WorkflowNodeCounts,
+    WorkflowNodeStatus,
+    WorkflowSortField,
+    WorkflowStatus,
+    WorkflowSummary,
+)
+from api.resources.workflows.storage import (
+    create_workflow_documents,
+    delete_workflow_documents,
+    read_nodes,
+)
+from api.resources.workflows.validate import (
+    check_loops,
+    check_node,
+    node_label,
+    resolve_labels,
+)
+from api.schema import SortOrder
+from lib.config import WORKFLOWS_COLLECTION
+
+router = APIRouter()
+wildcard_router = APIRouter()
+
+
+def _new_node(node: dict, now: datetime) -> dict:
+    """A checked node of a request, with the fields that the server fills."""
+    return {
+        **node,
+        "status": WorkflowNodeStatus.waiting,
+        "progress": None,
+        "error": None,
+        "resource_id": None,
+        "resource_type": None,
+        "created_on": now,
+        "modified_on": now,
+    }
+
+
+def _count_nodes(nodes: list[dict]) -> WorkflowNodeCounts:
+    return WorkflowNodeCounts(**Counter(node["status"] for node in nodes))
+
+
+async def _list_workflows(
+    owner_id: str,
+    page: int,
+    size: int,
+    sort_by: WorkflowSortField | None,
+    sort_order: SortOrder | None,
+    filters: dict | None = None,
+) -> ListWorkflowsResponse:
+    documents, total_count = await list_documents_async(
+        collection=WORKFLOWS_COLLECTION,
+        owner_id=owner_id,
+        page=page,
+        size=size,
+        sort_by=sort_by.value if sort_by else None,
+        sort_order=sort_order.value if sort_order else None,
+        filters=filters,
+    )
+    nodes = await asyncio.gather(
+        *(read_nodes(doc.reference, fields=["status"]) for doc in documents)
+    )
+    return ListWorkflowsResponse(
+        workflows=[
+            WorkflowSummary(**doc.to_dict(), node_counts=_count_nodes(doc_nodes))
+            for doc, doc_nodes in zip(documents, nodes)
+        ],
+        current_page=page,
+        page_size=size,
+        total_items=total_count,
+    )
+
+
+@wildcard_router.get(
+    "",
+    response_model=ListWorkflowsResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List workflows across all domains (preview)",
+)
+async def list_workflows_cross_domain(
+    request: Request,
+    page: int = Query(
+        0,
+        ge=0,
+        description="The page number to retrieve (zero-indexed).",
+    ),
+    size: int = Query(
+        100,
+        ge=1,
+        le=100,
+        description="The number of workflows to retrieve per page.",
+    ),
+    sort_by: WorkflowSortField | None = Query(
+        None,
+        description="The field to sort results by.",
+    ),
+    sort_order: SortOrder | None = Query(
+        None,
+        description="The order to sort results (ascending or descending).",
+    ),
+) -> ListWorkflowsResponse:
+    """
+    # List Workflows Endpoint
+
+    Retrieves a paginated list of your workflows in all domains.
+
+    ## Query Parameters
+
+    - **page**: (integer, optional) Page number (zero-indexed). Default: 0.
+    - **size**: (integer, optional) Items per page (1-100). Default: 100.
+    - **sort_by**: (string, optional) Field to sort by: `created_on`, `modified_on`, `name`.
+    - **sort_order**: (string, optional) Sort direction: `ascending`, `descending`.
+
+    ## Response
+
+    Each workflow has the number of its nodes with each status, in
+    `node_counts`, but not the nodes. To get the nodes, get the workflow by ID.
+    """
+    return await _list_workflows(request.state.id, page, size, sort_by, sort_order)
+
+
+@router.get(
+    "",
+    response_model=ListWorkflowsResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List all workflows (preview)",
+)
+async def list_workflows(
+    request: Request,
+    domain: VerifiedDomain,
+    page: int = Query(
+        0,
+        ge=0,
+        description="The page number to retrieve (zero-indexed).",
+    ),
+    size: int = Query(
+        100,
+        ge=1,
+        le=100,
+        description="The number of workflows to retrieve per page.",
+    ),
+    sort_by: WorkflowSortField | None = Query(
+        None,
+        description="The field to sort results by.",
+    ),
+    sort_order: SortOrder | None = Query(
+        None,
+        description="The order to sort results (ascending or descending).",
+    ),
+) -> ListWorkflowsResponse:
+    """
+    # List Workflows Endpoint
+
+    Retrieves a paginated list of the workflows in a domain.
+
+    ## Path Parameters
+
+    - **domain_id**: (string) The domain to list workflows for.
+
+    ## Query Parameters
+
+    - **page**: (integer, optional) Page number (zero-indexed). Default: 0.
+    - **size**: (integer, optional) Items per page (1-100). Default: 100.
+    - **sort_by**: (string, optional) Field to sort by: `created_on`, `modified_on`, `name`.
+    - **sort_order**: (string, optional) Sort direction: `ascending`, `descending`.
+
+    ## Response
+
+    Each workflow has the number of its nodes with each status, in
+    `node_counts`, but not the nodes. To get the nodes, get the workflow by ID.
+    """
+    return await _list_workflows(
+        request.state.id,
+        page,
+        size,
+        sort_by,
+        sort_order,
+        filters={"domain_id": domain["id"]},
+    )
+
+
+@router.post(
+    "",
+    response_model=Workflow,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a workflow (preview)",
+    responses=QUOTA_429_RESPONSE,
+)
+async def create_workflow(
+    request: Request,
+    domain: VerifiedDomain,
+    body: Annotated[
+        CreateWorkflowRequest,
+        Body(openapi_examples=CREATE_WORKFLOW_OPENAPI_EXAMPLES),
+    ],
+) -> Workflow:
+    """
+    # Create Workflow Endpoint
+
+    Saves a set of connected API calls for a domain. **This endpoint is a
+    preview and can change.** Creating a workflow does not start any work.
+
+    ## What is a Workflow?
+
+    A workflow holds **nodes**. Each node is one API call that makes one
+    resource: a grid, an inventory, a feature, a point cloud or an export. A
+    node can need the results of earlier nodes. Each such need is an **edge**,
+    which names the earlier node and the field that the ID of its result fills.
+
+    ## Path Parameters
+
+    - **domain_id**: (string) The domain that the workflow is for.
+
+    ## Request Body
+
+    - **name**, **description**, **tags**: (optional) Your own labels.
+    - **keep_old_results**: (boolean, optional) Whether to keep the old result
+      of a node when a new one replaces it. Default: false.
+    - **nodes**: (array, optional) The nodes, 50 at most. Each node has:
+      - **temp_id**: (string) A label that other nodes in this request use to
+        refer to this node. It is not saved.
+      - **name**: (string) The name of the node.
+      - **group**: (string, required) `features`, `fuel.surface`,
+        `fuel.canopy`, `fuel_moisture`, `topography` or `output`.
+      - **path**: (string, required) The path of the call, with the ID of this
+        domain.
+      - **body**: (object) The request body of the call, without the fields
+        that edges fill.
+      - **auto**: (boolean) False makes the node wait for you. Default: true.
+      - **edges**: (array) The earlier nodes that this node needs.
+
+    ## Edges
+
+    An edge has a `source_node_id`, which holds the `temp_id` of the earlier
+    node, and a `field`, which can be:
+
+    - A field of the body: `source_chm_grid_id`.
+    - A nested field, with list positions that count from 0:
+      `modifications.0.conditions.0.feature_id`.
+    - A name in braces in the path. For the path
+      `/v2/domains/{your domain ID}/inventories/{inventory_id}/exports/csv`,
+      the field is `inventory_id`.
+
+    To use a resource that already exists, put its ID in the body or the path,
+    with no edge.
+
+    ## Which Calls Can Be Nodes
+
+    Any `POST` that makes one new resource in this domain. File uploads,
+    GeoJSON uploads, creating a domain, and calls that change an existing
+    resource (such as modifications) cannot be nodes. Upload files first, and
+    use the ID of the uploaded resource.
+
+    ## Response
+
+    Returns the workflow with status `draft`. Every node has a real `id` and
+    the status `waiting`. The nodes are in the order of the request, so you can
+    match them with your labels.
+
+    ## Error Responses
+
+    - **403 Forbidden**: Guest accounts cannot create workflows.
+    - **404 Not Found**: The domain does not exist or you do not have access.
+    - **422 Unprocessable Entity**: The message names the node with the
+      problem. For example, a path points to another domain, an edge names a
+      node that does not exist, two edges fill one field, or the nodes form a
+      loop. The bodies are not checked against their endpoints, so you can save
+      an incomplete workflow.
+    """
+    if request.state.is_guest:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Guest accounts cannot create workflows. Create an account to "
+                "save a workflow."
+            ),
+        )
+    await enforce_create_quotas(WORKFLOWS_COLLECTION, request, dispatch=False)
+
+    data = body.model_dump()
+    nodes = resolve_labels(data.pop("nodes"))
+    labels = [node_label(node, position) for position, node in enumerate(nodes)]
+    for label, node in zip(labels, nodes):
+        check_node(label, node, domain["id"], request.app.routes)
+    check_loops(nodes, labels)
+
+    now = datetime.now(UTC)
+    nodes = [_new_node(node, now) for node in nodes]
+    workflow = {
+        **data,
+        "id": uuid.uuid4().hex,
+        "domain_id": domain["id"],
+        "owner_id": request.state.id,
+        "status": WorkflowStatus.draft,
+        "created_on": now,
+        "modified_on": now,
+    }
+    await create_workflow_documents(workflow, nodes)
+
+    return Workflow(**workflow, node_counts=_count_nodes(nodes), nodes=nodes)
+
+
+@router.get(
+    "/{workflow_id}",
+    response_model=Workflow,
+    status_code=status.HTTP_200_OK,
+    summary="Get a workflow by ID (preview)",
+)
+async def get_workflow(
+    request: Request,
+    domain: VerifiedDomain,
+    workflow_id: str,
+) -> Workflow:
+    """
+    # Get Workflow Endpoint
+
+    Retrieves a workflow with all its nodes.
+
+    ## Path Parameters
+
+    - **domain_id**: (string) The domain the workflow belongs to.
+    - **workflow_id**: (string) The unique identifier of the workflow.
+
+    ## Error Responses
+
+    - **404 Not Found**: The workflow does not exist or you do not have access.
+    """
+    ref, snapshot = await get_document_async(
+        WORKFLOWS_COLLECTION,
+        workflow_id,
+        owner_id=request.state.id,
+        domain_id=domain["id"],
+    )
+    nodes = await read_nodes(ref)
+    return Workflow(**snapshot.to_dict(), node_counts=_count_nodes(nodes), nodes=nodes)
+
+
+@router.patch(
+    "/{workflow_id}",
+    response_model=Workflow,
+    status_code=status.HTTP_200_OK,
+    summary="Update a workflow (preview)",
+)
+async def update_workflow(
+    request: Request,
+    domain: VerifiedDomain,
+    workflow_id: str,
+    body: UpdateWorkflowRequest,
+) -> Workflow:
+    """
+    # Update Workflow Endpoint
+
+    Changes the name, the description, the tags or the settings of a workflow.
+    Only the fields that you send change. The nodes stay as they are.
+
+    ## Path Parameters
+
+    - **domain_id**: (string) The domain the workflow belongs to.
+    - **workflow_id**: (string) The unique identifier of the workflow.
+
+    ## Request Body
+
+    All fields are optional:
+
+    - **name**: (string) New name for the workflow.
+    - **description**: (string) New description.
+    - **tags**: (array of strings) New tags (replaces existing).
+    - **keep_old_results**: (boolean) Whether to keep the old result of a node
+      when a new one replaces it.
+
+    ## Response
+
+    Returns the workflow with all its nodes.
+
+    ## Error Responses
+
+    - **404 Not Found**: The workflow does not exist or you do not have access.
+    """
+    ref, snapshot = await get_document_async(
+        WORKFLOWS_COLLECTION,
+        workflow_id,
+        owner_id=request.state.id,
+        domain_id=domain["id"],
+    )
+    update_data = body.model_dump(exclude_none=True)
+    update_data["modified_on"] = datetime.now(UTC)
+    await update_document_async(
+        collection=WORKFLOWS_COLLECTION,
+        document_id=workflow_id,
+        data=update_data,
+    )
+    workflow = {**snapshot.to_dict(), **update_data}
+    nodes = await read_nodes(ref)
+    return Workflow(**workflow, node_counts=_count_nodes(nodes), nodes=nodes)
+
+
+@router.delete(
+    "/{workflow_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a workflow (preview)",
+)
+async def delete_workflow(
+    request: Request,
+    domain: VerifiedDomain,
+    workflow_id: str,
+):
+    """
+    # Delete Workflow Endpoint
+
+    Permanently deletes a workflow and its nodes. The resources that the nodes
+    made are kept: delete them separately.
+
+    ## Path Parameters
+
+    - **domain_id**: (string) The domain the workflow belongs to.
+    - **workflow_id**: (string) The unique identifier of the workflow.
+
+    ## Error Responses
+
+    - **404 Not Found**: The workflow does not exist or you do not have access.
+    """
+    ref, _ = await get_document_async(
+        WORKFLOWS_COLLECTION,
+        workflow_id,
+        owner_id=request.state.id,
+        domain_id=domain["id"],
+    )
+    await delete_workflow_documents(ref)

@@ -272,7 +272,12 @@ class Workflow(WorkflowSummary):
     """A saved set of connected API calls for one domain."""
 
     nodes: list[WorkflowNode] = Field(
-        ..., description="Every node of the workflow. Their order has no meaning."
+        ...,
+        description=(
+            "Every node of the workflow. The response to a create request has "
+            "them in the order of that request. Elsewhere their order has no "
+            "meaning."
+        ),
     )
 
 

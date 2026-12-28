@@ -325,6 +325,13 @@ The plan uses the recommended answers unless the maintainer changes them.
 1. **If #867 is not merged when the endpoint is ready, what gives?** Recommended: ship the label with the endpoint and do not wait. It changes one line, far from where `alignment` goes, so the #867 branch has at most a small text conflict. The other choice is to hold pull request B.
 2. **Is it right that an edit of `live_fuel_moisture` accepts only `replace` with a value above 0?** Recommended: yes. It guarantees the "above 0" rule, and more modifiers can be added later without a break. If you want `multiply` and the others now, slices 3 and 4 need a rule for results of 0 or less.
 
+## 7. Notes from the worker build, for the API pull request
+
+- A "not equal" condition matches every tree with no value. So "remove where `live_fuel_moisture` is not 90" removes all trees of an inventory that has no such column. Other columns treat empty values the same way. State this in the API docs of the condition.
+- A condition alone also adds the column, all empty. The column check then passes, and `inventory_column` gives 100% everywhere.
+- Standgen does not enforce "above 0". The API must allow only `replace` with a value above 0.
+- The job needs `chunks.shape` and a 3D `georeference` in the canopy grid's document.
+
 ### Critical Files for Implementation
 - `services/treevox/treevox/handlers/leaflux.py` (pattern for the new `lfmc.py` beside it)
 - `services/api/api/resources/grids/solar/irradiance/leaflux/router.py` (pattern for the new endpoint)

@@ -612,7 +612,7 @@ async def validate_target_grid_alignment(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 f"The alignment target grid {alignment.grid_id} is in "
-                f"{grid_crs}, but this domain's point clouds are stored in "
+                f"{grid_crs}, but this domain is in "
                 f"{domain_crs}. Align to a grid in this domain's CRS, or use "
                 f"alignment.target 'domain'."
             ),

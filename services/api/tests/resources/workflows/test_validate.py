@@ -13,6 +13,7 @@ from api.resources.workflows.validate import (
     check_loops,
     check_node,
     check_path,
+    check_sources,
     node_label,
     resolve_labels,
 )
@@ -67,6 +68,7 @@ class TestCanBeNode:
             "features/layerset/geojson",
             # Workflows themselves
             "workflows",
+            "workflows/{workflow_id}/nodes",
         }
 
 
@@ -304,6 +306,17 @@ class TestCheckLoops:
         assert "loop" in detail
         for name in names:
             assert name in detail
+
+
+class TestCheckSources:
+    def test_accepts_edges_to_saved_nodes(self):
+        check_sources(NODE, [edge("f", "a"), edge("g", "b")], {"a", "b", "c"})
+        check_sources(NODE, [], set())
+
+    def test_rejects_an_edge_to_a_missing_node(self):
+        detail = rejected(check_sources, NODE, [edge("f", "a"), edge("g", "x")], {"a"})
+        assert detail.startswith(NODE)
+        assert "'x'" in detail
 
 
 class TestResolveLabels:

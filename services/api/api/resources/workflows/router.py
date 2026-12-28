@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, status
+from google.cloud.firestore import AsyncTransaction
 
 from api.db.documents import (
     get_document_async,
@@ -20,12 +21,19 @@ from api.db.documents import (
 )
 from api.dependencies import VerifiedDomain
 from api.quota import QUOTA_429_RESPONSE, enforce_create_quotas
-from api.resources.workflows.examples import CREATE_WORKFLOW_OPENAPI_EXAMPLES
+from api.resources.workflows.examples import (
+    CREATE_WORKFLOW_NODE_OPENAPI_EXAMPLES,
+    CREATE_WORKFLOW_OPENAPI_EXAMPLES,
+)
 from api.resources.workflows.schema import (
+    MAX_NODES,
+    CreateWorkflowNodeRequest,
     CreateWorkflowRequest,
     ListWorkflowsResponse,
+    UpdateWorkflowNodeRequest,
     UpdateWorkflowRequest,
     Workflow,
+    WorkflowNode,
     WorkflowNodeCounts,
     WorkflowNodeStatus,
     WorkflowSortField,
@@ -33,13 +41,19 @@ from api.resources.workflows.schema import (
     WorkflowSummary,
 )
 from api.resources.workflows.storage import (
+    create_node,
     create_workflow_documents,
+    delete_node,
     delete_workflow_documents,
+    edit_nodes,
+    read_node,
     read_nodes,
+    update_node,
 )
 from api.resources.workflows.validate import (
     check_loops,
     check_node,
+    check_sources,
     node_label,
     resolve_labels,
 )
@@ -454,3 +468,196 @@ async def delete_workflow(
         domain_id=domain["id"],
     )
     await delete_workflow_documents(ref)
+
+
+@router.post(
+    "/{workflow_id}/nodes",
+    response_model=WorkflowNode,
+    status_code=status.HTTP_201_CREATED,
+    summary="Add a node to a workflow (preview)",
+)
+async def create_workflow_node(
+    request: Request,
+    domain: VerifiedDomain,
+    workflow_id: str,
+    body: Annotated[
+        CreateWorkflowNodeRequest,
+        Body(openapi_examples=CREATE_WORKFLOW_NODE_OPENAPI_EXAMPLES),
+    ],
+) -> WorkflowNode:
+    """
+    # Create Workflow Node Endpoint
+
+    Adds one node to a workflow. This only saves the node: it does not start any
+    work, and it does not change the other nodes.
+
+    ## Path Parameters
+
+    - **domain_id**: (string) The domain the workflow belongs to.
+    - **workflow_id**: (string) The unique identifier of the workflow.
+
+    ## Request Body
+
+    The same fields as a node in `POST /v2/domains/{domain_id}/workflows`, with
+    two differences: there is no `temp_id`, and `source_node_id` in an edge is
+    the real `id` of a node in this workflow.
+
+    ## Response
+
+    Returns the new node, with the status `waiting`.
+
+    ## Error Responses
+
+    - **404 Not Found**: The workflow does not exist or you do not have access.
+    - **422 Unprocessable Entity**: The path cannot be a node, an edge names a
+      node that is not in this workflow, an edge does not fit the body, or the
+      workflow already has 50 nodes.
+    """
+    ref, _ = await get_document_async(
+        WORKFLOWS_COLLECTION,
+        workflow_id,
+        owner_id=request.state.id,
+        domain_id=domain["id"],
+    )
+    sent = {"id": uuid.uuid4().hex, **body.model_dump()}
+    # The caller does not know the new ID, so an error cannot use it as a name.
+    label = node_label(sent, position=0)
+    check_node(label, sent, domain["id"], request.app.routes)
+
+    async def add(transaction: AsyncTransaction, now: datetime) -> dict:
+        saved = await read_nodes(ref, ["id"], transaction)
+        if len(saved) >= MAX_NODES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"A workflow can have {MAX_NODES} nodes at most.",
+            )
+        # Nothing can need the new node yet, so it cannot make a loop.
+        check_sources(label, sent["edges"], {node["id"] for node in saved})
+        node = _new_node(sent, now)
+        create_node(ref, node, transaction)
+        return node
+
+    return WorkflowNode(**await edit_nodes(ref, add))
+
+
+@router.patch(
+    "/{workflow_id}/nodes/{node_id}",
+    response_model=WorkflowNode,
+    status_code=status.HTTP_200_OK,
+    summary="Change a node of a workflow (preview)",
+)
+async def update_workflow_node(
+    request: Request,
+    domain: VerifiedDomain,
+    workflow_id: str,
+    node_id: str,
+    body: UpdateWorkflowNodeRequest,
+) -> WorkflowNode:
+    """
+    # Update Workflow Node Endpoint
+
+    Changes one node of a workflow. This only saves the change: it does not
+    start any work. The other nodes stay as they are.
+
+    ## Path Parameters
+
+    - **domain_id**: (string) The domain the workflow belongs to.
+    - **workflow_id**: (string) The unique identifier of the workflow.
+    - **node_id**: (string) The unique identifier of the node.
+
+    ## Request Body
+
+    All fields are optional, and only the fields that you send change:
+
+    - **name**, **group**, **path**, **auto**: The new value.
+    - **body**: The new body. It replaces the whole body.
+    - **edges**: The new edges. They replace all the edges of the node.
+
+    If you change the order of a list in the body, send the edges that point
+    into that list in the same request.
+
+    To change many nodes, send the requests one after another. Requests for the
+    same workflow that arrive together wait for each other.
+
+    ## Response
+
+    Returns the changed node.
+
+    ## Error Responses
+
+    - **404 Not Found**: The workflow or the node does not exist, or you do not
+      have access.
+    - **422 Unprocessable Entity**: The path cannot be a node, an edge names a
+      node that is not in this workflow, an edge does not fit the body, or the
+      nodes would form a loop.
+    """
+    ref, _ = await get_document_async(
+        WORKFLOWS_COLLECTION,
+        workflow_id,
+        owner_id=request.state.id,
+        domain_id=domain["id"],
+    )
+    update_data = body.model_dump(exclude_none=True)
+
+    async def change(transaction: AsyncTransaction, now: datetime) -> dict:
+        node = {**await read_node(ref, node_id, transaction), **update_data}
+        label = node_label(node)
+        if update_data.keys() & {"path", "body", "edges"}:
+            check_node(label, node, domain["id"], request.app.routes)
+        # Only new edges are checked against the other nodes: a node with an
+        # edge to a removed node can still get a new name.
+        if "edges" in update_data:
+            saved = await read_nodes(ref, ["id", "name", "edges"], transaction)
+            nodes = [node if other["id"] == node_id else other for other in saved]
+            check_sources(label, node["edges"], {other["id"] for other in nodes})
+            check_loops(nodes, [node_label(other) for other in nodes])
+        changes = {**update_data, "modified_on": now}
+        update_node(ref, node_id, changes, transaction)
+        return {**node, **changes}
+
+    return WorkflowNode(**await edit_nodes(ref, change))
+
+
+@router.delete(
+    "/{workflow_id}/nodes/{node_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Remove a node from a workflow (preview)",
+)
+async def delete_workflow_node(
+    request: Request,
+    domain: VerifiedDomain,
+    workflow_id: str,
+    node_id: str,
+):
+    """
+    # Delete Workflow Node Endpoint
+
+    Removes one node from a workflow. The resource that the node made is kept:
+    delete it separately.
+
+    You can remove a node that other nodes need. Those nodes keep their edges to
+    the removed node until you change them.
+
+    ## Path Parameters
+
+    - **domain_id**: (string) The domain the workflow belongs to.
+    - **workflow_id**: (string) The unique identifier of the workflow.
+    - **node_id**: (string) The unique identifier of the node.
+
+    ## Error Responses
+
+    - **404 Not Found**: The workflow or the node does not exist, or you do not
+      have access.
+    """
+    ref, _ = await get_document_async(
+        WORKFLOWS_COLLECTION,
+        workflow_id,
+        owner_id=request.state.id,
+        domain_id=domain["id"],
+    )
+
+    async def remove(transaction: AsyncTransaction, now: datetime) -> None:
+        await read_node(ref, node_id, transaction)
+        delete_node(ref, node_id, transaction)
+
+    await edit_nodes(ref, remove)

@@ -234,6 +234,16 @@ def check_node(
     check_edge_fields(node, braces, data["body"], data["edges"])
 
 
+def check_sources(node: str, edges: list[dict], node_ids: Collection[str]) -> None:
+    """Check that each edge names a node of the workflow."""
+    for edge in edges:
+        if edge["source_node_id"] not in node_ids:
+            _reject(
+                f"{node}: an edge names the node {edge['source_node_id']!r}, which "
+                "is not in this workflow."
+            )
+
+
 def check_loops(nodes: list[dict], labels: list[str]) -> None:
     """Check that no node needs its own result, directly or through others.
 

@@ -18,7 +18,21 @@ EXAMPLE_MINIMAL = {
 EXAMPLE_BASIC = {
     "source_inventory_id": "PLACEHOLDER_INVENTORY_ID",
     "resolution": {"horizontal": 2.0, "vertical": 1.0},
+    "alignment": {"target": "domain"},
     "bands": ["bulk_density.foliage.live"],
+}
+
+# Line voxels up with an existing grid, at the default voxel size.
+EXAMPLE_ALIGNED_TO_GRID = {
+    "source_inventory_id": "PLACEHOLDER_INVENTORY_ID",
+    "alignment": {"target": "grid", "grid_id": "PLACEHOLDER_GRID_ID"},
+}
+
+# Match a 1 m grid cell for cell.
+EXAMPLE_MATCHING_GRID_CELLS = {
+    "source_inventory_id": "PLACEHOLDER_INVENTORY_ID",
+    "resolution": {"horizontal": 1.0, "vertical": 1.0},
+    "alignment": {"target": "grid", "grid_id": "PLACEHOLDER_GRID_ID"},
 }
 
 # Explicit foliage-compatible bands list.
@@ -187,9 +201,10 @@ CREATE_TREE_INVENTORY_OPENAPI_EXAMPLES = {
         "description": (
             "Voxelizes a tree inventory with all defaults. The request only "
             "needs the source inventory ID. Produces a single "
-            "`bulk_density.foliage.live` band (kg/m**3) at 2 m × 2 m × 1 m voxel"
-            "resolution using the Purves crown profile and NSVB biomass "
-            "models. Use this when you only need foliage mass per voxel."
+            "`bulk_density.foliage.live` band (kg/m**3) at 2 m × 2 m × 1 m voxel "
+            "resolution, aligned to the domain, using the Purves crown "
+            "profile and NSVB biomass models. Use this when you only need "
+            "foliage mass per voxel."
         ),
     },
     "basic": {
@@ -197,7 +212,27 @@ CREATE_TREE_INVENTORY_OPENAPI_EXAMPLES = {
         "summary": "Basic request with explicit defaults",
         "description": (
             "Equivalent to the minimum request, but shows the default "
-            "`resolution` and `bands` values explicitly."
+            "`resolution`, `alignment` and `bands` values explicitly."
+        ),
+    },
+    "aligned_to_grid": {
+        "value": EXAMPLE_ALIGNED_TO_GRID,
+        "summary": "Align voxels to an existing grid",
+        "description": (
+            "Uses an existing grid's origin and extent, so the voxels line up "
+            "with it. The grid's cell size is not copied: voxels stay at the "
+            "default 2 m × 2 m × 1 m. Omit `alignment` to align to the domain."
+        ),
+    },
+    "matching_grid_cells": {
+        "value": EXAMPLE_MATCHING_GRID_CELLS,
+        "summary": "Match an existing grid cell for cell",
+        "description": (
+            "Aligns to an existing 1 m grid, such as a canopy height model, "
+            "and sets `resolution.horizontal` to the same cell size. Each "
+            "column of voxels then sits exactly on one cell of that grid. "
+            "Alignment is horizontal only; `resolution.vertical` sets the "
+            "vertical cell size."
         ),
     },
     "with_bands": {
@@ -362,6 +397,8 @@ CREATE_TREE_INVENTORY_OPENAPI_EXAMPLES = {
 ALL_TREE_INVENTORY_EXAMPLE_VALUES = [
     ("minimal", EXAMPLE_MINIMAL),
     ("basic", EXAMPLE_BASIC),
+    ("aligned_to_grid", EXAMPLE_ALIGNED_TO_GRID),
+    ("matching_grid_cells", EXAMPLE_MATCHING_GRID_CELLS),
     ("with_bands", EXAMPLE_WITH_BANDS),
     ("with_moisture_model", EXAMPLE_WITH_MOISTURE_MODEL),
     ("with_live_dead_partition", EXAMPLE_WITH_LIVE_DEAD_PARTITION),

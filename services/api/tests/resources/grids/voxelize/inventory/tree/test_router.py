@@ -806,6 +806,7 @@ class TestCreateTreeInventoryGrid:
         domain_for_testing,
         tree_inventory_for_voxelization,
         crown_feature_for_voxelization,
+        chm_grid_for_crowns,
         example_name,
         example_value,
     ):
@@ -819,6 +820,9 @@ class TestCreateTreeInventoryGrid:
                 **crown_source,
                 "feature_id": crown_feature_for_voxelization["id"],
             }
+        alignment = body.get("alignment", {})
+        if alignment.get("grid_id") == "PLACEHOLDER_GRID_ID":
+            body["alignment"] = {**alignment, "grid_id": chm_grid_for_crowns["id"]}
 
         response = client.post(self.route(domain_for_testing["id"]), json=body)
         assert response.status_code == 201, (

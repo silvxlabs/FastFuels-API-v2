@@ -13,7 +13,9 @@ import json
 import logging
 import operator
 
+import dask.dataframe as dd
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import pint
 import pyproj
@@ -57,6 +59,12 @@ CLAMP_RULES = {
     "crown_base_height": (0, None),
 }
 
+LIVE_FUEL_MOISTURE_COLUMN = {
+    "key": "live_fuel_moisture",
+    "type": "continuous",
+    "unit": "%",
+}
+
 
 def convert_value(attribute: str, value, unit: str | None):
     """Convert a value to the attribute's native unit if a unit is specified.
@@ -72,6 +80,31 @@ def convert_value(attribute: str, value, unit: str | None):
 
     converted = Q_(value, unit).to(native).magnitude
     return converted
+
+
+def add_live_fuel_moisture(
+    ddf: dd.DataFrame, columns: list[dict], modifications: list[dict]
+) -> tuple[dd.DataFrame, list[dict]]:
+    """Add the optional ``live_fuel_moisture`` column if a modification names it.
+
+    Call before ``apply_modifications``, which needs the column in every
+    partition. The data and the ``columns`` metadata are checked apart, because
+    an upload stores an empty column that its metadata does not list. Returns
+    both inputs unchanged when no condition or action names the column.
+    """
+    key = LIVE_FUEL_MOISTURE_COLUMN["key"]
+    named = any(
+        rule.get("attribute") == key
+        for mod in modifications
+        for rule in (*mod.get("conditions", []), *mod.get("actions", []))
+    )
+    if not named:
+        return ddf, columns
+    if key not in ddf.columns:
+        ddf = ddf.assign(**{key: np.nan})
+    if all(col["key"] != key for col in columns):
+        columns = [*columns, LIVE_FUEL_MOISTURE_COLUMN]
+    return ddf, columns
 
 
 def apply_modifications(df: pd.DataFrame, modifications: list[dict]) -> pd.DataFrame:

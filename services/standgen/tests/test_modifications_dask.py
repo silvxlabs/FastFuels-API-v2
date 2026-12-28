@@ -15,7 +15,7 @@ import dask.dataframe as dd
 import numpy as np
 import pandas as pd
 import pytest
-from standgen.modifications import apply_modifications
+from standgen.modifications import add_live_fuel_moisture, apply_modifications
 
 
 @pytest.fixture
@@ -543,3 +543,106 @@ class TestDaskEquivalence:
         )
 
         pd.testing.assert_frame_equal(dask_result, pandas_result)
+
+
+class TestAddLiveFuelMoisture:
+    """`live_fuel_moisture` is optional, so a rule can name it before it exists."""
+
+    COLUMNS = [{"key": "dbh", "type": "continuous", "unit": "cm"}]
+    COLUMN = {"key": "live_fuel_moisture", "type": "continuous", "unit": "%"}
+    REPLACE = {
+        "conditions": [{"attribute": "dbh", "operator": "gt", "value": 40.0}],
+        "actions": [
+            {"attribute": "live_fuel_moisture", "modifier": "replace", "value": 90}
+        ],
+    }
+
+    @staticmethod
+    def _remove_where(operator, value):
+        return {
+            "conditions": [
+                {
+                    "attribute": "live_fuel_moisture",
+                    "operator": operator,
+                    "value": value,
+                }
+            ],
+            "actions": [{"modifier": "remove"}],
+        }
+
+    def test_action_sets_matching_trees_and_leaves_the_rest_null(self, sample_ddf):
+        ddf, columns = add_live_fuel_moisture(sample_ddf, self.COLUMNS, [self.REPLACE])
+        result = ddf.map_partitions(apply_modifications, [self.REPLACE]).compute()
+
+        assert columns == [*self.COLUMNS, self.COLUMN]
+        assert self.COLUMNS == [{"key": "dbh", "type": "continuous", "unit": "cm"}]
+        assert result["live_fuel_moisture"].dtype == np.float64
+        matched = result["dbh"] > 40.0
+        assert 0 < matched.sum() < len(result)
+        assert (result.loc[matched, "live_fuel_moisture"] == 90).all()
+        assert result.loc[~matched, "live_fuel_moisture"].isna().all()
+
+    def test_empty_partition_has_the_same_columns(self, sample_ddf):
+        """`apply_modifications` returns an empty partition as it is, so the
+        column must be there before."""
+        only_first = sample_ddf.map_partitions(lambda df: df[df.index < 20])
+        ddf, _ = add_live_fuel_moisture(only_first, self.COLUMNS, [self.REPLACE])
+
+        parts = [
+            apply_modifications(ddf.get_partition(i).compute(), [self.REPLACE])
+            for i in range(ddf.npartitions)
+        ]
+        assert [len(p) for p in parts] == [20, 0, 0, 0, 0]
+        for part in parts:
+            assert list(part.columns) == [*sample_ddf.columns, "live_fuel_moisture"]
+            assert part["live_fuel_moisture"].dtype == np.float64
+
+    @pytest.mark.parametrize(
+        "operator, value", [("lt", 80), ("gt", 80), ("eq", 80), ("eq", [80, 90])]
+    )
+    def test_condition_on_the_missing_column_matches_no_tree(
+        self, sample_ddf, operator, value
+    ):
+        rules = [self._remove_where(operator, value)]
+        ddf, columns = add_live_fuel_moisture(sample_ddf, self.COLUMNS, rules)
+        result = ddf.map_partitions(apply_modifications, rules).compute()
+
+        assert len(result) == len(sample_ddf)
+        assert columns == [*self.COLUMNS, self.COLUMN]
+
+    def test_existing_values_are_kept(self, sample_ddf):
+        ddf = sample_ddf.assign(live_fuel_moisture=120.0)
+        listed = [*self.COLUMNS, self.COLUMN]
+        result, columns = add_live_fuel_moisture(ddf, listed, [self.REPLACE])
+
+        assert result is ddf
+        assert columns is listed
+
+    def test_column_in_the_data_but_not_in_the_list(self, sample_ddf):
+        """An upload pads the data with an empty column that it does not list."""
+        ddf = sample_ddf.assign(live_fuel_moisture=np.nan)
+        result, columns = add_live_fuel_moisture(ddf, self.COLUMNS, [self.REPLACE])
+
+        assert result is ddf
+        assert columns == [*self.COLUMNS, self.COLUMN]
+
+    def test_other_rules_change_nothing(self, sample_ddf):
+        rules = [
+            {
+                "conditions": [
+                    {"attribute": "dbh", "operator": "lt", "value": 5.0},
+                    {"expression": "height / dbh > 5"},
+                    {"source": "geometry", "operator": "within", "geometry": {}},
+                ],
+                "actions": [
+                    {"attribute": "height", "modifier": "multiply", "value": 0.9}
+                ],
+            },
+            {"conditions": [], "actions": [{"modifier": "remove"}]},
+        ]
+        for modifications in (rules, []):
+            ddf, columns = add_live_fuel_moisture(
+                sample_ddf, self.COLUMNS, modifications
+            )
+            assert ddf is sample_ddf
+            assert columns is self.COLUMNS

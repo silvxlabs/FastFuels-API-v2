@@ -101,7 +101,7 @@ Two primitives together ensure crowns near chunk boundaries render correctly:
 1. **Union reads with halo** — each batch reads a region covering all chunks in the batch plus the job's halo (see "Halo" above). Trees placed near a chunk interior boundary render into the halo.
 2. **Masked merge on write** — after workers return, the voxelize handler merges per-chunk buffers into the union by `mask = data != fill_value`. Two chunks touching the same halo cell combine without clobbering.
 
-V2 does **not** pad the outer grid itself (v1's `horizontal_padding_m = 10`). `compute_grid_dimensions` just snaps the domain's total bounds outward to the nearest multiple of `hr`. Domain-edge padding, where needed, is the domain resource's job via `pad_to_resolution` upstream.
+V2 does **not** pad the outer grid itself (v1's `horizontal_padding_m = 10`). `compute_grid_dimensions` starts the grid at the domain's lower-left corner and covers the domain with whole `hr` cells, using the same `lib.alignment` code as 2D grids, unless `source.alignment` targets another grid. Domain-edge padding, where needed, is the domain resource's job via `pad_to_resolution` upstream.
 
 V1's `ChunkedGrid3D`/`Chunk`/`SerializableChunk` classes are not ported — xarray's `to_zarr(region=...)` replaces them with ~50 LOC of `init_store`/`read_union`/`write_union`/`masked_merge`.
 

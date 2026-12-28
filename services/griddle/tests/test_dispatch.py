@@ -1612,7 +1612,7 @@ class TestHandleCanopyPointCloud:
 
     @patch("griddle.dispatch.chm_point_cloud.fetch_point_cloud_chm")
     @patch("griddle.dispatch._load_point_cloud_doc")
-    @patch("griddle.dispatch._load_target_grid_doc")
+    @patch("griddle.dispatch.load_target_grid_doc")
     def test_threads_the_target_grid_document_to_the_handler(
         self, mock_target, mock_load, mock_fetch
     ):

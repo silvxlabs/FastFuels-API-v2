@@ -31,6 +31,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from lib.grids import load_target_grid_doc
 from lib.inventory_io import read_inventory, require_complete_rows
 from treevox import crown_feature, measured_crown, storage, voxelize
 from treevox._worker import run as worker_run
@@ -200,11 +201,13 @@ def _plan_grid_layout(
     df: pd.DataFrame,
     min_top: float | None = None,
     footprints: dict[int, measured_crown.Footprint] | None = None,
+    target_grid_doc: dict | None = None,
 ) -> GridLayout:
     """Compute grid dimensions, chunk sizing, and the chunk processing order.
 
     `min_top` raises the grid to the highest measured crown top (m). The halo
     holds the widest parametric crown and every crown in `footprints`.
+    `target_grid_doc` is the grid that `source.alignment` targets, if any.
     """
     res = grid["source"]["resolution"]
     if isinstance(res, dict):
@@ -213,7 +216,12 @@ def _plan_grid_layout(
         resolution_tuple = tuple(res)
     try:
         dims = voxelize.compute_grid_dimensions(
-            domain_gdf, df, resolution_tuple, min_top=min_top
+            domain_gdf,
+            df,
+            resolution_tuple,
+            min_top=min_top,
+            alignment=grid["source"].get("alignment"),
+            target_grid_doc=target_grid_doc,
         )
     except voxelize.InvalidResolutionError as e:
         raise ProcessingError(
@@ -994,6 +1002,7 @@ def voxelize_inventory(
         extra={"grid_id": grid_id},
     )
 
+    target_grid_doc = load_target_grid_doc(source.get("alignment"))
     df = _load_inventory_dataframe(source, progress, grid["domain_id"])
     logger.info(
         f"Inventory loaded: {len(df)} trees",
@@ -1010,6 +1019,7 @@ def voxelize_inventory(
         df,
         min_top=measured.max_top if measured else None,
         footprints=footprints,
+        target_grid_doc=target_grid_doc,
     )
 
     progress("Initializing zarr store...", 15)

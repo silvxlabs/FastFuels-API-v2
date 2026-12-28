@@ -1,7 +1,7 @@
 """Pure compute for tree-inventory voxelization.
 
-Worker-safe: imports only numpy, pandas, and fastfuels_core. Never imports
-xarray, rioxarray, gcsfs, zarr, or treevox.storage.
+Worker-safe: imports only numpy, pandas, fastfuels_core, and lib.alignment.
+Never imports xarray, rioxarray, gcsfs, zarr, or treevox.storage.
 
 Contains: grid dimension computation, chunk math, tree construction, per-chunk
 biomass cache, and the per-chunk voxelization loop.
@@ -26,6 +26,7 @@ from fastfuels_core.voxelization import (
     sample_occupancy,
 )
 
+from lib.alignment import resolve_alignment_destination
 from treevox.measured_crown import (
     CROWN_GEOMETRY_REASONS,
     Footprint,
@@ -146,12 +147,14 @@ def compute_grid_dimensions(
     df: pd.DataFrame,
     resolution: tuple[float, float, float],
     min_top: float | None = None,
+    alignment: dict | None = None,
+    target_grid_doc: dict | None = None,
 ) -> dict:
     """Compute grid dimensions from a domain GeoDataFrame, tree DataFrame, and resolution.
 
-    Snaps domain bounds outward to the nearest multiple of the horizontal
-    resolution so cell boundaries align cleanly. No extra padding is added —
-    the domain resource already handles spatial padding via pad_to_resolution.
+    `alignment` sets the horizontal origin and extent, as for 2D grids: the
+    domain's lower-left corner by default, or the lattice of `target_grid_doc`
+    for `target="grid"`. Cells always have the size given by `resolution`.
 
     The grid reaches the tallest tree, or `min_top` (m) when that is higher:
     measured crowns take their top from the CHM, which can exceed the
@@ -172,16 +175,15 @@ def compute_grid_dimensions(
         )
     hr = hr_x
 
-    domain_minx, domain_miny, domain_maxx, domain_maxy = domain_gdf.total_bounds
-
-    # Snap bounds outward to the nearest multiple of hr.
-    minx = math.floor(domain_minx / hr) * hr
-    miny = math.floor(domain_miny / hr) * hr
-    maxx = math.ceil(domain_maxx / hr) * hr
-    maxy = math.ceil(domain_maxy / hr) * hr
-
-    nx = max(1, int(round((maxx - minx) / hr)))
-    ny = max(1, int(round((maxy - miny) / hr)))
+    destination = resolve_alignment_destination(
+        {**(alignment or {"target": "domain"}), "resolution": hr},
+        domain_gdf,
+        target_grid_doc,
+        source_native_resolution=hr,
+    )
+    minx = float(destination["destination_transform"].c)
+    maxy = float(destination["destination_transform"].f)
+    ny, nx = destination["destination_shape"]
 
     if df.empty:
         max_height = vr
@@ -193,9 +195,8 @@ def compute_grid_dimensions(
 
     if nx * ny * nz == 0:
         raise InvalidResolutionError(
-            f"Resolution {resolution} with snapped bounds "
-            f"[{minx}, {miny}, {maxx}, {maxy}] and max_height {max_height} "
-            f"produces a degenerate grid."
+            f"Resolution {resolution} with {nx}x{ny} columns and max_height "
+            f"{max_height} produces a degenerate grid."
         )
 
     # Cell-center coords.

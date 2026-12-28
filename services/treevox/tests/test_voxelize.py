@@ -19,6 +19,8 @@ from fastfuels_core.voxelization import (
 )
 from treevox import voxelize
 
+from lib.alignment import lattice_from_bounds
+
 # Fixtures
 
 
@@ -89,20 +91,20 @@ class TestComputeGridDimensions:
         assert dims["x_origin"] == 0.0
         assert dims["y_origin"] == 100.0
 
-    def test_non_aligned_bounds_snap_outward(self):
-        """Domain 0.5..99.5 at 1m resolution snaps to 0..100."""
+    def test_non_aligned_bounds_start_at_domain_corner(self):
+        """Domain 0.5..99.5 at 1m resolution keeps its own corner."""
         dims = voxelize.compute_grid_dimensions(
             fake_domain(0.5, 0.5, 99.5, 99.5),
             fake_tree_df(height=5.0),
             (1.0, 1.0, 1.0),
         )
-        assert dims["x_origin"] == 0.0
-        assert dims["y_origin"] == 100.0
-        assert dims["nx"] == 100
-        assert dims["ny"] == 100
+        assert dims["x_origin"] == 0.5
+        assert dims["y_origin"] == 99.5
+        assert dims["nx"] == 99
+        assert dims["ny"] == 99
 
-    def test_coarser_resolution_snap(self):
-        """Domain 0..100 at 3m resolution snaps to 0..102."""
+    def test_coarser_resolution_covers_domain(self):
+        """Domain 0..100 at 3m resolution extends to 0..102."""
         dims = voxelize.compute_grid_dimensions(
             fake_domain(0, 0, 100, 100),
             fake_tree_df(height=9.0),
@@ -150,6 +152,72 @@ class TestComputeGridDimensions:
         assert dims["vr"] == 1.0
         assert len(dims["transform"]) == 6
         assert dims["crs"] == "EPSG:32610"
+
+
+class TestComputeGridDimensionsAlignment:
+    """Voxel grids share their horizontal lattice with 2D grids."""
+
+    # West and north edges that are not multiples of any cell size used here.
+    WEST, NORTH = 351473.115, 3928957.185
+
+    def _target(self, cell, shape):
+        transform = [cell, 0.0, self.WEST, 0.0, -cell, self.NORTH]
+        return {
+            "georeference": {
+                "crs": "EPSG:32610",
+                "transform": transform,
+                "shape": shape,
+            }
+        }
+
+    def _dims(self, domain, alignment=None, target=None, hr=2.0):
+        return voxelize.compute_grid_dimensions(
+            domain,
+            fake_tree_df(height=10.0),
+            (hr, hr, 1.0),
+            alignment=alignment,
+            target_grid_doc=target,
+        )
+
+    def _assert_transform(self, dims, expected):
+        # Absolute: a relative tolerance is meters wide at these northings.
+        assert dims["transform"] == pytest.approx(tuple(expected)[:6], rel=0, abs=1e-6)
+
+    @pytest.mark.parametrize("alignment", [None, {"target": "domain"}])
+    def test_unpadded_domain_matches_the_2d_lattice(self, alignment):
+        bounds = (self.WEST, 3927942.4, 352487.9, 3928955.9)
+        transform, shape = lattice_from_bounds(bounds, 2.0)
+        dims = self._dims(fake_domain(*bounds), alignment)
+        self._assert_transform(dims, transform)
+        assert (dims["ny"], dims["nx"]) == shape
+
+    def test_padded_domain_is_covered_exactly(self):
+        dims = self._dims(fake_domain(351472.0, 3928000.0, 352472.0, 3929000.0))
+        assert (dims["x_origin"], dims["y_origin"]) == (351472.0, 3929000.0)
+        assert (dims["ny"], dims["nx"]) == (500, 500)
+
+    @pytest.mark.parametrize("shape", [[40, 50], [12, 40, 50]], ids=["2d", "3d"])
+    def test_grid_target_at_its_cell_size_matches_it(self, shape):
+        target = self._target(2.0, shape)
+        dims = self._dims(fake_domain(), {"target": "grid", "grid_id": "t"}, target)
+        self._assert_transform(dims, target["georeference"]["transform"])
+        assert (dims["ny"], dims["nx"]) == (40, 50)
+        # Layers come from the trees, never from the target.
+        assert dims["nz"] == 10
+
+    @pytest.mark.parametrize(
+        ("cell", "n_cells"),
+        # 3 x 30 m is exactly 45 cells of 2 m; 3 x 5 m needs 8, which overhang.
+        [(30.0, 45), (5.0, 8)],
+    )
+    def test_coarser_grid_target_keeps_its_lower_left_corner(self, cell, n_cells):
+        target = self._target(cell, [3, 3])
+        dims = self._dims(fake_domain(), {"target": "grid", "grid_id": "t"}, target)
+        assert dims["hr"] == 2.0
+        assert (dims["ny"], dims["nx"]) == (n_cells, n_cells)
+        assert dims["x_origin"] == pytest.approx(self.WEST, rel=0, abs=1e-6)
+        south = dims["y_origin"] - dims["ny"] * 2.0
+        assert south == pytest.approx(self.NORTH - 3 * cell, rel=0, abs=1e-6)
 
 
 # build_tree

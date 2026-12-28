@@ -1733,3 +1733,47 @@ class TestMultiBatchCarryAndBackgroundWrites:
             )
         writer.assert_not_called()
         assert seen == [(None, None)]
+
+
+class TestAlignmentTarget:
+    ALIGNMENT = {"target": "grid", "grid_id": "target"}
+
+    def test_trees_outside_a_smaller_target_are_not_drawn(self, tmp_path):
+        """The target covers the lower-left 20 m of the 40 m domain."""
+        target = {
+            "georeference": {
+                "crs": "EPSG:32610",
+                "transform": [1.0, 0.0, 0.0, 0.0, -1.0, 20.0],
+                "shape": [20, 20],
+            }
+        }
+        source = {**_base_grid()["source"], "alignment": self.ALIGNMENT}
+        df = _sample_df(n=3, height=15.0).assign(
+            x=[10.0, 38.0, 10.0],
+            y=[10.0, 10.0, 38.0],
+            tree_id=np.array([1, 2, 3], dtype="int32"),
+        )
+        layout, path, prepared = _start_single_chunk_job(
+            tmp_path, df, source, target_grid_doc=target
+        )
+        handler._run_voxelization_batches(
+            prepared, layout, source, "g-834", path, lambda *a, **k: None
+        )
+        ds = _read_store(path)
+
+        assert ds["tree_id"].shape[1:] == (20, 20)
+        assert set(np.unique(ds["tree_id"].values)) == {0, 1}
+
+    @patch("treevox.handlers.voxelize.read_inventory")
+    @patch("treevox.handlers.voxelize.load_target_grid_doc")
+    def test_deleted_target_fails_before_reading_trees(self, mock_load, mock_read):
+        mock_load.side_effect = ProcessingError(
+            code="TARGET_GRID_NOT_FOUND", message="gone"
+        )
+        grid = _base_grid()
+        grid["source"]["alignment"] = self.ALIGNMENT
+        with pytest.raises(ProcessingError) as exc:
+            voxelize_inventory(grid, _fake_domain(), lambda *a, **k: None)
+        assert exc.value.code == "TARGET_GRID_NOT_FOUND"
+        mock_load.assert_called_once_with(self.ALIGNMENT)
+        mock_read.assert_not_called()

@@ -567,3 +567,81 @@ def test_find_expired_test_keys_keeps_only_test_owners(monkeypatch):
     # never a candidate.
     assert calls["filter"] == ("expires_on", "<", NOW)
     assert calls["select"] == ["owner_id"]
+
+
+# --- workflows ------------------------------------------------------------
+
+
+def _reap_workflows(monkeypatch, records, live_domains=frozenset()):
+    """Run the workflow pass on ``records``. Returns its bulk deletes in order.
+
+    Each workflow has two nodes. No Firestore call is made.
+    """
+    deletes = []
+    monkeypatch.setattr(
+        cleanup, "_existing_ids", lambda _c, ids: set(live_domains) & set(ids)
+    )
+    monkeypatch.setattr(
+        cleanup,
+        "_workflow_node_refs",
+        lambda workflow_id: [f"{workflow_id}/n1", f"{workflow_id}/n2"],
+    )
+    monkeypatch.setattr(
+        cleanup, "_bulk_delete_docs", lambda refs: deletes.append(list(refs))
+    )
+    summary = cleanup.Summary()
+    cleanup.reap_workflows(records, set(live_domains), NOW, summary)
+    return [
+        [ref if isinstance(ref, str) else ref.id for ref in batch] for batch in deletes
+    ], summary
+
+
+def _workflow(**kw) -> Record:
+    base = dict(
+        collection="workflows-v2",
+        doc_id="w1",
+        domain_id="gone",
+        status="draft",
+        modified_on=NOW - timedelta(days=2),
+        size_bytes=None,
+    )
+    return rec(**{**base, **kw})
+
+
+def test_orphan_workflow_nodes_go_before_the_workflow(monkeypatch):
+    # The other way round, a crash would leave nodes that no scan can find.
+    deletes, summary = _reap_workflows(monkeypatch, [_workflow()])
+    assert deletes == [["w1/n1", "w1/n2"], ["w1"]]
+    assert summary.deleted["orphan_doc"] == 1
+
+
+def test_workflows_that_must_stay(monkeypatch):
+    records = [
+        _workflow(doc_id="live", domain_id="d1"),
+        _workflow(doc_id="recent", modified_on=NOW - timedelta(hours=1)),
+        _workflow(doc_id="static-test-w"),
+        # Workflows never expire, however old.
+        _workflow(doc_id="old", domain_id="d1", modified_on=NOW - timedelta(days=999)),
+    ]
+    deletes, summary = _reap_workflows(monkeypatch, records, {"d1"})
+    assert deletes == [[], []]
+    assert not summary.deleted
+
+
+def test_stale_test_workflow_is_reaped_once(monkeypatch):
+    old = NOW - timedelta(days=TEST_TTL_DAYS + 1)
+    records = [
+        _workflow(doc_id="test-w", domain_id="d1", modified_on=old),
+        # Both an orphan and a stale test workflow.
+        _workflow(doc_id="w2", owner_id="test-owner", modified_on=old),
+    ]
+    deletes, summary = _reap_workflows(monkeypatch, records, {"d1"})
+    assert sorted(deletes[1]) == ["test-w", "w2"]
+    assert summary.deleted == {"orphan_doc": 1, "test_stale": 1}
+
+
+def test_workflow_dry_run_deletes_nothing(monkeypatch):
+    monkeypatch.setattr(cleanup, "ORPHAN_DOCS_DRY_RUN", True)
+    deletes, summary = _reap_workflows(monkeypatch, [_workflow()])
+    assert deletes == [[], []]
+    assert summary.dry_run["orphan_doc"] == 1

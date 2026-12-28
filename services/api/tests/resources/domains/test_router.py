@@ -26,8 +26,13 @@ from api.resources.domains.schema import CreateDomainRequestBody
 from fastapi import HTTPException
 from google.cloud import firestore
 
-from lib.config import DOMAINS_COLLECTION, GRIDS_COLLECTION
-from tests.fixtures import make_domain_data, make_grid_data
+from lib.config import DOMAINS_COLLECTION, GRIDS_COLLECTION, WORKFLOWS_COLLECTION
+from tests.fixtures import (
+    make_domain_data,
+    make_grid_data,
+    make_workflow_data,
+    make_workflow_node_data,
+)
 
 # Path to v2 test data directory
 DATA_DIR = Path(__file__).parent / "data"
@@ -1713,6 +1718,56 @@ class TestDeleteDomain:
 
         doc = domain_ref.get()
         assert not doc.exists
+
+
+class TestDeleteDomainWithWorkflows:
+    """A workflow is a child of its domain, and its nodes are documents too."""
+
+    @pytest.fixture
+    def seeded(self, firestore_client):
+        """A domain with one grid and one workflow of two nodes."""
+        domain_data = make_domain_data(name="Domain with a workflow")
+        domain_id = domain_data["id"]
+        grid_data = make_grid_data(domain_id=domain_id)
+        workflow_data = make_workflow_data(domain_id=domain_id)
+        refs = {
+            "domain": firestore_client.collection(DOMAINS_COLLECTION).document(
+                domain_id
+            ),
+            "grid": firestore_client.collection(GRIDS_COLLECTION).document(
+                grid_data["id"]
+            ),
+            "workflow": firestore_client.collection(WORKFLOWS_COLLECTION).document(
+                workflow_data["id"]
+            ),
+        }
+        refs["domain"].set(domain_data)
+        refs["grid"].set(grid_data)
+        refs["workflow"].set(workflow_data)
+        refs["nodes"] = []
+        for _ in range(2):
+            node = make_workflow_node_data(domain_id=domain_id)
+            ref = refs["workflow"].collection("nodes").document(node["id"])
+            ref.set(node)
+            refs["nodes"].append(ref)
+        yield refs
+        for ref in (*refs["nodes"], refs["workflow"], refs["grid"], refs["domain"]):
+            ref.delete()
+
+    def test_a_workflow_alone_blocks_the_delete(self, client, seeded):
+        seeded["grid"].delete()
+        response = client.delete(f"/domains/{seeded['domain'].id}")
+        assert response.status_code == 412
+        assert "child resources" in response.json()["detail"].lower()
+        assert seeded["workflow"].get().exists
+
+    def test_force_delete_removes_workflow_nodes(self, client, seeded):
+        response = client.delete(f"/domains/{seeded['domain'].id}?force=true")
+        assert response.status_code == 204
+        assert not seeded["domain"].get().exists
+        assert not seeded["workflow"].get().exists
+        assert not any(ref.get().exists for ref in seeded["nodes"])
+        assert not seeded["grid"].get().exists
 
 
 class TestReprojectDomain:

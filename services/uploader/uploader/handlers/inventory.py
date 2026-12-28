@@ -46,6 +46,7 @@ _V2_COLUMNS = {
     "crown_ratio",
     "crown_base_height",
     "crown_radius",
+    "live_fuel_moisture",
 }
 
 # Doc metadata (type, unit) per v2 column, in canonical order. Only x, y, and
@@ -65,6 +66,7 @@ _COLUMN_METADATA = {
     "crown_ratio": ("continuous", None),
     "crown_base_height": ("continuous", "m"),
     "crown_radius": ("continuous", "m"),
+    "live_fuel_moisture": ("continuous", "%"),
 }
 
 _OPTIONAL_COLUMNS = [
@@ -110,6 +112,8 @@ class _InventorySchema(DataFrameModel):
     crown_radius: Series[float] | None = Field(
         gt=0, le=MAX_CROWN_RADIUS_M, nullable=True
     )
+    # No upper limit; `lt` rejects infinity.
+    live_fuel_moisture: Series[float] | None = Field(gt=0, lt=math.inf, nullable=True)
 
     @dataframe_check(error="crown_base_height must not exceed height")
     def crown_base_height_at_most_height(cls, df: pd.DataFrame) -> pd.Series:
@@ -142,6 +146,7 @@ _PARQUET_SCHEMA = pa.Schema.from_pandas(
             "crown_ratio": pd.Series(dtype="float64"),
             "crown_base_height": pd.Series(dtype="float64"),
             "crown_radius": pd.Series(dtype="float64"),
+            "live_fuel_moisture": pd.Series(dtype="float64"),
         }
     ),
     preserve_index=False,

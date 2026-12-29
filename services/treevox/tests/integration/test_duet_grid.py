@@ -24,7 +24,9 @@ Two things worth knowing if these fail:
   `treevox/data/README.md`). CI always runs in deployed mode against the image.
 
 Each DUET run costs a voxelization first (~30s) plus the model itself, so the
-list stays short.
+list stays short. The runs use 2 years since burn: the fewest that exercise
+DUET's multi-year loops, and the fastest on this grid (~35 s, against 15 minutes
+or more at 25 years).
 """
 
 from __future__ import annotations
@@ -75,7 +77,7 @@ def test_duet_on_pim_tree_grid(tree_grid, duet_runner):
             "fuel_depth.litter",
             "fuel_moisture.litter",
         ],
-        years_since_burn=25,
+        years_since_burn=2,
     )
 
     # The surface grid covers the canopy grid's footprint, minus its z axis.
@@ -97,9 +99,9 @@ def test_duet_on_pim_tree_grid(tree_grid, duet_runner):
     # not 1e32. When DUET misreads its input it says so only by returning
     # absurd numbers at returncode 0, and every other assertion here (finite,
     # non-negative, sums, aggregate identities) holds just as well on garbage.
-    # Measured on this inventory at 25 years: litter max 1.44 kg/m**2, depth
-    # 0.07 m; the mac binary gave 1.48 on comparable real grids. The bound is
-    # loose enough to leave the model room and tight enough to catch nonsense.
+    # Measured on this inventory at 2 years: litter max 1.29 kg/m**2, depth
+    # 0.05 m. The bound is loose enough to leave the model room and tight enough
+    # to catch nonsense.
     assert result.ds["fuel_load.litter"].values.max() < 50, (
         "litter loading is implausibly large — DUET likely misread its input"
     )
@@ -140,9 +142,8 @@ def test_duet_on_pim_tree_grid(tree_grid, duet_runner):
     grass_heavy = grass > np.percentile(grass[grass > 0], 75)
     # DUET deposits litter under (and downwind of) crowns and grows grass in the
     # gaps, so mean canopy overhead is far higher beneath the heaviest litter
-    # than beneath the heaviest grass — measured ~0.64 vs ~0.10 on this stand. A
-    # flipped output swaps the two and inverts the inequality; the 2x margin
-    # sits well inside the real ~6x separation while still catching that flip.
+    # than beneath the heaviest grass — measured ~0.17 vs ~0.00 on this stand. A
+    # flipped output breaks that separation.
     assert (
         canopy_overhead[litter_heavy].mean() > 2 * canopy_overhead[grass_heavy].mean()
     ), (
@@ -163,7 +164,7 @@ def test_duet_calibrated_hits_its_targets(tree_grid, duet_runner):
         source_grid_id=tree_grid.grid_id,
         domain_id=tree_grid.grid["domain_id"],
         bands=["fuel_load.grass", "fuel_load.litter"],
-        years_since_burn=25,
+        years_since_burn=2,
         calibration={
             "fuel_load": {
                 "grass": {

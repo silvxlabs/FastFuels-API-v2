@@ -6,7 +6,7 @@ grid_data dicts and assert on the raised HTTPException. No server or Firestore
 is required.
 """
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from api.resources.exports.schema import GridExportFormat
@@ -18,6 +18,8 @@ from api.resources.grids.providers.landfire import (
     LANDFIRE_DISTURBANCE_FDIST_VERSION,
     LANDFIRE_DISTURBANCE_LDIST_VERSION,
     LANDFIRE_DISTURBANCE_RELEASES,
+    FeatureDisturbanceRequest,
+    GridDisturbanceRequest,
     LandfireDisturbanceRequest,
 )
 from api.resources.grids.utils import (
@@ -37,6 +39,7 @@ from api.resources.input_requirements import X_INPUT_REQUIREMENTS, requirements_
 from api.resources.inventories.tree.pim.schema import CreatePimInventoryRequest
 from fastapi import HTTPException
 
+from lib.config import FEATURES_COLLECTION, GRIDS_COLLECTION
 from lib.landfire import CoverageStatus
 from tests.fixtures import make_domain_data
 
@@ -308,10 +311,13 @@ class TestResolveDisturbancePlan:
         "coverage",
         [CoverageStatus.PARTIAL, CoverageStatus.NONE, CoverageStatus.NO_SUCH_PRODUCT],
     )
-    def test_newest_not_fully_covering_returns_plan(self, product, baseline, coverage):
+    @pytest.mark.asyncio
+    async def test_newest_not_fully_covering_returns_plan(
+        self, product, baseline, coverage
+    ):
         with patch("api.resources.grids.utils.covers_annual", return_value=coverage):
-            plan = resolve_disturbance_plan(
-                product, baseline, self._domain(), self._request()
+            plan = await resolve_disturbance_plan(
+                product, baseline, self._domain(), self._request(), "owner"
             )
         assert plan.source == "landfire"
         assert plan.mode == "ldist_and_last_year_fdist"
@@ -319,48 +325,502 @@ class TestResolveDisturbancePlan:
         assert plan.fdist_version == LANDFIRE_DISTURBANCE_FDIST_VERSION
 
     @pytest.mark.parametrize("product,baseline", BASELINES)
-    def test_newest_fully_covering_raises_422(self, product, baseline):
+    @pytest.mark.asyncio
+    async def test_newest_fully_covering_raises_422(self, product, baseline):
         with patch(
             "api.resources.grids.utils.covers_annual",
             return_value=CoverageStatus.FULL,
         ):
             with pytest.raises(HTTPException) as exc:
-                resolve_disturbance_plan(
-                    product, baseline, self._domain(), self._request()
+                await resolve_disturbance_plan(
+                    product, baseline, self._domain(), self._request(), "owner"
                 )
         assert exc.value.status_code == 422
         assert "already fully covers" in exc.value.detail
 
     @pytest.mark.parametrize("product,baseline", BASELINES)
-    def test_checks_the_newest_release(self, product, baseline):
+    @pytest.mark.asyncio
+    async def test_checks_the_newest_release(self, product, baseline):
         with patch(
             "api.resources.grids.utils.covers_annual",
             return_value=CoverageStatus.NONE,
         ) as mock_annual:
-            resolve_disturbance_plan(product, baseline, self._domain(), self._request())
+            await resolve_disturbance_plan(
+                product, baseline, self._domain(), self._request(), "owner"
+            )
         args, _ = mock_annual.call_args
         assert args[0] == product
         assert args[1] == LANDFIRE_DISTURBANCE_RELEASES[product]["newest"]
 
-    def test_non_baseline_version_raises_422_without_calling_lfps(self):
+    @pytest.mark.asyncio
+    async def test_non_baseline_version_raises_422_without_calling_lfps(self):
         with patch("api.resources.grids.utils.covers_annual") as mock_annual:
             with pytest.raises(HTTPException) as exc:
-                resolve_disturbance_plan(
-                    "fbfm13", "2023", self._domain(), self._request()
+                await resolve_disturbance_plan(
+                    "fbfm13", "2023", self._domain(), self._request(), "owner"
                 )
         assert exc.value.status_code == 422
         baseline = LANDFIRE_DISTURBANCE_RELEASES["fbfm13"]["baseline"]
         assert f"'{baseline}'" in exc.value.detail
         mock_annual.assert_not_called()
 
-    @pytest.mark.parametrize("disturbance", [None, object()])
-    def test_non_landfire_disturbance_is_skipped(self, disturbance):
+    @pytest.mark.asyncio
+    async def test_no_disturbance_is_skipped(self):
         with patch("api.resources.grids.utils.covers_annual") as mock_annual:
-            plan = resolve_disturbance_plan(
-                "fbfm13", "2023", self._domain(), disturbance
+            plan = await resolve_disturbance_plan(
+                "fbfm13", "2023", self._domain(), None, "owner"
             )
         assert plan is None
         mock_annual.assert_not_called()
+
+
+PRODUCT_RELEASES = [
+    (product, releases["baseline"], releases["newest"])
+    for product, releases in LANDFIRE_DISTURBANCE_RELEASES.items()
+]
+
+LANDFIRE_PLAN = {
+    "mode": "ldist_and_last_year_fdist",
+    "ldist_version": LANDFIRE_DISTURBANCE_LDIST_VERSION,
+    "fdist_version": LANDFIRE_DISTURBANCE_FDIST_VERSION,
+}
+NO_LANDFIRE_PLAN = {"mode": None, "ldist_version": None, "fdist_version": None}
+
+
+async def _resolve_with_document(
+    product,
+    version,
+    disturbance,
+    *,
+    document=None,
+    lookup_error=None,
+    coverage=CoverageStatus.PARTIAL,
+):
+    """Resolve a grid or feature disturbance without Firestore or LFPS.
+
+    `document` is what the Firestore lookup finds, or `lookup_error` what it
+    raises. Returns the plan, the mocked lookup and the mocked LFPS check.
+    """
+    snapshot = Mock()
+    snapshot.to_dict.return_value = document
+    lookup = AsyncMock(return_value=(Mock(), snapshot), side_effect=lookup_error)
+    with (
+        patch("api.resources.grids.utils.get_document_async", lookup),
+        patch(
+            "api.resources.grids.utils.covers_annual", return_value=coverage
+        ) as covers,
+    ):
+        plan = await resolve_disturbance_plan(
+            product, version, {**make_domain_data(), "id": "dom"}, disturbance, "owner"
+        )
+    return plan, lookup, covers
+
+
+async def _rejected(product, version, disturbance, **kwargs):
+    """The message of the 422 that resolving the disturbance raises."""
+    with pytest.raises(HTTPException) as exc:
+        await _resolve_with_document(product, version, disturbance, **kwargs)
+    assert exc.value.status_code == 422
+    return exc.value.detail
+
+
+class TestResolveGridDisturbance:
+    """resolve_disturbance_plan for a user's FDist or LDist grid."""
+
+    def _request(self, band="fdist", **kwargs):
+        return GridDisturbanceRequest(
+            source="grid", grid_id="grid-1", band=band, **kwargs
+        )
+
+    def _document(self, band="fdist", source=None, shape=(4, 4)):
+        return {
+            "id": "grid-1",
+            "checksum": "abc123",
+            "source": source or {"name": "upload"},
+            "bands": [{"key": band}],
+            "georeference": {"shape": shape},
+        }
+
+    def _landfire_ldist(self, version=LANDFIRE_DISTURBANCE_LDIST_VERSION):
+        """An LDist grid created in FastFuels."""
+        return self._document(
+            "annual_disturbance",
+            source={
+                "name": "landfire",
+                "product": "annual_disturbance",
+                "version": version,
+            },
+        )
+
+    def _plan(self, band, include_landfire, landfire):
+        return {
+            "source": "grid",
+            "grid_id": "grid-1",
+            "band": band,
+            "include_landfire": include_landfire,
+            "checksum": "abc123",
+            **landfire,
+        }
+
+    @pytest.mark.parametrize("product,baseline,newest", PRODUCT_RELEASES)
+    @pytest.mark.asyncio
+    async def test_fdist_with_landfire(self, product, baseline, newest):
+        plan, _, covers = await _resolve_with_document(
+            product, baseline, self._request(), document=self._document()
+        )
+        assert plan.model_dump() == self._plan("fdist", True, LANDFIRE_PLAN)
+        assert covers.call_args.args[:2] == (product, newest)
+
+    @pytest.mark.parametrize("product,baseline,newest", PRODUCT_RELEASES)
+    @pytest.mark.parametrize("release", ["baseline", "newest"])
+    @pytest.mark.asyncio
+    async def test_fdist_alone_skips_the_coverage_check(
+        self, product, baseline, newest, release
+    ):
+        plan, _, covers = await _resolve_with_document(
+            product,
+            baseline if release == "baseline" else newest,
+            self._request(include_landfire=False),
+            document=self._document(),
+            coverage=CoverageStatus.FULL,
+        )
+        assert plan.model_dump() == self._plan("fdist", False, NO_LANDFIRE_PLAN)
+        covers.assert_not_called()
+
+    @pytest.mark.parametrize("product,baseline,newest", PRODUCT_RELEASES)
+    @pytest.mark.asyncio
+    async def test_ldist_created_in_fastfuels_needs_no_version(
+        self, product, baseline, newest
+    ):
+        plan, _, covers = await _resolve_with_document(
+            product,
+            baseline,
+            self._request("annual_disturbance"),
+            document=self._landfire_ldist(),
+        )
+        assert plan.model_dump() == self._plan(
+            "annual_disturbance", True, LANDFIRE_PLAN
+        )
+        assert covers.call_args.args[:2] == (product, newest)
+
+    @pytest.mark.asyncio
+    async def test_uploaded_ldist_takes_version_from_request(self):
+        plan, _, _ = await _resolve_with_document(
+            "fbfm40",
+            "2024",
+            self._request(
+                "annual_disturbance", ldist_version=LANDFIRE_DISTURBANCE_LDIST_VERSION
+            ),
+            document=self._document("annual_disturbance"),
+        )
+        assert plan.ldist_version == LANDFIRE_DISTURBANCE_LDIST_VERSION
+
+    @pytest.mark.parametrize("band", ["fdist.edited", "annual_disturbance.edited"])
+    @pytest.mark.asyncio
+    async def test_qualified_band_key_accepted(self, band):
+        document = {**self._landfire_ldist(), "bands": [{"key": band}]}
+        plan, _, _ = await _resolve_with_document(
+            "fbfm40", "2024", self._request(band), document=document
+        )
+        assert plan.band == band
+
+    @pytest.mark.asyncio
+    async def test_looks_up_the_owners_completed_grid_in_the_domain(self):
+        _, lookup, _ = await _resolve_with_document(
+            "fbfm40", "2024", self._request(), document=self._document()
+        )
+        lookup.assert_awaited_once_with(
+            GRIDS_COLLECTION,
+            "grid-1",
+            owner_id="owner",
+            domain_id="dom",
+            document_status="completed",
+        )
+
+    @pytest.mark.asyncio
+    async def test_grid_not_found_is_422(self):
+        detail = await _rejected(
+            "fbfm40",
+            "2024",
+            self._request(),
+            lookup_error=HTTPException(404, "Document not found"),
+        )
+        assert detail == "Disturbance grid 'grid-1' doesn't exist in this domain."
+
+    @pytest.mark.asyncio
+    async def test_incomplete_grid_rejected(self):
+        detail = await _rejected(
+            "fbfm40",
+            "2024",
+            self._request(),
+            lookup_error=HTTPException(422, "status is 'pending'"),
+        )
+        assert detail == "status is 'pending'"
+
+    @pytest.mark.asyncio
+    async def test_3d_grid_rejected(self):
+        detail = await _rejected(
+            "fbfm40",
+            "2024",
+            self._request(),
+            document=self._document(shape=(2, 4, 4)),
+        )
+        assert "expected 2D" in detail
+
+    @pytest.mark.asyncio
+    async def test_missing_band_rejected(self):
+        detail = await _rejected(
+            "fbfm40",
+            "2024",
+            self._request("fdist"),
+            document=self._document("annual_disturbance"),
+        )
+        assert "missing required bands: ['fdist']" in detail
+
+    @pytest.mark.asyncio
+    async def test_band_that_is_not_disturbance_rejected(self):
+        detail = await _rejected(
+            "fbfm40",
+            "2024",
+            self._request("fbfm"),
+            document=self._document("fbfm"),
+        )
+        assert "must be an 'annual_disturbance' or 'fdist' band" in detail
+
+    @pytest.mark.asyncio
+    async def test_ldist_without_landfire_rejected(self):
+        detail = await _rejected(
+            "fbfm40",
+            "2024",
+            self._request("annual_disturbance", include_landfire=False),
+            document=self._landfire_ldist(),
+        )
+        assert "`include_landfire` can't be false" in detail
+
+    @pytest.mark.asyncio
+    async def test_fdist_with_ldist_version_rejected(self):
+        detail = await _rejected(
+            "fbfm40",
+            "2024",
+            self._request(ldist_version="2025"),
+            document=self._document(),
+        )
+        assert "`ldist_version` only applies" in detail
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            {"name": "upload"},
+            {"name": "landfire", "product": "fbfm40", "version": "2025"},
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_ldist_of_unknown_version_rejected(self, source):
+        detail = await _rejected(
+            "fbfm40",
+            "2024",
+            self._request("annual_disturbance"),
+            document=self._document("annual_disturbance", source=source),
+        )
+        assert "set `ldist_version`" in detail
+
+    @pytest.mark.asyncio
+    async def test_ldist_version_disagreeing_with_the_grid_rejected(self):
+        detail = await _rejected(
+            "fbfm40",
+            "2024",
+            self._request("annual_disturbance", ldist_version="2025"),
+            document=self._landfire_ldist("2024"),
+        )
+        assert detail == (
+            "`ldist_version` is '2025', but grid grid-1 comes from LDist '2024'."
+        )
+
+    @pytest.mark.parametrize("uploaded", [True, False])
+    @pytest.mark.asyncio
+    async def test_ldist_of_another_release_rejected(self, uploaded):
+        detail = await _rejected(
+            "fbfm40",
+            "2024",
+            self._request(
+                "annual_disturbance", ldist_version="2024" if uploaded else None
+            ),
+            document=(
+                self._document("annual_disturbance")
+                if uploaded
+                else self._landfire_ldist("2024")
+            ),
+        )
+        assert f"must come from LDist '{LANDFIRE_DISTURBANCE_LDIST_VERSION}'" in detail
+
+    @pytest.mark.parametrize("product,baseline,newest", PRODUCT_RELEASES)
+    @pytest.mark.asyncio
+    async def test_fdist_with_landfire_on_newest_rejected(
+        self, product, baseline, newest
+    ):
+        detail = await _rejected(
+            product, newest, self._request(), document=self._document()
+        )
+        assert f"starts from version '{baseline}'" in detail
+        assert "set `include_landfire` to false" in detail
+
+    @pytest.mark.parametrize("product,baseline,newest", PRODUCT_RELEASES)
+    @pytest.mark.asyncio
+    async def test_fdist_with_landfire_where_newest_covers_rejected(
+        self, product, baseline, newest
+    ):
+        detail = await _rejected(
+            product,
+            baseline,
+            self._request(),
+            document=self._document(),
+            coverage=CoverageStatus.FULL,
+        )
+        assert "already fully covers" in detail
+        assert "set `include_landfire` to false" in detail
+
+    @pytest.mark.parametrize("product,baseline,newest", PRODUCT_RELEASES)
+    @pytest.mark.asyncio
+    async def test_fdist_alone_on_another_version_rejected(
+        self, product, baseline, newest
+    ):
+        detail = await _rejected(
+            product,
+            "2022",
+            self._request(include_landfire=False),
+            document=self._document(),
+        )
+        assert f"'{baseline}' or '{newest}'" in detail
+
+    @pytest.mark.parametrize("product,baseline,newest", PRODUCT_RELEASES)
+    @pytest.mark.asyncio
+    async def test_ldist_on_newest_rejected(self, product, baseline, newest):
+        detail = await _rejected(
+            product,
+            newest,
+            self._request("annual_disturbance"),
+            document=self._landfire_ldist(),
+        )
+        assert f"starts from version '{baseline}'" in detail
+        # There is no LDist without LANDFIRE, so don't suggest it.
+        assert "include_landfire" not in detail
+
+    @pytest.mark.parametrize("product,baseline,newest", PRODUCT_RELEASES)
+    @pytest.mark.asyncio
+    async def test_ldist_where_newest_covers_rejected(self, product, baseline, newest):
+        detail = await _rejected(
+            product,
+            baseline,
+            self._request("annual_disturbance"),
+            document=self._landfire_ldist(),
+            coverage=CoverageStatus.FULL,
+        )
+        assert "already fully covers" in detail
+        assert "include_landfire" not in detail
+
+
+class TestResolveFeatureDisturbance:
+    """resolve_disturbance_plan for a user's disturbance polygons."""
+
+    def _request(self):
+        return FeatureDisturbanceRequest(source="feature", feature_id="feature-1")
+
+    def _document(self, type="disturbance"):
+        return {"id": "feature-1", "type": type}
+
+    @pytest.mark.parametrize("product,baseline,newest", PRODUCT_RELEASES)
+    @pytest.mark.asyncio
+    async def test_baseline_includes_landfire(self, product, baseline, newest):
+        plan, _, covers = await _resolve_with_document(
+            product, baseline, self._request(), document=self._document()
+        )
+        assert plan.model_dump() == {
+            "source": "feature",
+            "feature_id": "feature-1",
+            "include_landfire": True,
+            **LANDFIRE_PLAN,
+        }
+        assert covers.call_args.args[:2] == (product, newest)
+
+    @pytest.mark.parametrize("product,baseline,newest", PRODUCT_RELEASES)
+    @pytest.mark.asyncio
+    async def test_newest_applies_only_the_polygons(self, product, baseline, newest):
+        plan, _, covers = await _resolve_with_document(
+            product,
+            newest,
+            self._request(),
+            document=self._document(),
+            coverage=CoverageStatus.FULL,
+        )
+        assert plan.model_dump() == {
+            "source": "feature",
+            "feature_id": "feature-1",
+            "include_landfire": False,
+            **NO_LANDFIRE_PLAN,
+        }
+        covers.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_looks_up_the_owners_completed_feature_in_the_domain(self):
+        _, lookup, _ = await _resolve_with_document(
+            "fbfm40", "2024", self._request(), document=self._document()
+        )
+        lookup.assert_awaited_once_with(
+            FEATURES_COLLECTION,
+            "feature-1",
+            owner_id="owner",
+            domain_id="dom",
+            document_status="completed",
+        )
+
+    @pytest.mark.asyncio
+    async def test_feature_not_found_is_422(self):
+        detail = await _rejected(
+            "fbfm40",
+            "2024",
+            self._request(),
+            lookup_error=HTTPException(404, "Document not found"),
+        )
+        assert detail == "Disturbance feature 'feature-1' doesn't exist in this domain."
+
+    @pytest.mark.asyncio
+    async def test_incomplete_feature_rejected(self):
+        detail = await _rejected(
+            "fbfm40",
+            "2024",
+            self._request(),
+            lookup_error=HTTPException(422, "status is 'pending'"),
+        )
+        assert detail == "status is 'pending'"
+
+    @pytest.mark.asyncio
+    async def test_feature_of_another_type_rejected(self):
+        detail = await _rejected(
+            "fbfm40", "2024", self._request(), document=self._document("road")
+        )
+        assert "is a 'road' feature" in detail
+
+    @pytest.mark.parametrize("product,baseline,newest", PRODUCT_RELEASES)
+    @pytest.mark.asyncio
+    async def test_baseline_where_newest_covers_rejected(
+        self, product, baseline, newest
+    ):
+        detail = await _rejected(
+            product,
+            baseline,
+            self._request(),
+            document=self._document(),
+            coverage=CoverageStatus.FULL,
+        )
+        assert "already fully covers" in detail
+
+    @pytest.mark.parametrize("product,baseline,newest", PRODUCT_RELEASES)
+    @pytest.mark.asyncio
+    async def test_another_version_rejected(self, product, baseline, newest):
+        detail = await _rejected(
+            product, "2022", self._request(), document=self._document()
+        )
+        assert f"'{baseline}' or '{newest}'" in detail
 
 
 class TestIncompleteInventoryColumns:

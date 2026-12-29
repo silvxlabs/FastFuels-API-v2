@@ -85,7 +85,8 @@ async def create_landfire_fbfm40(
     - **description**: (optional) Description.
     - **tags**: (optional) Tags for organizing grids.
     - **version**: (optional) LANDFIRE version. Default: "2024".
-    - **disturbance**: (optional) Update for recent LANDFIRE disturbance.
+    - **disturbance**: (optional) Update for disturbance from LANDFIRE, a
+      user-supplied grid, or a disturbance feature.
     - **season**: (optional) LANDFIRE Seasonal Fuels release: "ES" (early
       spring), "SP" (spring), "SU" (summer), or "FA" (fall).
 
@@ -118,12 +119,12 @@ async def create_landfire_fbfm40(
             domain,
             season=body.season,
         )
-    disturbance_plan = await asyncio.to_thread(
-        resolve_disturbance_plan,
+    disturbance_plan = await resolve_disturbance_plan(
         "fbfm40",
         body.version,
         domain,
         body.disturbance,
+        owner_id,
     )
     if body.season is not None:
         # Read the represented year off the live LFPS catalog entry rather

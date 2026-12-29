@@ -162,7 +162,7 @@ class TestDisturbance:
     def test_unknown_source_rejected(self, client, domain_for_testing):
         response = client.post(
             self.route(domain_for_testing["id"]),
-            json={"disturbance": {"source": "feature"}},
+            json={"disturbance": {"source": "unknown"}},
         )
         assert response.status_code == 422
 

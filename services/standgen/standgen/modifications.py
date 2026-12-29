@@ -8,6 +8,7 @@ attribute conditions, expression conditions, and actions with optional
 pint unit conversion. ``crown_base_height`` is kept within ``[0, height]``.
 """
 
+import ast
 import copy
 import json
 import logging
@@ -84,6 +85,31 @@ def convert_value(attribute: str, value, unit: str | None):
     return converted
 
 
+def _expression_columns(expression: str) -> set[str]:
+    """Columns that a boolean expression uses."""
+    tree = ast.parse(expression, mode="eval")
+    return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+
+
+def _columns_read(modification: dict) -> set[str]:
+    """Columns that a modification needs: those its conditions test, and those
+    its arithmetic actions change without a ``replace`` before them."""
+    read = set()
+    for cond in modification.get("conditions", []):
+        if "expression" in cond:
+            read |= _expression_columns(cond["expression"])
+        elif "attribute" in cond:
+            read.add(cond["attribute"])
+
+    replaced = set()
+    for action in modification.get("actions", []):
+        if action["modifier"] == "replace":
+            replaced.add(action["attribute"])
+        elif action["modifier"] != "remove" and action["attribute"] not in replaced:
+            read.add(action["attribute"])
+    return read
+
+
 def add_replaced_columns(
     ddf: dd.DataFrame, columns: list[dict], modifications: list[dict]
 ) -> tuple[dd.DataFrame, list[dict]]:
@@ -95,10 +121,9 @@ def add_replaced_columns(
     Returns both inputs unchanged when there is no column to add.
 
     Raises:
-        ProcessingError: A condition tests one of these columns before the
-            inventory has it. An empty value is "not equal" to every number, so
-            such a rule could remove every tree. The API rejects these rules;
-            this also stops the ones queued before it did.
+        ProcessingError: A modification reads one of these columns before the
+            inventory has it. The API rejects these rules; this also stops the
+            ones queued before it did.
     """
     listed = {col["key"] for col in columns}
     for column, dtype in ADDABLE_COLUMNS:
@@ -108,15 +133,12 @@ def add_replaced_columns(
 
         is_set = False
         for mod in modifications:
-            is_tested = any(
-                c.get("attribute") == key for c in mod.get("conditions", [])
-            )
-            if is_tested and not is_set:
+            if not is_set and key in _columns_read(mod):
                 raise ProcessingError(
                     code="MISSING_REQUIRED_COLUMNS",
                     message=(
-                        f"A modification has a condition on '{key}', but the "
-                        "inventory has no such column."
+                        f"A modification reads '{key}', but the inventory has no "
+                        "such column."
                     ),
                     suggestion=(
                         f"Set '{key}' with an earlier modification, or upload an "
@@ -185,7 +207,10 @@ def build_condition_mask(df: pd.DataFrame, conditions: list[dict]) -> pd.Series:
 
 
 def evaluate_attribute_condition(df: pd.DataFrame, condition: dict) -> pd.Series:
-    """Evaluate a single attribute condition, with optional unit conversion."""
+    """Evaluate a single attribute condition, with optional unit conversion.
+
+    A tree with no value never matches, also with ``ne``.
+    """
     attribute = condition["attribute"]
     op_name = condition["operator"]
     value = condition["value"]
@@ -197,18 +222,21 @@ def evaluate_attribute_condition(df: pd.DataFrame, condition: dict) -> pd.Series
     # Handle list values for eq/ne (isin / ~isin)
     if isinstance(value, list):
         converted = [convert_value(attribute, v, unit) for v in value]
-        if op_name == "eq":
-            return col.isin(converted)
-        elif op_name == "ne":
-            return ~col.isin(converted)
-
-    converted = convert_value(attribute, value, unit)
-    return op_func(col, converted)
+        matches = col.isin(converted)
+        if op_name == "ne":
+            matches = ~matches
+    else:
+        matches = op_func(col, convert_value(attribute, value, unit))
+    return (matches & col.notna()).astype(bool)
 
 
 def evaluate_expression(df: pd.DataFrame, expression: str) -> pd.Series:
-    """Evaluate a boolean expression against the DataFrame using pd.eval."""
-    return df.eval(expression, engine="numexpr")
+    """Evaluate a boolean expression against the DataFrame using pd.eval.
+
+    A tree with no value in a column that the expression uses never matches.
+    """
+    has_values = df[sorted(_expression_columns(expression))].notna().all(axis=1)
+    return df.eval(expression, engine="numexpr") & has_values
 
 
 def evaluate_spatial_condition(df: pd.DataFrame, cond: dict) -> pd.Series:

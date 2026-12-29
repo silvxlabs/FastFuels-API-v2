@@ -763,3 +763,76 @@ class TestAddOtherReplacedColumns:
 
         assert {c["key"] for c in columns} == set(result.columns)
         assert (result["fia_species_code"] == 9).all()
+
+    @pytest.mark.parametrize(
+        "attribute, value", [("fia_species_code", 122), ("dbh", 50)]
+    )
+    @pytest.mark.parametrize("operator, removes_set", [("eq", True), ("ne", False)])
+    def test_remove_after_a_partial_replace_keeps_the_empty_trees(
+        self, narrow_ddf, attribute, value, operator, removes_set
+    ):
+        """Only trees with a value can match, so the others are never removed."""
+        rules = [
+            {
+                "conditions": [
+                    {"attribute": "height", "operator": "gt", "value": 20.0}
+                ],
+                "actions": [
+                    {"attribute": attribute, "modifier": "replace", "value": value}
+                ],
+            },
+            {
+                "conditions": [
+                    {"attribute": attribute, "operator": operator, "value": value}
+                ],
+                "actions": [{"modifier": "remove"}],
+            },
+        ]
+        ddf, _ = add_replaced_columns(narrow_ddf, self.COLUMNS, rules)
+        result = ddf.map_partitions(apply_modifications, rules).compute()
+
+        height = narrow_ddf["height"].compute()
+        n_empty = (height <= 20.0).sum()
+        assert 0 < n_empty < len(height)
+        assert result[attribute].isna().sum() == n_empty
+        assert len(result) == (n_empty if removes_set else len(height))
+
+    @pytest.mark.parametrize("attribute", ["dbh", "crown_base_height"])
+    @pytest.mark.parametrize("padded", [False, True], ids=["absent", "padded"])
+    def test_expression_on_the_missing_column_fails(
+        self, narrow_ddf, attribute, padded
+    ):
+        """Also when a later rule sets the column."""
+        if padded:
+            narrow_ddf = narrow_ddf.assign(**{attribute: np.nan})
+        rules = [
+            {
+                "conditions": [{"expression": f"{attribute} != 90"}],
+                "actions": [{"modifier": "remove"}],
+            },
+            {
+                "conditions": [],
+                "actions": [
+                    {"attribute": attribute, "modifier": "replace", "value": 1}
+                ],
+            },
+        ]
+        with pytest.raises(ProcessingError) as exc:
+            add_replaced_columns(narrow_ddf, self.COLUMNS, rules)
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+        assert attribute in exc.value.message
+
+    def test_arithmetic_on_the_missing_column_fails(self, narrow_ddf):
+        """A `replace` before it, also in the same rule, sets the column."""
+        double = {"attribute": "dbh", "modifier": "multiply", "value": 2}
+        set_dbh = {"attribute": "dbh", "modifier": "replace", "value": 20}
+        for actions in ([double], [double, set_dbh]):
+            rule = {"conditions": [], "actions": actions}
+            with pytest.raises(ProcessingError) as exc:
+                add_replaced_columns(narrow_ddf, self.COLUMNS, [rule])
+            assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+
+        rule = {"conditions": [], "actions": [set_dbh, double]}
+        ddf, _ = add_replaced_columns(narrow_ddf, self.COLUMNS, [rule])
+        result = ddf.map_partitions(apply_modifications, [rule]).compute()
+        assert (result["dbh"] == 40).all()

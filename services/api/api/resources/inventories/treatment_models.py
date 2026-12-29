@@ -27,7 +27,7 @@ from api.resources.crown_radius import (
     CanopyMaxCrownRadiusSource,
 )
 from api.resources.inventories.modification_models import InventorySpatialCondition
-from lib.inventory_io import treatment_required_columns
+from lib.inventory_io import CROWN_RADIUS_EQUATION_COLUMNS, treatment_required_columns
 from lib.units import validate_unit
 
 ureg = pint.UnitRegistry()
@@ -113,6 +113,14 @@ class _InventoryTreatmentBase(BaseModel):
     def required_columns(self) -> set[str]:
         """Inventory columns this treatment reads."""
         return treatment_required_columns(self.model_dump(mode="json"))
+
+    def complete_columns(self) -> set[str]:
+        """Inventory columns this treatment needs a value in for every tree.
+
+        A treatment of a region needs none: the trees with no value can all be
+        outside it.
+        """
+        return set() if self.conditions else self.required_columns()
 
 
 class InventoryDiameterTreatment(_InventoryTreatmentBase):
@@ -211,6 +219,15 @@ class InventoryCrownSpacingTreatment(_InventoryTreatmentBase):
     )
 
     native_unit: ClassVar[str] = "m"
+
+    def complete_columns(self) -> set[str]:
+        """Radius allometry sizes every tree, also those outside the region. A
+        tree with no value in a radius column uses its allometric radius."""
+        columns = set() if self.conditions else {self.rank_by.value}
+        source = self.max_crown_radius_source
+        if source.type == "allometry":
+            columns |= CROWN_RADIUS_EQUATION_COLUMNS[source.equations]
+        return columns
 
 
 InventoryTreatment = Annotated[

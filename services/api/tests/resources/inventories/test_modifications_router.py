@@ -21,6 +21,7 @@ from api.resources.inventories.modifications.examples import (
     ALL_MODIFICATIONS_EXAMPLE_VALUES,
 )
 from api.resources.inventories.modifications.schema import ApplyModificationsRequest
+from api.resources.inventories.schema import CHM_INVENTORY_COLUMNS
 
 from lib.config import FEATURES_COLLECTION, INVENTORIES_COLLECTION
 from tests.fixtures import make_feature_data, make_inventory_data
@@ -61,6 +62,21 @@ def source_inventory(firestore_client, domain_for_testing, cleanup_inventories):
             "actions": [{"attribute": "height", "modifier": "multiply", "value": 0.9}],
         }
     ]
+    firestore_client.collection(INVENTORIES_COLLECTION).document(inv["id"]).set(inv)
+    cleanup_inventories.append(inv["id"])
+    return inv
+
+
+@pytest.fixture
+def chm_inventory(firestore_client, domain_for_testing, cleanup_inventories):
+    """A fresh completed CHM inventory: position and height, no dbh."""
+    inv = make_inventory_data(
+        domain_id=domain_for_testing["id"],
+        name="CHM Inventory for Modifications",
+        status="completed",
+        columns=[c.model_dump() for c in CHM_INVENTORY_COLUMNS],
+    )
+    inv["checksum"] = uuid.uuid4().hex
     firestore_client.collection(INVENTORIES_COLLECTION).document(inv["id"]).set(inv)
     cleanup_inventories.append(inv["id"])
     return inv
@@ -299,6 +315,107 @@ class TestApplyModificationsInPlace:
             json=MINIMAL_MODIFICATIONS_BODY,
         )
         assert response.status_code == 422
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            {
+                "conditions": {"attribute": "dbh", "operator": "ne", "value": 90},
+                "actions": {"modifier": "remove"},
+            },
+            {
+                "conditions": {"expression": "dbh < 5 and height < 2"},
+                "actions": {"modifier": "remove"},
+            },
+            {
+                "conditions": [],
+                "actions": {"attribute": "dbh", "modifier": "multiply", "value": 2},
+            },
+        ],
+        ids=["attribute", "expression", "arithmetic_action"],
+    )
+    def test_missing_column_returns_422_and_queues_nothing(
+        self, client, firestore_client, domain_for_testing, chm_inventory, rule
+    ):
+        """A queued rule that cannot run would fail every later edit, so the
+        inventory must be left as it was (#320)."""
+        response = client.post(
+            self.route(domain_for_testing["id"], chm_inventory["id"]),
+            json={"modifications": [rule]},
+        )
+        assert response.status_code == 422
+        assert "`dbh`" in response.json()["detail"]
+
+        doc = (
+            firestore_client.collection(INVENTORIES_COLLECTION)
+            .document(chm_inventory["id"])
+            .get()
+            .to_dict()
+        )
+        assert doc["status"] == "completed"
+        assert doc["checksum"] == chm_inventory["checksum"]
+        assert not doc.get("pending_modifications")
+
+    def test_column_set_by_an_earlier_rule_is_accepted(
+        self, client, domain_for_testing, chm_inventory
+    ):
+        response = client.post(
+            self.route(domain_for_testing["id"], chm_inventory["id"]),
+            json={
+                "modifications": [
+                    {
+                        "conditions": [],
+                        "actions": {
+                            "attribute": "dbh",
+                            "modifier": "replace",
+                            "value": 20.0,
+                        },
+                    },
+                    *MINIMAL_MODIFICATIONS_BODY["modifications"],
+                ]
+            },
+        )
+        assert response.status_code == 200, response.json()
+
+    def test_retry_can_read_a_column_that_a_queued_rule_sets(
+        self, client, firestore_client, domain_for_testing, chm_inventory
+    ):
+        """The queued rules of a failed edit run before the new ones."""
+        ref = firestore_client.collection(INVENTORIES_COLLECTION).document(
+            chm_inventory["id"]
+        )
+        set_height, set_dbh = (
+            {
+                "conditions": [],
+                "actions": [{"attribute": a, "modifier": "replace", "value": 20.0}],
+            }
+            for a in ("height", "dbh")
+        )
+        route = self.route(domain_for_testing["id"], chm_inventory["id"])
+
+        ref.update({"status": "failed", "pending_modifications": [set_height]})
+        response = client.post(route, json=MINIMAL_MODIFICATIONS_BODY)
+        assert response.status_code == 422
+        assert "`dbh`" in response.json()["detail"]
+
+        ref.update({"pending_modifications": [set_dbh]})
+        response = client.post(route, json=MINIMAL_MODIFICATIONS_BODY)
+        assert response.status_code == 200, response.json()
+
+    def test_busy_inventory_reports_its_status(
+        self, client, firestore_client, domain_for_testing, chm_inventory
+    ):
+        """The status is the reason, not the column that is missing until the
+        running job ends."""
+        firestore_client.collection(INVENTORIES_COLLECTION).document(
+            chm_inventory["id"]
+        ).update({"status": "running"})
+        response = client.post(
+            self.route(domain_for_testing["id"], chm_inventory["id"]),
+            json=MINIMAL_MODIFICATIONS_BODY,
+        )
+        assert response.status_code == 422
+        assert "status is 'running'" in response.json()["detail"]
 
     def test_retry_post_on_failed_inventory_with_pending_appends(
         self, client, firestore_client, domain_for_testing, cleanup_inventories

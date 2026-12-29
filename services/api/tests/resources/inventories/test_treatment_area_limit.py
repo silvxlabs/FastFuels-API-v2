@@ -1,7 +1,8 @@
 """
 Unit tests for the request-time treatment checks: the inventory-wide area limit
-(``validate_inventory_wide_treatment_area``) and the per-treatment column check
-(``validate_treatment_columns``).
+(``validate_inventory_wide_treatment_area``), the per-treatment column check
+(``validate_treatment_columns``) and the check for trees with no diameter
+(``validate_treatment_values``).
 """
 
 import pytest
@@ -18,6 +19,7 @@ from api.resources.inventories.treatment_models import (
 from api.resources.inventories.utils import (
     validate_inventory_wide_treatment_area,
     validate_treatment_columns,
+    validate_treatment_values,
 )
 from fastapi import HTTPException
 
@@ -42,8 +44,10 @@ def _basal(conditions=None):
     )
 
 
-def _diameter():
-    return InventoryDiameterTreatment(method="from_below", value=30.0)
+def _diameter(conditions=None):
+    return InventoryDiameterTreatment(
+        method="from_below", value=30.0, conditions=conditions or []
+    )
 
 
 class TestValidateInventoryWideTreatmentArea:
@@ -146,3 +150,79 @@ class TestValidateTreatmentColumns:
                 SEGMENTED_CHM_COLUMNS,
             )
         assert "treatments[1]" in exc.value.detail
+
+
+def _columns(**null_counts):
+    """The columns a treatment can read, each complete unless given a count."""
+    keys = ["fia_species_code", "dbh", "height", "crown_base_height", "crown_radius"]
+    return [{"key": k, "summary": {"null_count": null_counts.get(k, 0)}} for k in keys]
+
+
+class TestValidateTreatmentValues:
+    """A treatment that needs a value on every tree is rejected if some have none."""
+
+    @pytest.mark.parametrize("make", [_diameter, _basal])
+    def test_whole_inventory_without_a_diameter_rejected(self, make):
+        with pytest.raises(HTTPException) as exc:
+            validate_treatment_values(
+                [
+                    _crown_spacing(
+                        max_crown_radius_source=MEASURED_RADIUS, rank_by="height"
+                    ),
+                    make(),
+                ],
+                _columns(dbh=3),
+            )
+        assert exc.value.status_code == 422
+        assert "treatments[1]" in exc.value.detail
+        assert "(3) have no `dbh`" in exc.value.detail
+
+    @pytest.mark.parametrize("make", [_diameter, _basal])
+    def test_treatment_of_an_area_ok(self, make):
+        """The trees with no `dbh` can all be outside it, and standgen keeps
+        those inside it."""
+        treatment = make(conditions=[GEOMETRY_CONDITION])
+        validate_treatment_values([treatment], _columns(dbh=3))
+
+    @pytest.mark.parametrize("conditions", [[], [GEOMETRY_CONDITION]])
+    @pytest.mark.parametrize("column", ["fia_species_code", "dbh", "crown_base_height"])
+    def test_allometry_input_rejected(self, conditions, column):
+        """The job sizes every tree, also those outside the area."""
+        treatment = _crown_spacing(conditions, rank_by="height")
+        with pytest.raises(HTTPException) as exc:
+            validate_treatment_values([treatment], _columns(**{column: 3}))
+        assert exc.value.status_code == 422
+        assert f"(3) have no `{column}`" in exc.value.detail
+
+    def test_column_the_allometry_does_not_use_ok(self):
+        source = {"type": "allometry", "equations": "crookston_stage"}
+        validate_treatment_values(
+            [_crown_spacing(max_crown_radius_source=source)],
+            _columns(crown_base_height=3),
+        )
+
+    def test_rank_column_rejected_for_the_whole_inventory(self):
+        treatment = _crown_spacing(max_crown_radius_source=MEASURED_RADIUS)
+        with pytest.raises(HTTPException) as exc:
+            validate_treatment_values([treatment], _columns(dbh=3))
+        assert exc.value.status_code == 422
+        assert "(3) have no `dbh`" in exc.value.detail
+
+    def test_rank_column_ok_for_an_area(self):
+        """Only the trees in the area are ranked."""
+        treatment = _crown_spacing(
+            [GEOMETRY_CONDITION], max_crown_radius_source=MEASURED_RADIUS
+        )
+        validate_treatment_values([treatment], _columns(dbh=3))
+
+    def test_columns_the_treatment_does_not_need_ok(self):
+        """A tree with no measured radius uses its allometric one."""
+        treatment = _crown_spacing(
+            rank_by="height", max_crown_radius_source=MEASURED_RADIUS
+        )
+        validate_treatment_values([treatment], _columns(dbh=3, crown_radius=3))
+
+    def test_no_summary_ok(self):
+        """An inventory that is not completed has no summaries yet."""
+        columns = [{**c, "summary": None} for c in _columns()]
+        validate_treatment_values([_diameter(), _crown_spacing()], columns)

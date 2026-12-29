@@ -12,7 +12,7 @@ import geopandas as gpd
 
 from standgen.modifications import (
     _has_spatial_condition,
-    add_live_fuel_moisture,
+    add_replaced_columns,
     apply_modifications,
     resolve_spatial_conditions,
 )
@@ -56,7 +56,7 @@ def apply_in_place_modifications(
         modifications = resolve_spatial_conditions(
             modifications, inventory["domain_id"], domain_gdf.crs
         )
-    ddf, columns = add_live_fuel_moisture(ddf, inventory["columns"], modifications)
+    ddf, columns = add_replaced_columns(ddf, inventory["columns"], modifications)
     ddf = ddf.map_partitions(apply_modifications, modifications)
 
     # Replace the inventory's Parquet in place (staging swap — see storage.py).

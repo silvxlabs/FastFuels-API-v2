@@ -205,6 +205,36 @@ class TestInventoryModificationAction:
         )
         assert action.value == 2.0
 
+    @pytest.mark.parametrize("attribute", ["dbh", "height", "fia_species_code"])
+    @pytest.mark.parametrize("value", ["122", "PSME"])
+    def test_text_value_rejected(self, attribute, value):
+        """Every attribute is a number, so the job could not store the text."""
+        with pytest.raises(ValidationError, match="must be a number"):
+            InventoryModificationAction(
+                attribute=attribute, modifier="replace", value=value
+            )
+
+    def test_fractional_species_code_rejected(self):
+        with pytest.raises(ValidationError, match="whole number"):
+            InventoryModificationAction(
+                attribute="fia_species_code", modifier="replace", value=122.5
+            )
+
+    @pytest.mark.parametrize("value", [2**63, 1e19, -1e19, 10**400])
+    def test_species_code_too_large_to_store_rejected(self, value):
+        """The column stores 64-bit integers."""
+        with pytest.raises(ValidationError, match="too large"):
+            InventoryModificationAction(
+                attribute="fia_species_code", modifier="replace", value=value
+            )
+
+    @pytest.mark.parametrize("value", [122, 122.0])
+    def test_whole_species_code_accepted(self, value):
+        action = InventoryModificationAction(
+            attribute="fia_species_code", modifier="replace", value=value
+        )
+        assert action.value == 122
+
 
 class TestRemoveAction:
     def test_default_modifier(self):

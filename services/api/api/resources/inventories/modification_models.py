@@ -58,6 +58,9 @@ EQUALITY_ONLY_ATTRIBUTES = {
 # tree_id range: 1 … the int32 maximum (the voxel `tree_id` band uses 0 as nodata).
 MAX_TREE_ID = 2_147_483_647
 
+# Species codes are stored as 64-bit integers.
+MAX_SPECIES_CODE = 2**63 - 1
+
 
 class InventoryModificationCondition(BaseModel):
     """Condition that checks a tree attribute against a value.
@@ -78,8 +81,9 @@ class InventoryModificationCondition(BaseModel):
         ...,
         description=(
             "The comparison operator that tests the attribute against `value` "
-            "(e.g. `le` selects trees where attribute ≤ value). Conditions only "
-            "select trees; they do not change data."
+            "(e.g. `le` selects trees where attribute ≤ value). A tree with no "
+            "value for the attribute never matches, also with `ne`. Conditions "
+            "only select trees; they do not change data."
         ),
     )
     value: int | float | str | list[int | float | str] = Field(
@@ -174,7 +178,8 @@ class InventoryExpressionCondition(BaseModel):
     """Boolean expression condition evaluated against tree attributes.
 
     Expressions use native units (cm, m). No unit field
-    is provided — convert values in the expression yourself.
+    is provided — convert values in the expression yourself. A tree with no
+    value for an attribute that the expression uses never matches.
 
     Example: "dbh < 5 and height < 2"
     """
@@ -229,7 +234,11 @@ class InventoryModificationAction(BaseModel):
         ),
     )
     value: int | float | str = Field(
-        ..., description="The value to use with the modifier"
+        ...,
+        description=(
+            "The value to use with the modifier. Must be a number, and a whole "
+            "number for `fia_species_code`."
+        ),
     )
     unit: str | None = Field(
         default=None,
@@ -245,6 +254,21 @@ class InventoryModificationAction(BaseModel):
                 "tree_id cannot be modified; it only selects trees in conditions"
             )
         return v
+
+    @model_validator(mode="after")
+    def validate_value_is_a_number(self):
+        """Every attribute is a number, and a species code is a whole number
+        that fits its column."""
+        if isinstance(self.value, str):
+            raise ValueError(f"value must be a number, got {self.value!r}")
+        if self.attribute == InventoryAttribute.fia_species_code:
+            if isinstance(self.value, float) and not self.value.is_integer():
+                raise ValueError(
+                    f"fia_species_code needs a whole number, got {self.value}"
+                )
+            if abs(self.value) > MAX_SPECIES_CODE:
+                raise ValueError("fia_species_code is too large to store")
+        return self
 
     @model_validator(mode="after")
     def validate_divide_by_zero(self):
@@ -446,3 +470,34 @@ class InventoryModification(BaseModel):
         if has_remove and len(self.actions) > 1:
             raise ValueError("RemoveAction must be the sole action if present")
         return self
+
+    def replaced_columns(self) -> set[str]:
+        """Inventory columns this rule sets with `replace`."""
+        return {
+            action.attribute
+            for action in self.actions
+            if action.modifier == Modifier.replace
+        }
+
+    def required_columns(self) -> set[str]:
+        """Inventory columns this rule reads: those its conditions test and
+        those its arithmetic actions change. Spatial conditions read only the
+        position, which every inventory has."""
+        required = set()
+        for condition in self.conditions:
+            if isinstance(condition, InventoryModificationCondition):
+                required.add(condition.attribute)
+            elif isinstance(condition, InventoryExpressionCondition):
+                tree = ast.parse(condition.expression, mode="eval")
+                required |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+
+        # Actions run in order, so one can read a column an earlier one set.
+        replaced = set()
+        for action in self.actions:
+            if isinstance(action, RemoveAction):
+                continue
+            if action.modifier == Modifier.replace:
+                replaced.add(action.attribute)
+            elif action.attribute not in replaced:
+                required.add(action.attribute)
+        return required

@@ -473,6 +473,40 @@ class TestApplyModificationsInPlace:
         )
         assert response.status_code == 422
 
+    @pytest.mark.parametrize("value", ["122", ["122"]], ids=["text", "text_in_list"])
+    def test_text_condition_value_returns_422(
+        self, client, domain_for_testing, source_inventory, firestore_client, value
+    ):
+        """A text value is rejected and nothing is queued: `ne "122"` matches
+        every tree, so the rule would remove them all (#882)."""
+        response = client.post(
+            self.route(domain_for_testing["id"], source_inventory["id"]),
+            json={
+                "modifications": [
+                    {
+                        "conditions": {
+                            "attribute": "fia_species_code",
+                            "operator": "ne",
+                            "value": value,
+                        },
+                        "actions": {"modifier": "remove"},
+                    }
+                ]
+            },
+        )
+        assert response.status_code == 422
+        messages = [error["msg"] for error in response.json()["detail"]]
+        assert "Input should be a valid number" in messages
+
+        doc = (
+            firestore_client.collection(INVENTORIES_COLLECTION)
+            .document(source_inventory["id"])
+            .get()
+            .to_dict()
+        )
+        assert doc["status"] == "completed"
+        assert "pending_modifications" not in doc
+
     def test_incompatible_unit_returns_422(
         self, client, domain_for_testing, source_inventory
     ):

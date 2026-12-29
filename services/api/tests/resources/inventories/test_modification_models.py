@@ -128,6 +128,28 @@ class TestInventoryModificationCondition:
         )
         assert cond.value == [5.0, 10.0]
 
+    @pytest.mark.parametrize("attribute", InventoryAttribute)
+    @pytest.mark.parametrize(
+        "value",
+        ["122", ["122"], [122, "202"], True],
+        ids=["text", "text_in_list", "text_after_number", "boolean"],
+    )
+    def test_value_that_is_not_a_number_rejected(self, attribute, value):
+        """Every attribute is a number. Text is an error: it is not stored as
+        text and not converted to a number (#882)."""
+        with pytest.raises(ValidationError, match="valid number"):
+            InventoryModificationCondition(
+                attribute=attribute, operator="ne", value=value
+            )
+
+    @pytest.mark.parametrize("value", [122, 122.0, 20.5, [122, 202], [5, 10.5]])
+    def test_number_value_kept_as_sent(self, value):
+        """An integer stays an integer and a float stays a float."""
+        cond = InventoryModificationCondition(
+            attribute="dbh", operator="eq", value=value
+        )
+        assert repr(cond.value) == repr(value)
+
 
 class TestInventoryExpressionCondition:
     def test_valid_expression(self):
@@ -578,16 +600,8 @@ class TestTreeIdAttribute:
 
     @pytest.mark.parametrize(
         "value",
-        [1.5, "12", [1, 2.5], [1, "x"], -1, 0, [1, 2_147_483_648]],
-        ids=[
-            "float",
-            "string",
-            "list_float",
-            "list_string",
-            "negative",
-            "zero",
-            "over_int32",
-        ],
+        [1.5, [1, 2.5], -1, 0, [1, 2_147_483_648]],
+        ids=["float", "list_float", "negative", "zero", "over_int32"],
     )
     def test_out_of_range_values_rejected(self, value):
         with pytest.raises(ValidationError, match="tree_id values"):
@@ -708,3 +722,22 @@ class TestCrownRatioNotAnAttribute:
         message = str(exc.value)
         assert "crown_ratio" in message
         assert "crown_base_height" in message
+
+
+class TestTextConditionValue:
+    @pytest.mark.parametrize("request_name", REQUEST_BUILDERS)
+    @pytest.mark.parametrize("value", ["122", ["122"]], ids=["text", "text_in_list"])
+    def test_requests_reject_text(self, request_name, value):
+        """Every request that takes modifications rejects text (#882)."""
+        mods = [
+            {
+                "conditions": {
+                    "attribute": "fia_species_code",
+                    "operator": "ne",
+                    "value": value,
+                },
+                "actions": {"modifier": "remove"},
+            }
+        ]
+        with pytest.raises(ValidationError, match="valid number"):
+            REQUEST_BUILDERS[request_name](mods)

@@ -84,7 +84,7 @@ async def apply_modifications(
       `fia_species_code`, `tree_id`
     - `operator`: `eq`, `ne`, `gt`, `lt`, `ge`, `le`
       (`fia_species_code` and `tree_id` only support `eq`/`ne`)
-    - `value`: number, string, or list for `eq`/`ne`
+    - `value`: number, or a list of numbers for `eq`/`ne`
     - `unit`: (optional) pint-compatible unit string (e.g., `"in"`, `"ft"`)
 
     To select individual trees, test `tree_id` against a list of IDs: with

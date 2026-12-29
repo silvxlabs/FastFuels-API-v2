@@ -17,6 +17,8 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictFloat,
+    StrictInt,
     field_validator,
     model_validator,
 )
@@ -82,7 +84,7 @@ class InventoryModificationCondition(BaseModel):
             "select trees; they do not change data."
         ),
     )
-    value: int | float | str | list[int | float | str] = Field(
+    value: StrictInt | StrictFloat | list[StrictInt | StrictFloat] = Field(
         ...,
         description=(
             "The value(s) to compare against. A list with `eq` matches any of "

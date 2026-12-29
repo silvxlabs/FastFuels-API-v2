@@ -358,6 +358,20 @@ def _is_plain_integer(da: xr.DataArray) -> bool:
     )
 
 
+def _merge_nodata(ds: xr.Dataset) -> None:
+    """Make decoded variables save all their missing cells as one nodata value.
+
+    Decoding turns `missing_value` and `_FillValue` cells into NaN but keeps both
+    in `encoding`. save_zarr can't write two values, and load_zarr reads only
+    `_FillValue`.
+    """
+    for variable in ds.variables.values():
+        encoding = variable.encoding
+        if "missing_value" in encoding:
+            first = np.ravel(encoding["missing_value"])[0]
+            encoding["missing_value"] = encoding.setdefault("_FillValue", first)
+
+
 def _check_netcdf_band(var_name: str, da: xr.DataArray) -> None:
     """Fail unless the variable name is a band key its data and units fit.
 
@@ -422,6 +436,10 @@ def _build_netcdf_dataset(
         decode_cf=False,
         chunks={"y": _CHUNK_SHAPE[0], "x": _CHUNK_SHAPE[1]},
     )
+    # Decoding compares exactly, so a double 1e20 doesn't match float32 cells.
+    for da in ds.values():
+        if "missing_value" in da.attrs and np.issubdtype(da.dtype, np.floating):
+            da.attrs["missing_value"] = da.dtype.type(da.attrs["missing_value"])
     # Decoding a nodata value turns integers into floats, which can't hold every
     # int64. Keep integer bands as stored, as load_zarr reads them.
     as_stored = {name: False for name, da in ds.items() if _is_plain_integer(da)}
@@ -537,6 +555,7 @@ def _build_netcdf_dataset(
         )
 
     _store_unpacked(ds)
+    _merge_nodata(ds)
 
     # Don't stamp grid_mapping into var.attrs. decode_coords="all" above put
     # it in var.encoding already; xarray's CF encoder migrates it to the

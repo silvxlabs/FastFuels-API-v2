@@ -103,6 +103,7 @@ def test_configured_seasonal_version_still_live():
         ("fbfm13", landfire.fetch_fbfm13, "fbfm13"),
         ("fbfm40", landfire.fetch_fbfm40, "fbfm"),
         ("fccs", landfire.fetch_fccs, "fccs"),
+        ("fdist", landfire.fetch_fdist, "fdist"),
     ],
 )
 def test_annual_lfps_available_version(roi, product, fetch_fn, band):

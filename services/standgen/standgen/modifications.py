@@ -231,12 +231,15 @@ def evaluate_attribute_condition(df: pd.DataFrame, condition: dict) -> pd.Series
 
 
 def evaluate_expression(df: pd.DataFrame, expression: str) -> pd.Series:
-    """Evaluate a boolean expression against the DataFrame using pd.eval.
+    """Evaluate an expression against the DataFrame using pd.eval.
 
-    A tree with no value in a column that the expression uses never matches.
+    A tree with no value in a column that the expression uses never matches. If
+    the expression gives a number, every value but zero matches.
     """
     has_values = df[sorted(_expression_columns(expression))].notna().all(axis=1)
-    return df.eval(expression, engine="numexpr") & has_values
+    # The mask goes first: pandas turns the numbers on the right into booleans,
+    # but raises on numbers on the left.
+    return has_values & df.eval(expression, engine="numexpr")
 
 
 def evaluate_spatial_condition(df: pd.DataFrame, cond: dict) -> pd.Series:

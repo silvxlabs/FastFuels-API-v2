@@ -176,6 +176,21 @@ class TestEvaluateExpression:
         df = pd.DataFrame({"dbh": [np.nan, 10.0, 20.0], "height": [10.0, 12.0, 15.0]})
         assert evaluate_expression(df, expression).tolist() == expected
 
+    @pytest.mark.parametrize(
+        "expression, expected",
+        [
+            ("height * (dbh > 15)", [False, False, True]),
+            ("dbh - 10", [False, False, True]),
+            ("dbh", [False, True, True]),
+        ],
+    )
+    def test_number_matches_when_it_is_not_zero(self, expression, expected):
+        """The first tree has no dbh."""
+        df = pd.DataFrame({"dbh": [np.nan, 10.0, 20.0], "height": [10.0, 12.0, 15.0]})
+        mask = evaluate_expression(df, expression)
+        assert mask.dtype == bool
+        assert mask.tolist() == expected
+
 
 class TestBuildConditionMask:
     def test_single_condition(self, sample_df):

@@ -13,6 +13,7 @@ COPY services/treevox/ /app/treevox/
 
 WORKDIR /app/treevox
 
+ENV UV_COMPILE_BYTECODE=1
 RUN uv sync --locked
 
 ENV PYTHONPATH=/app/treevox
@@ -27,4 +28,4 @@ ENV CPL_MACHINE_IS_GCE=YES
 ENV GRPC_VERBOSITY=ERROR
 ENV GRPC_ENABLE_FORK_SUPPORT=0
 
-ENTRYPOINT ["uv", "run", "functions-framework"]
+ENTRYPOINT ["uv", "run", "--no-sync", "functions-framework"]

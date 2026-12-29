@@ -11,14 +11,18 @@ import logging
 import math
 import sys
 import traceback
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import functions_framework
 from flask import Request
 
+from griddle.attributions import add_attributions, source_attributions
 from griddle.dispatch import dispatch_handler, update_grid_metadata
-from griddle.modifications import apply_modifications
-from griddle.storage import delete_zarr, load_zarr, save_zarr
+from griddle.modifications import (
+    apply_in_place_modifications,
+    record_applied_modifications,
+)
+from griddle.storage import delete_zarr, save_zarr
 from griddle.summarize import summarize_dataset
 from lib.config import DOMAINS_COLLECTION, GRIDS_COLLECTION
 from lib.domain_utils import EmptyDomainError, InvalidGeometryError, parse_domain_gdf
@@ -30,6 +34,7 @@ from lib.firestore import (
 )
 from lib.gcs import storage_size
 from lib.grids import compute_chunks_doc
+from lib.layerset_bands import split_legacy_layerset_key
 
 CHUNK_SHAPE = (512, 512)
 
@@ -221,11 +226,12 @@ def _band_nodata(result, key: str):
 
     Reads the value the data actually carries (the source raster's nodata tag,
     or the fill a constructed band uses) — it is not invented. Layerset band
-    keys are ``<var>.<band>`` while nodata lives on the variable, so fall back
-    to the pre-dot variable name. Returns ``None`` when the band has no nodata,
-    or when the sentinel is NaN (which has no JSON representation).
+    keys from before #672 are ``<var>.<band>`` while nodata lives on the
+    variable, so fall back to the variable name. Returns ``None`` when the
+    band has no nodata, or when the sentinel is NaN (which has no JSON
+    representation).
     """
-    var = key if key in result.data_vars else key.rsplit(".", 1)[0]
+    var = key if key in result.data_vars else split_legacy_layerset_key(key)[0]
     if var not in result.data_vars:
         return None
     nodata = result[var].rio.nodata
@@ -330,42 +336,28 @@ def process_grid_request(request: Request):
         completion_extra = None
 
         if pending_modifications:
-            # In-place modification (#277): the grid already has rendered
-            # data. Load its own zarr and apply only the queued delta —
-            # never re-fetch from the upstream source, which may have
-            # drifted and would silently change untouched cells. The .load()
-            # is required: apply_modifications mutates band arrays in place,
-            # which is lost on a lazy (dask-backed) Dataset.
-            update_progress(grid_id, "Applying modifications...", 40)
-            result = load_zarr(grid_id).load()
-            apply_modifications(result, pending_modifications, grid["domain_id"])
-
-            # Merge the applied delta into the cumulative ledger atomically
-            # with status=completed, so the ledger always equals the applied
-            # data (#319). A failed run leaves pending_modifications intact,
-            # keeping the grid retryable.
-            completion_extra = {
-                "modifications": (grid.get("modifications") or [])
-                + pending_modifications,
-                "pending_modifications": [],
-            }
+            # Edit to an existing grid (#277): never re-fetch the source
+            result = apply_in_place_modifications(grid, make_progress_callback(grid_id))
+            completion_extra = record_applied_modifications(grid)
         else:
             # Load and parse domain
             domain_gdf = _load_domain(grid["domain_id"])
 
-            # Dispatch to handler
+            # Dispatch to handler (source handler, then modifications, then
+            # boundary scatter)
             progress_callback = make_progress_callback(grid_id)
             result = dispatch_handler(grid, domain_gdf, progress_callback)
 
             # Write back enriched source metadata (e.g., 3DEP tile provenance)
-            update_grid_metadata(grid_id, {"source": grid["source"]})
-
-            # Apply modifications if present
-            if grid.get("modifications"):
-                update_progress(grid_id, "Applying modifications...", 80)
-                result = apply_modifications(
-                    result, grid["modifications"], grid["domain_id"]
-                )
+            # with the source data's attributions, added to any already on the
+            # grid.
+            attributions = add_attributions(
+                grid.get("attributions"),
+                source_attributions(grid["source"], date.today()),
+            )
+            update_grid_metadata(
+                grid_id, {"source": grid["source"], "attributions": attributions}
+            )
 
         # Compute band summaries and per-band nodata from the final data —
         # after modifications, so both describe what is actually stored —

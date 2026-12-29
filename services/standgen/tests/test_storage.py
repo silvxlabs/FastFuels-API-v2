@@ -8,12 +8,13 @@ No GCP I/O.
 import math
 
 import dask.dataframe as dd
+import fsspec
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 from standgen import storage
-from standgen.storage import _fused_compute, _write_parquet
+from standgen.storage import ROW_GROUP_SIZE, _fused_compute, _write_parquet
 from standgen.summarize import _build_column_stats_graph
 
 from lib.errors import ProcessingError
@@ -71,6 +72,38 @@ class TestWriteParquet:
         assert _schema_names(rewritten_path) == ["x", "y", "height"]
         result = dd.read_parquet(rewritten_path).compute().reset_index(drop=True)
         pd.testing.assert_frame_equal(result, inventory_df)
+
+    def test_caps_row_groups_and_lists_them_in_metadata(self, tmp_path):
+        """A partition over ROW_GROUP_SIZE rows splits into several row groups,
+        and ``_metadata`` lists every one with its file path (#763)."""
+        n_big = 2 * ROW_GROUP_SIZE + 1
+        big = pd.DataFrame({"x": np.arange(n_big, dtype=float)})
+        small = pd.DataFrame({"x": np.arange(10, dtype=float)})
+        ddf = dd.concat(
+            [dd.from_pandas(big, npartitions=1), dd.from_pandas(small, npartitions=1)]
+        )
+        path = tmp_path / "inv"
+        _write_parquet(ddf, str(path)).compute()
+
+        metadata = pq.read_metadata(path / "_metadata")
+        listed: dict[str, list[int]] = {}
+        for i in range(metadata.num_row_groups):
+            rg = metadata.row_group(i)
+            listed.setdefault(rg.column(0).file_path, []).append(rg.num_rows)
+
+        files = sorted(p.name for p in path.glob("*.parquet"))
+        assert sorted(listed) == files
+        for name in files:
+            file_md = pq.read_metadata(path / name)
+            assert listed[name] == [
+                file_md.row_group(j).num_rows for j in range(file_md.num_row_groups)
+            ]
+        assert max(n for counts in listed.values() for n in counts) <= ROW_GROUP_SIZE
+        assert sorted(listed.values(), key=len) == [
+            [10],
+            [ROW_GROUP_SIZE, ROW_GROUP_SIZE, 1],
+        ]
+        assert metadata.num_rows == n_big + 10
 
 
 class TestComputeWriteAndStats:
@@ -152,3 +185,83 @@ def test_load_tree_table_unsupported_version():
     with pytest.raises(ProcessingError) as exc_info:
         storage.load_tree_table("1999", np.array([1]))
     assert exc_info.value.code == "UNSUPPORTED_VERSION"
+
+
+class TestReplaceSwapRecovery:
+    """The in-place swap deletes live before copying staging over it, so after a
+    failed copy staging is the only complete copy and a retry must not delete it
+    (#647). Runs against a local filesystem standing in for the bucket."""
+
+    @pytest.fixture
+    def bucket(self, monkeypatch, tmp_path):
+        fs = fsspec.filesystem("file")
+
+        def local(uri):
+            return uri.removeprefix("gs://")
+
+        monkeypatch.setattr(storage, "INVENTORIES_BUCKET", str(tmp_path))
+        monkeypatch.setattr(storage, "get_gcsfs_client", lambda: fs)
+        monkeypatch.setattr(storage, "exists", lambda uri: fs.exists(local(uri)))
+        monkeypatch.setattr(
+            storage, "delete_directory", lambda uri: fs.rm(local(uri), recursive=True)
+        )
+        monkeypatch.setattr(
+            storage,
+            "_build_delayed_graph",
+            lambda ddf, path, *a: (
+                _write_parquet(ddf, local(path)).compute(),
+                {},
+                None,
+            )[1:],
+        )
+        return tmp_path
+
+    def test_retry_after_failed_copy_keeps_only_complete_copy(
+        self, bucket, inventory_df, monkeypatch
+    ):
+        live = bucket / "inv"
+        staging = bucket / "inv__rev"
+        _write_parquet(dd.from_pandas(inventory_df, npartitions=1), str(live)).compute()
+        modified = inventory_df.assign(height=inventory_df["height"] * 2)
+
+        fs = storage.get_gcsfs_client()
+
+        def copy_one_file_then_fail(src, dst, recursive):
+            fs.makedirs(dst, exist_ok=True)
+            fs.cp_file(f"{src}/_metadata", f"{dst}/_metadata")
+            raise OSError("transient copy failure")
+
+        with monkeypatch.context() as m:
+            m.setattr(fs, "copy", copy_one_file_then_fail)
+            with pytest.raises(OSError):
+                storage.save_parquet_replace_with_summary(
+                    "inv", dd.from_pandas(modified, npartitions=2), []
+                )
+
+        # Cloud Tasks retry: the handler re-reads the (now partial) live data.
+        with pytest.raises(ProcessingError) as exc_info:
+            storage.save_parquet_replace_with_summary(
+                "inv", dd.from_pandas(inventory_df.iloc[:1], npartitions=1), []
+            )
+
+        assert exc_info.value.code == "INVENTORY_REWRITE_INCOMPLETE"
+        recovered = dd.read_parquet(str(staging)).compute().reset_index(drop=True)
+        pd.testing.assert_frame_equal(recovered, modified)
+
+    def test_unfinished_staging_from_failed_write_is_cleared(
+        self, bucket, inventory_df
+    ):
+        live = bucket / "inv"
+        staging = bucket / "inv__rev"
+        _write_parquet(dd.from_pandas(inventory_df, npartitions=1), str(live)).compute()
+        staging.mkdir()
+        (staging / "part.7.parquet").write_bytes(b"partial")  # died before _metadata
+        modified = inventory_df.assign(height=inventory_df["height"] * 2)
+
+        storage.save_parquet_replace_with_summary(
+            "inv", dd.from_pandas(modified, npartitions=2), []
+        )
+
+        assert not staging.exists()
+        result = dd.read_parquet(str(live)).compute().reset_index(drop=True)
+        pd.testing.assert_frame_equal(result, modified)

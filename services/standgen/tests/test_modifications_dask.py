@@ -15,7 +15,9 @@ import dask.dataframe as dd
 import numpy as np
 import pandas as pd
 import pytest
-from standgen.modifications import apply_modifications
+from standgen.modifications import add_live_fuel_moisture, apply_modifications
+
+from lib.errors import ProcessingError
 
 
 @pytest.fixture
@@ -38,6 +40,7 @@ def sample_ddf():
             "crown_ratio": rng.uniform(0.05, 0.95, n),
         }
     )
+    df["crown_base_height"] = df["height"] * (1.0 - df["crown_ratio"])
     return dd.from_pandas(df, npartitions=5)
 
 
@@ -108,14 +111,14 @@ class TestDaskRemove:
         """Expression-based remove works through map_partitions."""
         mods = [
             {
-                "conditions": [{"expression": "height * crown_ratio < 1.0"}],
+                "conditions": [{"expression": "height - crown_base_height < 1.0"}],
                 "actions": [{"modifier": "remove"}],
             }
         ]
 
         original = sample_ddf.compute()
         expected_remaining = len(
-            original[~(original["height"] * original["crown_ratio"] < 1.0)]
+            original[~(original["height"] - original["crown_base_height"] < 1.0)]
         )
 
         result = sample_ddf.map_partitions(apply_modifications, mods).compute()
@@ -265,24 +268,27 @@ class TestDaskModify:
         expected_sum = original["dbh"].sum() + len(original) * 2.54
         assert abs(result["dbh"].sum() - expected_sum) < 0.1
 
-    def test_clamp_crown_ratio(self, sample_ddf):
-        """Crown ratio clamping works through map_partitions."""
+    def test_clamp_crown_base_height(self, sample_ddf):
+        """Crown base clamping to [0, height] works through map_partitions."""
         mods = [
             {
                 "conditions": [
-                    {"attribute": "crown_ratio", "operator": "gt", "value": 0.0}
+                    {"attribute": "crown_base_height", "operator": "gt", "value": 0.0}
                 ],
                 "actions": [
-                    {"attribute": "crown_ratio", "modifier": "add", "value": 2.0}
+                    {
+                        "attribute": "crown_base_height",
+                        "modifier": "add",
+                        "value": 100.0,
+                    }
                 ],
             }
         ]
 
         result = sample_ddf.map_partitions(apply_modifications, mods).compute()
 
-        # All values should be clamped to [0, 1]
-        assert (result["crown_ratio"] >= 0).all()
-        assert (result["crown_ratio"] <= 1.0).all()
+        assert (result["crown_base_height"] >= 0).all()
+        assert (result["crown_base_height"] == result["height"]).all()
 
     def test_clamp_dbh_non_negative(self, sample_ddf):
         """DBH clamping at 0 works through map_partitions."""
@@ -539,3 +545,143 @@ class TestDaskEquivalence:
         )
 
         pd.testing.assert_frame_equal(dask_result, pandas_result)
+
+
+class TestAddLiveFuelMoisture:
+    """`live_fuel_moisture` is optional, so a rule can name it before it exists."""
+
+    COLUMNS = [{"key": "dbh", "type": "continuous", "unit": "cm"}]
+    COLUMN = {"key": "live_fuel_moisture", "type": "continuous", "unit": "%"}
+    REPLACE = {
+        "conditions": [{"attribute": "dbh", "operator": "gt", "value": 40.0}],
+        "actions": [
+            {"attribute": "live_fuel_moisture", "modifier": "replace", "value": 90}
+        ],
+    }
+
+    @staticmethod
+    def _remove_where(operator, value):
+        return {
+            "conditions": [
+                {
+                    "attribute": "live_fuel_moisture",
+                    "operator": operator,
+                    "value": value,
+                }
+            ],
+            "actions": [{"modifier": "remove"}],
+        }
+
+    def test_action_sets_matching_trees_and_leaves_the_rest_null(self, sample_ddf):
+        ddf, columns = add_live_fuel_moisture(sample_ddf, self.COLUMNS, [self.REPLACE])
+        result = ddf.map_partitions(apply_modifications, [self.REPLACE]).compute()
+
+        assert columns == [*self.COLUMNS, self.COLUMN]
+        assert self.COLUMNS == [{"key": "dbh", "type": "continuous", "unit": "cm"}]
+        assert result["live_fuel_moisture"].dtype == np.float64
+        matched = result["dbh"] > 40.0
+        assert 0 < matched.sum() < len(result)
+        assert (result.loc[matched, "live_fuel_moisture"] == 90).all()
+        assert result.loc[~matched, "live_fuel_moisture"].isna().all()
+
+    def test_empty_partition_has_the_same_columns(self, sample_ddf):
+        """`apply_modifications` returns an empty partition as it is, so the
+        column must be there before."""
+        only_first = sample_ddf.map_partitions(lambda df: df[df.index < 20])
+        ddf, _ = add_live_fuel_moisture(only_first, self.COLUMNS, [self.REPLACE])
+
+        parts = [
+            apply_modifications(ddf.get_partition(i).compute(), [self.REPLACE])
+            for i in range(ddf.npartitions)
+        ]
+        assert [len(p) for p in parts] == [20, 0, 0, 0, 0]
+        for part in parts:
+            assert list(part.columns) == [*sample_ddf.columns, "live_fuel_moisture"]
+            assert part["live_fuel_moisture"].dtype == np.float64
+
+    @pytest.mark.parametrize("padded", [False, True], ids=["absent", "padded"])
+    @pytest.mark.parametrize(
+        "operator, value", [("ne", 90), ("ne", [80, 90]), ("lt", 80), ("eq", 80)]
+    )
+    def test_condition_on_the_missing_column_fails(
+        self, sample_ddf, operator, value, padded
+    ):
+        """An empty value is "not 90", so the rule would remove every tree.
+        `padded`: an upload stores an empty column that it does not list."""
+        if padded:
+            sample_ddf = sample_ddf.assign(live_fuel_moisture=np.nan)
+        rules = [self._remove_where(operator, value)]
+        with pytest.raises(ProcessingError) as exc:
+            add_live_fuel_moisture(sample_ddf, self.COLUMNS, rules)
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+        assert "live_fuel_moisture" in exc.value.message
+
+    def test_condition_before_the_rule_that_sets_the_column_fails(self, sample_ddf):
+        rules = [self._remove_where("ne", 90), self.REPLACE]
+        with pytest.raises(ProcessingError) as exc:
+            add_live_fuel_moisture(sample_ddf, self.COLUMNS, rules)
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+
+    def test_condition_and_action_in_one_rule_fails(self, sample_ddf):
+        """A rule tests its conditions before its actions set the column."""
+        rule = {**self._remove_where("ne", 90), "actions": self.REPLACE["actions"]}
+        with pytest.raises(ProcessingError) as exc:
+            add_live_fuel_moisture(sample_ddf, self.COLUMNS, [rule])
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+
+    def test_condition_after_the_rule_that_sets_the_column(self, sample_ddf):
+        rules = [self.REPLACE, self._remove_where("eq", 90)]
+        ddf, columns = add_live_fuel_moisture(sample_ddf, self.COLUMNS, rules)
+        result = ddf.map_partitions(apply_modifications, rules).compute()
+
+        dbh = sample_ddf["dbh"].compute()
+        assert 0 < len(result) == (dbh <= 40.0).sum()
+        assert columns == [*self.COLUMNS, self.COLUMN]
+
+    def test_condition_on_a_listed_column(self, sample_ddf):
+        ddf = sample_ddf.assign(live_fuel_moisture=sample_ddf["dbh"])
+        listed = [*self.COLUMNS, self.COLUMN]
+        rules = [self._remove_where("lt", 40)]
+        ddf, columns = add_live_fuel_moisture(ddf, listed, rules)
+        result = ddf.map_partitions(apply_modifications, rules).compute()
+
+        assert 0 < len(result) < len(sample_ddf)
+        assert (result["live_fuel_moisture"] >= 40).all()
+        assert columns is listed
+
+    def test_existing_values_are_kept(self, sample_ddf):
+        ddf = sample_ddf.assign(live_fuel_moisture=120.0)
+        listed = [*self.COLUMNS, self.COLUMN]
+        result, columns = add_live_fuel_moisture(ddf, listed, [self.REPLACE])
+
+        assert result is ddf
+        assert columns is listed
+
+    def test_column_in_the_data_but_not_in_the_list(self, sample_ddf):
+        """An upload pads the data with an empty column that it does not list."""
+        ddf = sample_ddf.assign(live_fuel_moisture=np.nan)
+        result, columns = add_live_fuel_moisture(ddf, self.COLUMNS, [self.REPLACE])
+
+        assert result is ddf
+        assert columns == [*self.COLUMNS, self.COLUMN]
+
+    def test_other_rules_change_nothing(self, sample_ddf):
+        rules = [
+            {
+                "conditions": [
+                    {"attribute": "dbh", "operator": "lt", "value": 5.0},
+                    {"expression": "height / dbh > 5"},
+                    {"source": "geometry", "operator": "within", "geometry": {}},
+                ],
+                "actions": [
+                    {"attribute": "height", "modifier": "multiply", "value": 0.9}
+                ],
+            },
+            {"conditions": [], "actions": [{"modifier": "remove"}]},
+        ]
+        for modifications in (rules, []):
+            ddf, columns = add_live_fuel_moisture(
+                sample_ddf, self.COLUMNS, modifications
+            )
+            assert ddf is sample_ddf
+            assert columns is self.COLUMNS

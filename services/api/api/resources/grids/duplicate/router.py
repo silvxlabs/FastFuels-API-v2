@@ -69,11 +69,18 @@ async def _copy_grid_data(source_id: str, new_id: str, source_checksum: str) -> 
                 f"Source grid {source_id} was deleted or modified during the copy."
             )
 
-        await update_document_async(
-            COLLECTION,
-            new_id,
-            {"status": JobStatus.completed.value, "modified_on": datetime.now()},
-        )
+        try:
+            await update_document_async(
+                COLLECTION,
+                new_id,
+                {"status": JobStatus.completed.value, "modified_on": datetime.now()},
+            )
+        except NotFound:
+            # The new grid was deleted before the copy finished.
+            logger.info(
+                "Duplicate target %s no longer exists; skipping completion update",
+                new_id,
+            )
     except Exception:
         logger.exception("Failed to copy grid data %s -> %s", source_id, new_id)
         try:

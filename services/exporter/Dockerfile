@@ -10,6 +10,7 @@ COPY services/exporter/ /app/exporter/
 
 WORKDIR /app/exporter
 
+ENV UV_COMPILE_BYTECODE=1
 RUN uv sync --locked
 
 ENV PYTHONPATH=/app/exporter
@@ -18,4 +19,4 @@ ENV FUNCTION_SOURCE=exporter/main.py
 ENV FUNCTION_SIGNATURE_TYPE=http
 ENV CPL_MACHINE_IS_GCE=YES
 
-ENTRYPOINT ["uv", "run", "functions-framework"]
+ENTRYPOINT ["uv", "run", "--no-sync", "functions-framework"]

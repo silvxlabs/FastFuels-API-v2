@@ -5,10 +5,12 @@ Router for the Grid resource with standard CRUD endpoints.
 Product-specific endpoints (FBFM40, Topography, etc.) are in their respective subdirectories.
 """
 
+import asyncio
 import math
 from datetime import datetime
 
 import numpy as np
+import orjson
 from fastapi import (
     APIRouter,
     HTTPException,
@@ -89,27 +91,24 @@ def _check_size(actual: int, limit: int, what: str, hint: str) -> None:
         )
 
 
-def _json_values(flat: np.ndarray) -> list:
-    """Flatten a 1D array to JSON scalars, non-finite floats becoming ``None``.
+def _json_array(flat: np.ndarray) -> np.ndarray:
+    """Prepare a 1D array for ``orjson.OPT_SERIALIZE_NUMPY``.
 
-    NaN and ±Inf have no JSON representation and the response is serialized
-    with ``allow_nan=False``, so a float band's missing cells would otherwise
-    raise inside the encoder and surface as a bare 500 (issue #487). Integer
-    bands skip the scan; a float band with every cell present pays only a
-    vectorized ``isfinite`` pass, and only the offending cells are rewritten.
+    orjson reads only native-endian, C-contiguous buffers, and writes NaN and
+    ±Inf as ``null``, so a float band's missing cells need no rewrite (issue
+    #487). Bool is widened to float64 to keep the ``1.0``/``0.0`` the Pydantic
+    encoder emitted.
     """
-    values = flat.tolist()
-    if flat.dtype.kind == "f":
-        for index in np.flatnonzero(~np.isfinite(flat)).tolist():
-            values[index] = None
-    return values
+    if flat.dtype == np.bool_:
+        flat = flat.astype(np.float64)
+    return np.ascontiguousarray(flat, dtype=flat.dtype.newbyteorder("="))
 
 
 def _json_scalar(value: float | int | None) -> float | int | None:
     """``None`` for a non-finite fill value, which JSON cannot represent.
 
     Float grids are stored with ``fill_value`` NaN, so this is the scalar
-    counterpart to `_json_values`.
+    counterpart to `_json_array`.
     """
     if isinstance(value, float) and not math.isfinite(value):
         return None
@@ -696,10 +695,23 @@ async def get_grid_data_json(
     data, array, meta = await _read_grid_chunk(
         request, domain, grid_id, band, chunk_index
     )
+    raw_fill = getattr(getattr(array, "metadata", None), "fill_value", None)
+    fill_value = raw_fill.item() if hasattr(raw_fill, "item") else raw_fill
+    body = await asyncio.to_thread(
+        _grid_data_json_body, data, meta, fill_value, array_format, order
+    )
+    return Response(content=body, media_type="application/json")
 
+
+def _grid_data_json_body(
+    data: np.ndarray,
+    meta: GridDataChunkMetadata,
+    fill_value: float | int | None,
+    array_format: GridDataArrayFormat,
+    order: GridDataOrder,
+) -> bytes:
+    # Pydantic builds everything but the arrays, which orjson reads directly.
     if array_format == GridDataArrayFormat.sparse:
-        raw_fill = getattr(getattr(array, "metadata", None), "fill_value", None)
-        fill_value = raw_fill.item() if hasattr(raw_fill, "item") else raw_fill
         indices, values = _sparse_components(data, fill_value, order)
         _check_size(
             2 * len(indices),
@@ -707,33 +719,33 @@ async def get_grid_data_json(
             "Sparse JSON grid data",
             "Request /binary or a smaller chunk.",
         )
-        return GridDataResponse(
-            shape=list(data.shape),
-            order=order.value,
-            metadata=meta,
-            data=SparseGridData(
-                format="sparse",
-                fill_value=_json_scalar(fill_value),
-                indices=indices.tolist(),
-                values=_json_values(values),
-            ),
+        payload = SparseGridData(
+            format="sparse",
+            fill_value=_json_scalar(fill_value),
+            indices=[],
+            values=[],
         )
-
-    _check_size(
-        data.size,
-        MAX_JSON_SCALARS,
-        "Dense JSON grid data",
-        "Request array_format=sparse, /binary, or a smaller chunk.",
-    )
-    return GridDataResponse(
+        arrays = {"indices": indices, "values": values}
+    else:
+        _check_size(
+            data.size,
+            MAX_JSON_SCALARS,
+            "Dense JSON grid data",
+            "Request array_format=sparse, /binary, or a smaller chunk.",
+        )
+        payload = DenseGridData(format="dense", values=[])
+        arrays = {"values": data.ravel(order=order.value)}
+    body = GridDataResponse(
         shape=list(data.shape),
         order=order.value,
         metadata=meta,
-        data=DenseGridData(
-            format="dense",
-            values=_json_values(data.ravel(order=order.value)),
-        ),
-    )
+        data=payload,
+    ).model_dump(mode="json")
+    body["data"].update({key: _json_array(value) for key, value in arrays.items()})
+    if body["data"].get("fill_value") is not None and data.dtype.kind == "f":
+        # Print the fill in the band's own precision, matching the values.
+        body["data"]["fill_value"] = data.dtype.type(body["data"]["fill_value"])
+    return orjson.dumps(body, option=orjson.OPT_SERIALIZE_NUMPY)
 
 
 class BinaryResponse(Response):
@@ -885,45 +897,25 @@ async def get_grid_data_binary(
     )
 
 
-router.include_router(
-    grid_exports_router, prefix="/{grid_id}/exports", tags=["Grids - Exports"]
-)
+router.include_router(grid_exports_router, prefix="/{grid_id}/exports")
 router.include_router(duplicate_router, prefix="/{grid_id}/duplicate")
-router.include_router(
-    modifications_router,
-    prefix="/{grid_id}/modifications",
-    tags=["Grids - Modifications"],
-)
-router.include_router(
-    landscape_export_router,
-    prefix="/exports/landscape",
-    tags=["Grids - Exports"],
-)
-router.include_router(
-    quicfire_export_router,
-    prefix="/exports/quicfire",
-    tags=["Grids - Exports"],
-)
-router.include_router(
-    disturbance_router, prefix="/disturbance", tags=["Grids - Disturbance"]
-)
-router.include_router(fbfm13_router, prefix="/fbfm13", tags=["Grids - FBFM13"])
-router.include_router(fbfm40_router, prefix="/fbfm40", tags=["Grids - FBFM40"])
-router.include_router(fccs_router, prefix="/fccs", tags=["Grids - FCCS"])
-router.include_router(
-    fuel_moisture_router, prefix="/fuel-moisture", tags=["Grids - Fuel Moisture"]
-)
-router.include_router(
-    topography_router, prefix="/topography", tags=["Grids - Topography"]
-)
-router.include_router(pim_router, prefix="/pim", tags=["Grids - PIM"])
-router.include_router(canopy_router, prefix="/canopy", tags=["Grids - Canopy"])
-router.include_router(compose_router, prefix="/compose", tags=["Grids - Compose"])
-router.include_router(duet_router, prefix="/duet", tags=["Grids - DUET"])
+router.include_router(modifications_router, prefix="/{grid_id}/modifications")
+router.include_router(landscape_export_router, prefix="/exports/landscape")
+router.include_router(quicfire_export_router, prefix="/exports/quicfire")
+router.include_router(disturbance_router, prefix="/disturbance")
+router.include_router(fbfm13_router, prefix="/fbfm13")
+router.include_router(fbfm40_router, prefix="/fbfm40")
+router.include_router(fccs_router, prefix="/fccs")
+router.include_router(fuel_moisture_router, prefix="/fuel-moisture")
+router.include_router(topography_router, prefix="/topography")
+router.include_router(pim_router, prefix="/pim")
+router.include_router(canopy_router, prefix="/canopy")
+router.include_router(compose_router, prefix="/compose")
+router.include_router(duet_router, prefix="/duet")
 router.include_router(lookup_router, prefix="/lookup")
-router.include_router(rasterize_router, prefix="/rasterize", tags=["Grids - Rasterize"])
-router.include_router(resample_router, prefix="/resample", tags=["Grids - Resample"])
+router.include_router(rasterize_router, prefix="/rasterize")
+router.include_router(resample_router, prefix="/resample")
 router.include_router(voxelize_router, prefix="/voxelize")
 router.include_router(solar_router, prefix="/solar")
-router.include_router(uniform_router, prefix="/uniform", tags=["Grids - Uniform"])
-router.include_router(upload_router, prefix="/upload", tags=["Grids - Upload"])
+router.include_router(uniform_router, prefix="/uniform")
+router.include_router(upload_router, prefix="/upload")

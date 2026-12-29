@@ -16,7 +16,6 @@ helpers, each unit-testable without Firestore or the async runtime:
   offset, horizontal coverage (shared `exports.alignment` checks).
 * `_check_3d_role_vertical` — per 3D role: `dz` / `nz` / `z_origin` match
   the fire grid's vertical (the exporter never resamples vertically).
-* `_check_cell_count_cap` — total cell count under the v1 cap.
 * `_make_source` — assemble the persisted `QuicfireExportSource`, whose
   `georeference` is the fire grid the exporter writes onto.
 
@@ -61,9 +60,6 @@ _ROLE_CONTRACT: dict[str, tuple[int, str]] = {
     "surface_savr": (2, "1/m"),
     "topography": (2, "m"),
 }
-
-# Cap matches v1.
-_MAX_CELLS = 50_000_000
 
 
 def _iter_roles(
@@ -125,20 +121,26 @@ def _check_role_contract(grid_data: dict, src: FieldSource, role_name: str) -> N
 def _build_fire_grid(
     request: QuicfireExportRequest,
     domain: dict,
-    canopy_geo: dict,
+    canopy_geo: dict | None,
     alignment_grid_doc: dict | None,
 ) -> dict:
-    """Construct the fire-grid spec. `nz` and `z_origin` always come from the
-    canopy. The vertical cell size `dz` comes from `request.alignment.dz` for
-    the domain target (the exporter later requires the canopy grid's
-    `z_resolution` to match it) and from the canopy for the grid target, which
-    has no `dz` knob. The horizontal lattice comes from `request.alignment`.
+    """Construct the fire-grid spec. `nz` and `z_origin` come from the canopy,
+    or are `1` and `0.0` for a surface-only export (`canopy_geo is None`).
+    The vertical cell size `dz` comes from `request.alignment.dz` (the
+    exporter later requires the canopy grid's `z_resolution` to match it).
+    The grid target's `dz` is optional: if omitted, it comes from the canopy,
+    or is 1.0 for a surface-only export. The horizontal lattice comes from
+    `request.alignment`.
 
     `alignment_grid_doc` must be supplied when
     `request.alignment.target == "grid"` and ignored otherwise.
     """
-    nz = int(canopy_geo["shape"][0])
-    z_origin = float(canopy_geo["z_origin"])
+    if canopy_geo is None:
+        nz = 1
+        z_origin = 0.0
+    else:
+        nz = int(canopy_geo["shape"][0])
+        z_origin = float(canopy_geo["z_origin"])
 
     if isinstance(request.alignment, QUICFireExportAlignmentDomainTarget):
         dz = float(request.alignment.dz)
@@ -147,7 +149,12 @@ def _build_fire_grid(
         assert alignment_grid_doc is not None, (
             "alignment_grid_doc is required when alignment.target='grid'"
         )
-        dz = float(canopy_geo["z_resolution"])
+        if request.alignment.dz is not None:
+            dz = float(request.alignment.dz)
+        elif canopy_geo is not None:
+            dz = float(canopy_geo["z_resolution"])
+        else:
+            dz = 1.0
         lattice = build_grid_lattice(alignment_grid_doc, request.alignment.grid_id)
 
     return lattice | {"nz": nz, "dz": dz, "z_origin": z_origin}
@@ -200,18 +207,6 @@ def _check_3d_role_vertical(
         )
 
 
-def _check_cell_count_cap(fire_grid: dict) -> None:
-    """Reject fire grids that exceed `_MAX_CELLS`."""
-    nx, ny, nz = fire_grid["nx"], fire_grid["ny"], fire_grid["nz"]
-    cells = nx * ny * nz
-    if cells > _MAX_CELLS:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            f"Resolved fire grid has {cells:_} cells "
-            f"(nx={nx}, ny={ny}, nz={nz}); exceeds cap of {_MAX_CELLS:_}.",
-        )
-
-
 def _make_source(
     request: QuicfireExportRequest, domain_id: str, fire_grid: dict
 ) -> QuicfireExportSource:
@@ -258,7 +253,11 @@ async def validate_quicfire_request(
     for role_name, src in roles:
         _check_role_contract(grid_cache[src.grid_id], src, role_name)
 
-    canopy_geo = grid_cache[request.canopy_bulk_density.grid_id]["georeference"]
+    canopy_geo = (
+        None
+        if request.canopy_bulk_density is None
+        else grid_cache[request.canopy_bulk_density.grid_id]["georeference"]
+    )
     alignment_grid_doc = (
         None
         if isinstance(request.alignment, QUICFireExportAlignmentDomainTarget)
@@ -271,5 +270,4 @@ async def validate_quicfire_request(
         _check_role_alignment(grid_data, src, role_name, fire_grid)
         _check_3d_role_vertical(grid_data, src, role_name, fire_grid)
 
-    _check_cell_count_cap(fire_grid)
     return _make_source(request, domain_id, fire_grid)

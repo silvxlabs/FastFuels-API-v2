@@ -16,6 +16,7 @@ independently of multiprocessing and GCS I/O.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import multiprocessing
@@ -23,6 +24,7 @@ import os
 import time
 import zlib
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -30,7 +32,7 @@ import pandas as pd
 import xarray as xr
 
 from lib.inventory_io import read_inventory, require_complete_rows
-from treevox import storage, voxelize
+from treevox import crown_feature, measured_crown, storage, voxelize
 from treevox._worker import run as worker_run
 from treevox.errors import ProcessingError
 
@@ -55,23 +57,30 @@ class BatchStats:
     num_trees: int = 0
     empty_chunks: int = 0
     per_batch: list[dict] = field(default_factory=list)
+    crown_geometry_counts: dict[str, int] | None = None
 
 
 @dataclass
 class VoxelizationResult:
-    """Returned by the voxelization job for persistence in Firestore."""
+    """Returned by the voxelization job for persistence in Firestore.
+
+    `source_updates` holds fields the job resolves and main.py merges into the
+    grid's `source` (the crown geometry counts of a `crown_feature` grid).
+    """
 
     gcs_path: str
     georeference: dict
     chunk_shape: list[int]
+    source_updates: dict | None = None
 
 
 @dataclass
 class GridLayout:
     """Derived layout for a voxelization job.
 
-    Bundles the grid dimensions, requested band keys, chunk sizing, and the
-    deterministic order in which chunks will be processed. Constructed once by
+    Bundles the grid dimensions, requested band keys, chunk sizing, the halo
+    width every chunk buffer and batch union uses, and the deterministic order
+    in which chunks will be processed. Constructed once by
     `_plan_grid_layout` and threaded through the rest of the stages so
     downstream functions take one object instead of ~8 scalars.
     """
@@ -81,6 +90,7 @@ class GridLayout:
     chunk_xy: int
     chunk_shape: tuple[int, int, int]
     chunk_locations: list[tuple[int, int]]
+    halo_cells: int
 
 
 def _pick_worker_count() -> int:
@@ -109,7 +119,9 @@ def _pick_worker_count() -> int:
 
 
 def _load_inventory_dataframe(
-    source: dict, progress: Callable[[str, int | None], None]
+    source: dict,
+    progress: Callable[[str, int | None], None],
+    domain_id: str | None = None,
 ) -> pd.DataFrame:
     """Read the parquet from GCS, filter to live trees, and require complete rows.
 
@@ -119,13 +131,17 @@ def _load_inventory_dataframe(
     progress("Loading inventory...", 5)
     biomass_column = voxelize.foliage_inventory_column(source)
     crown_radius_column = voxelize.max_crown_radius_inventory_column(source)
+    inventory_id = source["source_inventory_id"]
     df = read_inventory(
-        source["source_inventory_id"],
+        inventory_id,
         biomass_column,
         crown_radius_column,
         include_tree_id=True,
+        domain_id=domain_id,
     )
-    require_complete_rows(df, biomass_column)
+    require_complete_rows(
+        df, biomass_column, inventory_id=inventory_id, domain_id=domain_id
+    )
     if df.empty:
         raise ProcessingError(
             code="EMPTY_INVENTORY",
@@ -143,15 +159,62 @@ def _load_inventory_dataframe(
     return df
 
 
-def _plan_grid_layout(grid: dict, domain_gdf, df: pd.DataFrame) -> GridLayout:
-    """Compute grid dimensions, chunk sizing, and the chunk processing order."""
+def _load_measured_crowns(
+    source: dict,
+    df: pd.DataFrame,
+    grid_id: str,
+    progress: Callable[[str, int | None], None],
+) -> tuple[pd.DataFrame, crown_feature.MeasuredFootprints | None]:
+    """Load the crown Feature's footprints for a `crown_feature` grid.
+
+    Returns the inventory with its `_stem_outside_crown` flag and the
+    footprints, or the inventory unchanged and None for a parametric grid.
+    """
+    if measured_crown.crown_geometry_type(source) != "crown_feature":
+        return df, None
+    progress("Loading measured crowns...", 8)
+    measured = crown_feature.load_footprints(
+        source["crown_geometry_source"]["feature_id"], df
+    )
+    df = df.assign(_stem_outside_crown=df["tree_id"].isin(measured.stem_outside))
+    logger.info(
+        f"{len(measured.footprints)} trees have a crown in the Feature; "
+        f"{len(measured.stem_outside)} crowns do not contain their tree's "
+        f"stem and are set aside; {measured.ignored_crowns} crowns have no "
+        "live tree in the inventory and are ignored",
+        extra={"grid_id": grid_id},
+    )
+    tallest = float(df["height"].max())
+    if measured.max_top is not None and measured.max_top > tallest:
+        logger.info(
+            f"Measured crowns raise the grid top from {tallest:g} m, the "
+            f"tallest tree, to {measured.max_top:g} m",
+            extra={"grid_id": grid_id},
+        )
+    return df, measured
+
+
+def _plan_grid_layout(
+    grid: dict,
+    domain_gdf,
+    df: pd.DataFrame,
+    min_top: float | None = None,
+    footprints: dict[int, measured_crown.Footprint] | None = None,
+) -> GridLayout:
+    """Compute grid dimensions, chunk sizing, and the chunk processing order.
+
+    `min_top` raises the grid to the highest measured crown top (m). The halo
+    holds the widest parametric crown and every crown in `footprints`.
+    """
     res = grid["source"]["resolution"]
     if isinstance(res, dict):
         resolution_tuple = (res["horizontal"], res["horizontal"], res["vertical"])
     else:
         resolution_tuple = tuple(res)
     try:
-        dims = voxelize.compute_grid_dimensions(domain_gdf, df, resolution_tuple)
+        dims = voxelize.compute_grid_dimensions(
+            domain_gdf, df, resolution_tuple, min_top=min_top
+        )
     except voxelize.InvalidResolutionError as e:
         raise ProcessingError(
             code="INVALID_RESOLUTION",
@@ -161,10 +224,30 @@ def _plan_grid_layout(grid: dict, domain_gdf, df: pd.DataFrame) -> GridLayout:
         ) from e
 
     requested_keys = [b["key"] for b in grid["bands"]]
+    # The cap has nothing to scale unless a band it scales is requested.
+    if grid["source"].get("max_bulk_density") is not None and (
+        storage.CAPPED_BANDS & set(requested_keys)
+    ):
+        requested_keys.append(voxelize.BULK_DENSITY_TOTAL_KEY)
     hr = dims["hr"]
     nx, ny, nz = dims["nx"], dims["ny"], dims["nz"]
     chunk_xy = min(voxelize.CHUNK_SIZE_HORIZONTAL, nx, ny)
     chunk_shape: tuple[int, int, int] = (nz, chunk_xy, chunk_xy)
+    halo_cells = voxelize.crown_halo_cells(df, grid["source"], hr)
+    if footprints:
+        halo_cells = max(
+            halo_cells, measured_crown.measured_halo_cells(df, footprints, dims)
+        )
+    if halo_cells > voxelize.MAX_HALO_CELLS:
+        raise ProcessingError(
+            code="CROWN_TOO_WIDE",
+            message=f"The widest crown reaches about "
+            f"{halo_cells * hr:g} m from its stem, which is {halo_cells} cells "
+            f"at a horizontal resolution of {hr:g} m. Crowns may reach at most "
+            f"{voxelize.MAX_HALO_CELLS} cells.",
+            suggestion="Use a coarser horizontal resolution, or check the "
+            "inventory and crown Feature for implausibly wide crowns.",
+        )
 
     num_row_chunks = int(math.ceil(ny / chunk_xy))
     num_col_chunks = int(math.ceil(nx / chunk_xy))
@@ -178,7 +261,7 @@ def _plan_grid_layout(grid: dict, domain_gdf, df: pd.DataFrame) -> GridLayout:
         f"Grid dimensions: {nz}x{ny}x{nx} (z, y, x); "
         f"chunk_xy={chunk_xy} ({num_row_chunks}x{num_col_chunks} chunks, "
         f"{num_row_chunks * num_col_chunks} total); "
-        f"hr={hr}m, vr={dims['vr']}m",
+        f"halo={halo_cells} cells; hr={hr}m, vr={dims['vr']}m",
         extra={"grid_id": grid["id"]},
     )
     return GridLayout(
@@ -187,6 +270,7 @@ def _plan_grid_layout(grid: dict, domain_gdf, df: pd.DataFrame) -> GridLayout:
         chunk_xy=chunk_xy,
         chunk_shape=chunk_shape,
         chunk_locations=chunk_locations,
+        halo_cells=halo_cells,
     )
 
 
@@ -430,11 +514,14 @@ def _build_payloads(
     layout: GridLayout,
     source_config: dict,
     grid_id: str,
+    footprints: dict[int, measured_crown.Footprint] | None = None,
 ) -> list[dict]:
     """Split a halo-extended union Dataset into per-chunk worker payloads.
 
     Each payload carries numpy buffers and scalar grid params only (no xarray
-    or custom objects) so it pickles cheaply into spawned workers.
+    or custom objects) so it pickles cheaply into spawned workers. For a
+    `crown_feature` grid (`footprints` not None) it also carries the
+    footprints of the chunk's trees and the job's base seed.
 
     `chunk_indices` maps `(row, col) -> np.ndarray[int64]` of row positions
     into `df` (built once in `_run_voxelization_batches` via
@@ -451,7 +538,7 @@ def _build_payloads(
     payloads: list[dict] = []
     for row, col in batch:
         chunk_y, chunk_x = voxelize.chunk_slice(
-            (row, col), ny, nx, layout.chunk_xy, overlap_cells=voxelize.OVERLAP_CELLS
+            (row, col), ny, nx, layout.chunk_xy, overlap_cells=layout.halo_cells
         )
         rel_y, rel_x = _chunk_relative_slices(chunk_y, chunk_x, union_y, union_x)
         expected_shape = (
@@ -467,24 +554,145 @@ def _build_payloads(
         indices = chunk_indices.get((row, col))
         trees_in_chunk = df.iloc[indices] if indices is not None else df.iloc[0:0]
 
-        payloads.append(
-            {
-                "chunk_location": (row, col),
-                "buffers": buffers,
-                "trees": trees_in_chunk,
-                "hr": hr,
-                "vr": vr,
-                "x_origin": x_origin,
-                "y_origin": y_origin,
-                "source_config": source_config,
-                "chunk_y_start": chunk_y.start,
-                "chunk_x_start": chunk_x.start,
-                "y_slice": chunk_y,
-                "x_slice": chunk_x,
-                "rng_seed": _chunk_rng_seed(base_seed, row, col),
+        payload = {
+            "chunk_location": (row, col),
+            "buffers": buffers,
+            "trees": trees_in_chunk,
+            "hr": hr,
+            "vr": vr,
+            "x_origin": x_origin,
+            "y_origin": y_origin,
+            "source_config": source_config,
+            "chunk_y_start": chunk_y.start,
+            "chunk_x_start": chunk_x.start,
+            "y_slice": chunk_y,
+            "x_slice": chunk_x,
+            "rng_seed": _chunk_rng_seed(base_seed, row, col),
+        }
+        if footprints is not None:
+            payload["footprints"] = {
+                tree_id: footprints[tree_id]
+                for tree_id in map(int, trees_in_chunk["tree_id"])
+                if tree_id in footprints
             }
-        )
+            payload["base_seed"] = base_seed
+        payloads.append(payload)
     return payloads
+
+
+class _InProcessPool:
+    """Stands in for a Pool on one-chunk jobs: `map` runs in this process."""
+
+    def map(self, fn, items):
+        return [fn(item) for item in items]
+
+
+def _overlap(a: slice, b: slice) -> slice | None:
+    start, stop = max(a.start, b.start), min(a.stop, b.stop)
+    return slice(start, stop) if start < stop else None
+
+
+def _relative(s: slice, origin: slice) -> slice:
+    return slice(s.start - origin.start, s.stop - origin.start)
+
+
+class _CarriedUnions:
+    """Builds each batch's union in memory, so the batch loop reads no store.
+
+    The store holds only fill values when the loop starts, and only batch
+    writes change it, in batch order. So a batch's union equals the fill
+    values with the merged union of each earlier batch laid over it, in batch
+    order. Each batch keeps only the cells that later unions overlap: the
+    halo strips.
+    """
+
+    def __init__(self, unions: list[tuple[slice, slice]], nz: int, keys: list[str]):
+        self._unions = unions
+        self._index = {
+            (y.start, y.stop, x.start, x.stop): k for k, (y, x) in enumerate(unions)
+        }
+        self._nz = nz
+        self._keys = keys
+        self._pieces: dict[int, list] = {}
+
+    def union(self, union_y: slice, union_x: slice) -> xr.Dataset:
+        k = self._index[(union_y.start, union_y.stop, union_x.start, union_x.stop)]
+        pieces = self._pieces.pop(k, [])
+        shape = (self._nz, union_y.stop - union_y.start, union_x.stop - union_x.start)
+        data = {}
+        for key in self._keys:
+            dtype, fill = storage.BAND_SPECS[key]
+            arr = np.full(shape, fill, dtype=dtype)
+            for (ys, xs), arrays in pieces:
+                arr[:, _relative(ys, union_y), _relative(xs, union_x)] = arrays[key]
+            data[key] = (("z", "y", "x"), arr)
+        return xr.Dataset(data)
+
+    def keep(self, merged: xr.Dataset, union_y: slice, union_x: slice) -> None:
+        k = self._index[(union_y.start, union_y.stop, union_x.start, union_x.stop)]
+        for later in range(k + 1, len(self._unions)):
+            ys = _overlap(union_y, self._unions[later][0])
+            xs = _overlap(union_x, self._unions[later][1])
+            if ys is None or xs is None:
+                continue
+            rel_y, rel_x = _relative(ys, union_y), _relative(xs, union_x)
+            arrays = {
+                key: merged[key].values[:, rel_y, rel_x].copy() for key in self._keys
+            }
+            self._pieces.setdefault(later, []).append(((ys, xs), arrays))
+
+
+class _BackgroundWriter:
+    """Writes merged unions on one thread while the next batch runs.
+
+    Only one write is in flight, because two writes that share a store chunk
+    would race on its read-modify-write. `submit` waits for the write before.
+    """
+
+    def __init__(self, path: str, grid_id: str):
+        self._path = path
+        self._grid_id = grid_id
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._pending: Future | None = None
+        self.write_time = 0.0
+        self.wait_time = 0.0
+
+    def __enter__(self) -> _BackgroundWriter:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._executor.shutdown(wait=True)
+
+    def submit(
+        self, merged: xr.Dataset, union_y: slice, union_x: slice, label: str
+    ) -> None:
+        self.wait()
+        self._pending = self._executor.submit(
+            self._write, merged, union_y, union_x, label
+        )
+
+    def wait(self) -> None:
+        """Wait for the write in flight; raise its error if it failed."""
+        pending, self._pending = self._pending, None
+        if pending is None:
+            return
+        start = time.monotonic()
+        try:
+            self.write_time += pending.result()
+        finally:
+            self.wait_time += time.monotonic() - start
+
+    def _write(
+        self, merged: xr.Dataset, union_y: slice, union_x: slice, label: str
+    ) -> float:
+        start = time.monotonic()
+        storage.write_union(self._path, merged, union_y, union_x)
+        elapsed = time.monotonic() - start
+        logger.info(
+            f"Combined writing of batch {label} completed in {elapsed:.2f}s",
+            extra={"grid_id": self._grid_id},
+        )
+        return elapsed
 
 
 def _process_batch(
@@ -498,8 +706,15 @@ def _process_batch(
     source: dict,
     grid_id: str,
     path: str,
+    footprints: dict[int, measured_crown.Footprint] | None = None,
+    carried: _CarriedUnions | None = None,
+    writer: _BackgroundWriter | None = None,
 ) -> dict:
     """Run one batch: union-read → split payloads → pool.map → merge → write.
+
+    With `carried`, the union comes from memory instead of a store read, and
+    the merged union is kept for later batches. With `writer`, the write runs
+    in the background and its time is counted by the writer.
 
     Logs three per-batch phase timings (read / process / write) and one
     line per chunk with worker pid + tree count — matches v1's log shape
@@ -511,11 +726,14 @@ def _process_batch(
         dims["ny"],
         dims["nx"],
         layout.chunk_xy,
-        overlap_cells=voxelize.OVERLAP_CELLS,
+        overlap_cells=layout.halo_cells,
     )
 
     read_start = time.monotonic()
-    union_ds = storage.read_union(path, union_y, union_x)
+    if carried is None:
+        union_ds = storage.read_union(path, union_y, union_x)
+    else:
+        union_ds = carried.union(union_y, union_x)
     assert not union_ds.chunks, (
         "read_union must materialize — workers cannot receive lazy dask arrays"
     )
@@ -527,7 +745,16 @@ def _process_batch(
     )
 
     payloads = _build_payloads(
-        batch, union_ds, union_y, union_x, df, chunk_indices, layout, source, grid_id
+        batch,
+        union_ds,
+        union_y,
+        union_x,
+        df,
+        chunk_indices,
+        layout,
+        source,
+        grid_id,
+        footprints,
     )
     num_trees = sum(len(p["trees"]) for p in payloads)
     empty_chunks = sum(1 for p in payloads if len(p["trees"]) == 0)
@@ -571,15 +798,21 @@ def _process_batch(
 
     write_start = time.monotonic()
     merged = storage.masked_merge(union_ds, results, union_y, union_x)
-    storage.write_union(path, merged, union_y, union_x)
-    write_time = time.monotonic() - write_start
-    logger.info(
-        f"Combined writing of batch {batch_idx}/{num_batches} completed in "
-        f"{write_time:.2f}s",
-        extra={"grid_id": grid_id},
-    )
+    if carried is not None:
+        carried.keep(merged, union_y, union_x)
+    if writer is not None:
+        writer.submit(merged, union_y, union_x, f"{batch_idx}/{num_batches}")
+        write_time = 0.0
+    else:
+        storage.write_union(path, merged, union_y, union_x)
+        write_time = time.monotonic() - write_start
+        logger.info(
+            f"Combined writing of batch {batch_idx}/{num_batches} completed in "
+            f"{write_time:.2f}s",
+            extra={"grid_id": grid_id},
+        )
 
-    return {
+    batch_stats = {
         "read_time": read_time,
         "process_time": process_time,
         "write_time": write_time,
@@ -587,6 +820,19 @@ def _process_batch(
         "empty_chunks": empty_chunks,
         "num_chunks": len(batch),
     }
+    if footprints is not None:
+        batch_stats["crown_geometry_counts"] = _sum_counts(
+            r["crown_geometry_counts"] for r in results
+        )
+    return batch_stats
+
+
+def _sum_counts(counts) -> dict[str, int]:
+    total: dict[str, int] = {}
+    for c in counts:
+        for key, value in c.items():
+            total[key] = total.get(key, 0) + int(value)
+    return total
 
 
 def _run_voxelization_batches(
@@ -596,8 +842,15 @@ def _run_voxelization_batches(
     grid_id: str,
     path: str,
     progress: Callable[[str, int | None], None],
+    footprints: dict[int, measured_crown.Footprint] | None = None,
 ) -> BatchStats:
     """Create one persistent Pool and drive every batch through `_process_batch`.
+
+    A one-chunk job skips the Pool and runs its chunk in this process.
+
+    A multi-batch job builds each union in memory (`_CarriedUnions`) and
+    writes each batch in the background (`_BackgroundWriter`). This relies on
+    the store holding only fill values when the loop starts.
 
     `chunk_indices` is precomputed once via `groupby(...).indices` so each
     chunk lookup in `_build_payloads` is O(k) instead of allocating a
@@ -608,10 +861,13 @@ def _run_voxelization_batches(
     """
     chunk_indices = df.groupby(["row_chunk", "col_chunk"], sort=False).indices
 
-    num_workers = _pick_worker_count()
-    batch_size = max(1, num_workers)
     total_chunks = len(layout.chunk_locations)
-    num_batches = max(1, int(math.ceil(total_chunks / batch_size)))
+    # One chunk gains nothing from a pool: spawn start-up and pickling only add cost.
+    in_process = total_chunks == 1
+    num_workers = 1 if in_process else _pick_worker_count()
+    batch_size = max(1, num_workers)
+    batches = voxelize.chunk_batches(layout.chunk_locations, batch_size)
+    num_batches = max(1, len(batches))
     ctx = multiprocessing.get_context("spawn")
 
     logger.info(
@@ -624,12 +880,26 @@ def _run_voxelization_batches(
 
     # One Pool for all batches — per-batch spawning would re-import
     # fastfuels_core N times and dominate wall time.
-    with ctx.Pool(processes=num_workers) as pool:
-        for i in range(num_batches):
-            batch = layout.chunk_locations[i * batch_size : (i + 1) * batch_size]
-            if not batch:
-                continue
+    pool_context = (
+        contextlib.nullcontext(_InProcessPool())
+        if in_process
+        else ctx.Pool(processes=num_workers)
+    )
+    carried = None
+    writer_context = contextlib.nullcontext()
+    if num_batches > 1:
+        dims = layout.dims
+        unions = [
+            voxelize.batch_union_slices(
+                b, dims["ny"], dims["nx"], layout.chunk_xy, layout.halo_cells
+            )
+            for b in batches
+        ]
+        carried = _CarriedUnions(unions, dims["nz"], layout.requested_keys)
+        writer_context = _BackgroundWriter(path, grid_id)
 
+    with pool_context as pool, writer_context as writer:
+        for i, batch in enumerate(batches):
             logger.info(
                 f"Starting batch {i + 1}/{num_batches} with {len(batch)} chunks",
                 extra={"grid_id": grid_id},
@@ -645,8 +915,18 @@ def _run_voxelization_batches(
                 source,
                 grid_id,
                 path,
+                footprints,
+                carried,
+                writer,
             )
 
+            if footprints is not None:
+                stats.crown_geometry_counts = _sum_counts(
+                    [
+                        stats.crown_geometry_counts or {},
+                        batch_stats["crown_geometry_counts"],
+                    ]
+                )
             stats.read_time += batch_stats["read_time"]
             stats.process_time += batch_stats["process_time"]
             stats.write_time += batch_stats["write_time"]
@@ -656,6 +936,14 @@ def _run_voxelization_batches(
 
             pct = 15 + int(75 * (i + 1) / num_batches)
             progress(f"Voxelizing batch {i + 1}/{num_batches}...", pct)
+
+        if writer is not None:
+            writer.wait()
+            stats.write_time += writer.write_time
+            logger.info(
+                f"Waited {writer.wait_time:.2f}s for background writes",
+                extra={"grid_id": grid_id},
+            )
 
     return stats
 
@@ -692,7 +980,9 @@ def voxelize_inventory(
       3. storage.init_store        — write empty zarr metadata.
       4. _prepare_tree_chunks      — cache keys + per-chunk assignment + sort.
       5. _run_voxelization_batches — persistent Pool, batch loop.
-      6. storage.consolidate_metadata + _build_voxelization_result.
+      6. storage.cap_bulk_density   — only with `max_bulk_density` and a
+                                      band it scales.
+      7. _build_voxelization_result.
     """
     grid_id = grid["id"]
     source = grid["source"]
@@ -704,14 +994,23 @@ def voxelize_inventory(
         extra={"grid_id": grid_id},
     )
 
-    df = _load_inventory_dataframe(source, progress)
+    df = _load_inventory_dataframe(source, progress, grid["domain_id"])
     logger.info(
         f"Inventory loaded: {len(df)} trees",
         extra={"grid_id": grid_id},
     )
 
+    df, measured = _load_measured_crowns(source, df, grid_id, progress)
+
     progress("Computing grid extent...", 10)
-    layout = _plan_grid_layout(grid, domain_gdf, df)
+    footprints = measured.footprints if measured else None
+    layout = _plan_grid_layout(
+        grid,
+        domain_gdf,
+        df,
+        min_top=measured.max_top if measured else None,
+        footprints=footprints,
+    )
 
     progress("Initializing zarr store...", 15)
     storage.init_store(
@@ -728,7 +1027,18 @@ def voxelize_inventory(
     )
 
     df = _prepare_tree_chunks(df, layout, source)
-    stats = _run_voxelization_batches(df, layout, source, grid_id, path, progress)
+    stats = _run_voxelization_batches(
+        df, layout, source, grid_id, path, progress, footprints
+    )
+
+    if voxelize.BULK_DENSITY_TOTAL_KEY in layout.requested_keys:
+        progress("Capping bulk density...", 92)
+        cap_start = time.monotonic()
+        storage.cap_bulk_density(path, float(source["max_bulk_density"]))
+        logger.info(
+            f"Capped bulk density in {time.monotonic() - cap_start:.2f}s",
+            extra={"grid_id": grid_id},
+        )
 
     progress("Finalizing...", 95)
     # Metadata was consolidated at init_store time; region writes during the
@@ -748,4 +1058,8 @@ def voxelize_inventory(
     logger.info(f"Total phase time: {phase_total:.2f} seconds", extra=extra)
     logger.info(f"Voxelization job completed in {total_time:.2f} seconds", extra=extra)
 
-    return _build_voxelization_result(layout, path)
+    result = _build_voxelization_result(layout, path)
+    if stats.crown_geometry_counts is not None:
+        logger.info(f"Crown geometry: {stats.crown_geometry_counts}", extra=extra)
+        result.source_updates = {"crown_geometry_counts": stats.crown_geometry_counts}
+    return result

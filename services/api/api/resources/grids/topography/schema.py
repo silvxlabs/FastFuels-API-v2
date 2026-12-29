@@ -4,14 +4,15 @@ api/v2/resources/grids/topography/schema.py
 Schema models for the Topography grid product.
 
 Topography data includes elevation, slope, and aspect. Sourced from
-LANDFIRE at 30m resolution or 3DEP at 1m/10m/30m resolution.
+LANDFIRE at 30m resolution or 3DEP at 1m/2m/10m/30m resolution.
 """
 
 from enum import IntEnum, StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, Field, field_validator
 
+from api.resources.band_metadata import BandEnum, publish_band_defs
 from api.resources.grids.providers.landfire import LandfireSource
 from api.resources.grids.providers.threedep import ThreeDepSource
 from api.resources.grids.schema import (
@@ -29,7 +30,7 @@ class LandfireTopographyVersion(StrEnum):
     v2020 = "2020"
 
 
-class TopographyBand(StrEnum):
+class TopographyBand(BandEnum):
     """Available bands for topographic data."""
 
     elevation = "elevation"
@@ -55,7 +56,7 @@ TOPOGRAPHY_BAND_DEFS = {
     TopographyBand.aspect: {
         "key": "aspect",
         "name": "Aspect",
-        "description": "Downslope compass direction, degrees clockwise from north (0-360).",
+        "description": "Downslope compass direction, degrees clockwise from north (0-360). Flat cells are 0.",
         "type": BandType.continuous,
         "unit": "deg",
     },
@@ -100,19 +101,35 @@ class CreateLandfireTopographyRequest(CreateSourceGridRequestBase):
 
 
 class ThreeDepResolution(IntEnum):
-    """Available resolutions for 3DEP data (meters)."""
+    """3DEP source products, by resolution in meters.
+
+    - 1: Seamless 1-Meter DEM (S1M); where S1M has no tiles, the 1 m lidar
+      project DEM tiles
+    - 2: the 1 m lidar project DEM tiles, read at their 2 m overview
+    - 10: 1/3 arc-second seamless DEM
+    - 30: 1 arc-second seamless DEM
+    """
 
     one_meter = 1
+    two_meter = 2
     ten_meter = 10
     thirty_meter = 30
+
+
+THREEDEP_RESOLUTION_DESCRIPTION = (
+    "3DEP source product, in meters. 1: Seamless 1-Meter DEM (S1M), falling "
+    "back to the 1 m lidar project DEM tiles where S1M has no tiles. 2: the "
+    "1 m lidar project DEM tiles, read at their 2 m overview. 10: 1/3 "
+    "arc-second seamless DEM. 30: 1 arc-second seamless DEM."
+)
 
 
 class ThreeDepTopographySource(ThreeDepSource):
     """Source for 3DEP topographic data.
 
     Returns continuous elevation (meters), slope (degrees), and/or aspect
-    (degrees) data at user-selected resolution (1m, 10m, or 30m) from USGS
-    3DEP products accessed via AWS S3 COGs.
+    (degrees) data at user-selected resolution (1m, 2m, 10m, or 30m) from
+    USGS 3DEP products accessed via AWS S3 COGs.
     """
 
     product: Literal["topography"] = "topography"
@@ -131,11 +148,14 @@ class CreateThreeDepTopographyRequest(CreateSourceGridRequestBase):
     Returns a grid with one or more continuous bands: elevation (m),
     slope (degrees), and/or aspect (degrees).
 
-    `source_resolution` selects the 3DEP product family (1m, 10m, or 30m).
+    `source_resolution` selects the 3DEP product (1m, 2m, 10m, or 30m).
     To change the *output* cell size, set ``alignment.resolution`` instead.
     """
 
-    source_resolution: ThreeDepResolution = ThreeDepResolution.ten_meter
+    source_resolution: ThreeDepResolution = Field(
+        default=ThreeDepResolution.ten_meter,
+        description=THREEDEP_RESOLUTION_DESCRIPTION,
+    )
     bands: list[TopographyBand] = Field(
         default=[TopographyBand.elevation],
         min_length=1,
@@ -147,16 +167,27 @@ class CreateThreeDepTopographyRequest(CreateSourceGridRequestBase):
         return validate_no_duplicates(v)
 
 
-class ThreeDepCoverageResponse(BaseModel):
+class ThreeDepTopographyCoverageResponse(BaseModel):
     """Response model for 3DEP tile coverage pre-flight check."""
 
-    model_config = ConfigDict(title="TopographyThreeDepCoverageResponse")
-
-    resolution: ThreeDepResolution
-    available: bool
+    resolution: ThreeDepResolution = Field(description=THREEDEP_RESOLUTION_DESCRIPTION)
+    available: bool = Field(description="Whether 3DEP data covers the domain.")
+    coverage_fraction: float | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        description=(
+            "For 1m and 2m, the fraction of the domain, from 0 to 1, where USGS "
+            "collected lidar. null for 10m and 30m, and when it could not be "
+            "determined."
+        ),
+    )
     tile_count: int
     tiles: list[str]
     acquisition_dates: list[str] | None = None
+
+
+publish_band_defs(TopographyBand, TOPOGRAPHY_BAND_DEFS)
 
 
 def build_topography_bands(requested: list[TopographyBand]) -> list[Band]:

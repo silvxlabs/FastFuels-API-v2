@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from shapely.geometry import box
 
 from lib.landfire.lfps import (
@@ -23,6 +24,7 @@ from lib.landfire.lfps import (
     LfpsJob,
     LfpsJobFailedError,
     LfpsProduct,
+    LfpsUnavailableError,
     covers_annual,
     covers_seasonal,
     download,
@@ -82,6 +84,13 @@ def mock_response(json_body: dict, content: bytes = b"") -> MagicMock:
     response.content = content
     response.raise_for_status.return_value = None
     return response
+
+
+@pytest.fixture(autouse=True)
+def _no_refresh_backoff():
+    """Each test starts outside the back-off that a failed refresh sets."""
+    with patch("lib.landfire.lfps._products_retry_after", None):
+        yield
 
 
 class TestListProducts:
@@ -175,6 +184,84 @@ class TestListProducts:
         assert products[0].season is None
         assert products[0].season_year is None
 
+    @patch("lib.http_retry.time.sleep")
+    def test_failed_refresh_without_cache_raises_unavailable(self, mock_sleep):
+        with patch("lib.landfire.lfps._products", None):
+            with patch(
+                "lib.landfire.lfps.requests.get",
+                side_effect=requests.Timeout("read timed out"),
+            ) as mock_get:
+                with pytest.raises(LfpsUnavailableError):
+                    list_products()
+
+        assert mock_get.call_count == 2  # one retry
+
+    @patch("lib.http_retry.time.sleep")
+    def test_failed_refresh_keeps_the_cached_copy(self, mock_sleep):
+        cached = [_make_product("OLD")]
+        expired = datetime.now(UTC) - timedelta(seconds=LFPS_PRODUCTS_TTL_SECONDS + 1)
+        with patch("lib.landfire.lfps._products", cached):
+            with patch("lib.landfire.lfps._products_fetched_on", expired):
+                with patch(
+                    "lib.landfire.lfps.requests.get",
+                    side_effect=requests.ConnectionError("refused"),
+                ):
+                    result = list_products()
+
+        assert result == cached
+
+    @patch("lib.http_retry.time.sleep")
+    def test_failed_refresh_backs_off_before_the_next_fetch(self, mock_sleep):
+        cached = [_make_product("OLD")]
+        expired = datetime.now(UTC) - timedelta(seconds=LFPS_PRODUCTS_TTL_SECONDS + 1)
+        with patch("lib.landfire.lfps._products", cached):
+            with patch("lib.landfire.lfps._products_fetched_on", expired):
+                with patch(
+                    "lib.landfire.lfps.requests.get",
+                    side_effect=requests.ConnectionError("refused"),
+                ) as mock_get:
+                    list_products()
+                    assert list_products() is cached
+                    assert mock_get.call_count == 2  # first call and its retry
+
+                    with patch(
+                        "lib.landfire.lfps._products_retry_after",
+                        datetime.now(UTC) - timedelta(seconds=1),
+                    ):
+                        list_products()
+                    assert mock_get.call_count == 4  # back-off over: fetch again
+
+    def test_refresh_ignores_the_back_off(self):
+        cached = [_make_product("OLD")]
+        with patch("lib.landfire.lfps._products", cached):
+            with patch(
+                "lib.landfire.lfps._products_retry_after",
+                datetime.now(UTC) + timedelta(seconds=60),
+            ):
+                with patch(
+                    "lib.landfire.lfps.requests.get",
+                    return_value=mock_response(make_products_response(["NEW"])),
+                ):
+                    result = list_products(refresh=True)
+
+        assert [p.layer_name for p in result] == ["NEW"]
+
+    def test_unreadable_response_keeps_the_cached_copy(self):
+        """A half-parsed list must not replace a good cached copy."""
+        cached = [_make_product("OLD")]
+        body = make_products_response(["NEW"])
+        del body["products"][0]["geoAreas"]
+        with patch("lib.landfire.lfps._products", cached):
+            with patch("lib.landfire.lfps._products_fetched_on", None):
+                with patch(
+                    "lib.landfire.lfps.requests.get",
+                    return_value=mock_response(body),
+                ):
+                    result = list_products()
+                    assert list_products() is cached
+
+        assert result == cached
+
 
 class TestSubmitJob:
     """Tests for job submission and its query params."""
@@ -200,6 +287,7 @@ class TestSubmitJob:
             "Email": "test@example.com",
             "Layer_List": "LF2024_FBFM40;LF2024_FBFM13",
             "Area_of_Interest": "-114.2 46.8 -114.1 46.9",
+            "Output_Projection": 5070,
         }
 
     def test_parses_the_submitted_job(self):
@@ -208,15 +296,23 @@ class TestSubmitJob:
             "status": "Pending",
             "messages": [],
         }
-        with patch(
-            "lib.landfire.lfps.requests.get",
-            return_value=mock_response(response_body),
+        with (
+            patch("lib.landfire.lfps.LANDFIRE_USER_EMAIL", "test@example.com"),
+            patch(
+                "lib.landfire.lfps.requests.get",
+                return_value=mock_response(response_body),
+            ),
         ):
             job = submit_job(["LF2024_FBFM40"], "-114.2 46.8 -114.1 46.9")
 
         assert job.job_id == "job-123"
         assert job.status == "Pending"
         assert job.output_file is None
+
+    def test_raises_when_email_is_unset(self):
+        with patch("lib.landfire.lfps.LANDFIRE_USER_EMAIL", None):
+            with pytest.raises(RuntimeError, match="LANDFIRE_USER_EMAIL"):
+                submit_job(["LF2024_FBFM40"], "-114.2 46.8 -114.1 46.9")
 
 
 class TestPollStatus:
@@ -322,6 +418,43 @@ class TestDownload:
         assert content == b"PK\x03\x04zip-bytes"
 
 
+class TestJobCallsUnavailable:
+    """Job calls retry, then raise LfpsUnavailableError for the worker."""
+
+    @patch("lib.http_retry.time.sleep")
+    def test_poll_retries_then_succeeds(self, mock_sleep):
+        body = {"jobId": "job-123", "status": "Executing", "messages": []}
+        with patch(
+            "lib.landfire.lfps.requests.get",
+            side_effect=[requests.ConnectionError("reset"), mock_response(body)],
+        ) as mock_get:
+            job = poll_status("job-123")
+
+        assert job.status == "Executing"
+        assert mock_get.call_count == 2
+
+    @patch("lib.http_retry.time.sleep")
+    def test_poll_raises_after_attempts(self, mock_sleep):
+        with patch(
+            "lib.landfire.lfps.requests.get",
+            side_effect=requests.Timeout("read timed out"),
+        ) as mock_get:
+            with pytest.raises(LfpsUnavailableError):
+                poll_status("job-123")
+
+        assert mock_get.call_count == 3
+
+    @patch("lib.http_retry.time.sleep")
+    def test_download_raises_unavailable(self, mock_sleep):
+        job = LfpsJob(job_id="j", status="Succeeded", output_file="https://x/j.zip")
+        with patch(
+            "lib.landfire.lfps.requests.get",
+            side_effect=requests.ConnectionError("refused"),
+        ):
+            with pytest.raises(LfpsUnavailableError):
+                download(job)
+
+
 # --- Coverage check tests --------------------------------------------
 
 # Two adjacent, non-overlapping GeoAreas -- used to test geometry spanning a
@@ -330,7 +463,7 @@ SW = box(0, 0, 10, 10)
 NW = box(10, 0, 20, 10)
 GEOAREAS = {"SW": SW, "NW": NW}
 
-# Two adjacent Seasonal Fuels regions, keyed the same way SEASONAL_BOUNDARIES
+# Two adjacent Seasonal Fuels regions, keyed the same way _seasonal_boundaries()
 # is: raw two-letter season codes.
 ES_REGION = box(0, 0, 10, 10)
 SP_REGION = box(10, 0, 20, 10)
@@ -363,7 +496,7 @@ class TestCoversAnnual:
     """Tests for annual product/version coverage."""
 
     def test_no_matching_product_returns_no_such_product(self):
-        with patch("lib.landfire.lfps.GEOAREA_BOUNDARIES", GEOAREAS):
+        with patch("lib.landfire.lfps._geoarea_boundaries", return_value=GEOAREAS):
             with patch("lib.landfire.lfps.list_products", return_value=[]):
                 status = covers_annual("fbfm40", "2024", box(1, 1, 2, 2))
 
@@ -371,7 +504,7 @@ class TestCoversAnnual:
 
     def test_geo_areas_all_returns_full_regardless_of_geometry(self):
         products = [_make_coverage_product("FBFM40", "LF2024", geo_areas="All")]
-        with patch("lib.landfire.lfps.GEOAREA_BOUNDARIES", GEOAREAS):
+        with patch("lib.landfire.lfps._geoarea_boundaries", return_value=GEOAREAS):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 # Geometry entirely outside every known GeoArea.
                 status = covers_annual("fbfm40", "2024", box(100, 100, 101, 101))
@@ -380,7 +513,7 @@ class TestCoversAnnual:
 
     def test_covered_geoarea_returns_full(self):
         products = [_make_coverage_product("FBFM40", "LF2024", geo_areas="SW")]
-        with patch("lib.landfire.lfps.GEOAREA_BOUNDARIES", GEOAREAS):
+        with patch("lib.landfire.lfps._geoarea_boundaries", return_value=GEOAREAS):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 status = covers_annual("fbfm40", "2024", box(1, 1, 2, 2))
 
@@ -390,7 +523,7 @@ class TestCoversAnnual:
         """Geometry sits entirely inside a real, known GeoArea (NW) that this
         product just doesn't serve -- not FULL, not PARTIAL, just NONE."""
         products = [_make_coverage_product("FBFM40", "LF2024", geo_areas="SW")]
-        with patch("lib.landfire.lfps.GEOAREA_BOUNDARIES", GEOAREAS):
+        with patch("lib.landfire.lfps._geoarea_boundaries", return_value=GEOAREAS):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 status = covers_annual("fbfm40", "2024", box(11, 1, 12, 2))
 
@@ -398,7 +531,7 @@ class TestCoversAnnual:
 
     def test_geometry_spanning_covered_and_uncovered_geoarea_is_partial(self):
         products = [_make_coverage_product("FBFM40", "LF2024", geo_areas="SW")]
-        with patch("lib.landfire.lfps.GEOAREA_BOUNDARIES", GEOAREAS):
+        with patch("lib.landfire.lfps._geoarea_boundaries", return_value=GEOAREAS):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 spanning = box(5, 1, 15, 2)  # crosses the SW/NW boundary at x=10
                 status = covers_annual("fbfm40", "2024", spanning)
@@ -407,7 +540,7 @@ class TestCoversAnnual:
 
     def test_geometry_outside_all_known_geoareas_returns_none(self):
         products = [_make_coverage_product("FBFM40", "LF2024", geo_areas="SW")]
-        with patch("lib.landfire.lfps.GEOAREA_BOUNDARIES", GEOAREAS):
+        with patch("lib.landfire.lfps._geoarea_boundaries", return_value=GEOAREAS):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 status = covers_annual("fbfm40", "2024", box(1000, 1000, 1001, 1001))
 
@@ -415,7 +548,7 @@ class TestCoversAnnual:
 
     def test_product_matched_case_insensitively(self):
         products = [_make_coverage_product("FBFM40", "LF2024", geo_areas="SW")]
-        with patch("lib.landfire.lfps.GEOAREA_BOUNDARIES", GEOAREAS):
+        with patch("lib.landfire.lfps._geoarea_boundaries", return_value=GEOAREAS):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 status = covers_annual("FbFm40", "2024", box(1, 1, 2, 2))
 
@@ -423,7 +556,7 @@ class TestCoversAnnual:
 
     def test_bare_year_version_matches_lf_prefixed_catalog_entry(self):
         products = [_make_coverage_product("FBFM40", "LF2024", geo_areas="SW")]
-        with patch("lib.landfire.lfps.GEOAREA_BOUNDARIES", GEOAREAS):
+        with patch("lib.landfire.lfps._geoarea_boundaries", return_value=GEOAREAS):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 miss = covers_annual("fbfm40", "2025", box(1, 1, 2, 2))
                 hit = covers_annual("fbfm40", "2024", box(1, 1, 2, 2))
@@ -443,7 +576,7 @@ class TestCoversAnnual:
             ),
             _make_coverage_product("FBFM40", "LF2025", geo_areas="SW", theme="Fuels"),
         ]
-        with patch("lib.landfire.lfps.GEOAREA_BOUNDARIES", GEOAREAS):
+        with patch("lib.landfire.lfps._geoarea_boundaries", return_value=GEOAREAS):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 status = covers_annual("fbfm40", "2025", box(11, 1, 12, 2))
 
@@ -459,7 +592,7 @@ class TestCoversSeasonal:
                 "FBFM40", "LF2025", theme="Seasonal Fuels", season="SP"
             )
         ]
-        with patch("lib.landfire.lfps.SEASONAL_BOUNDARIES", SEASONAL):
+        with patch("lib.landfire.lfps._seasonal_boundaries", return_value=SEASONAL):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 # FA isn't in the live catalog -- e.g. fall not published yet.
                 status = covers_seasonal("fbfm40", "2025", "FA", box(1, 1, 2, 2))
@@ -472,7 +605,7 @@ class TestCoversSeasonal:
                 "FBFM40", "LF2025", theme="Seasonal Fuels", season="ES"
             )
         ]
-        with patch("lib.landfire.lfps.SEASONAL_BOUNDARIES", SEASONAL):
+        with patch("lib.landfire.lfps._seasonal_boundaries", return_value=SEASONAL):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 status = covers_seasonal("fbfm40", "2025", "ES", box(1, 1, 2, 2))
 
@@ -484,7 +617,7 @@ class TestCoversSeasonal:
                 "FBFM40", "LF2025", theme="Seasonal Fuels", season="ES"
             )
         ]
-        with patch("lib.landfire.lfps.SEASONAL_BOUNDARIES", SEASONAL):
+        with patch("lib.landfire.lfps._seasonal_boundaries", return_value=SEASONAL):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 status = covers_seasonal(
                     "fbfm40", "2025", "ES", box(1000, 1000, 1001, 1001)
@@ -498,7 +631,7 @@ class TestCoversSeasonal:
                 "FBFM40", "LF2025", theme="Seasonal Fuels", season="ES"
             )
         ]
-        with patch("lib.landfire.lfps.SEASONAL_BOUNDARIES", SEASONAL):
+        with patch("lib.landfire.lfps._seasonal_boundaries", return_value=SEASONAL):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 spanning = box(5, 1, 15, 2)  # crosses the ES/SP boundary at x=10
                 status = covers_seasonal("fbfm40", "2025", "ES", spanning)
@@ -512,7 +645,7 @@ class TestCoversSeasonal:
                 "FBFM40", "LF2025", theme="Seasonal Fuels", season="SP"
             )
         ]
-        with patch("lib.landfire.lfps.SEASONAL_BOUNDARIES", SEASONAL):
+        with patch("lib.landfire.lfps._seasonal_boundaries", return_value=SEASONAL):
             with patch("lib.landfire.lfps.list_products", return_value=products):
                 wrong_version = covers_seasonal("fbfm40", "2026", "SP", box(1, 1, 2, 2))
                 wrong_product = covers_seasonal("fccs", "2025", "SP", box(1, 1, 2, 2))
@@ -568,6 +701,22 @@ class TestResolveLfProduct:
         with patch("lib.landfire.lfps.list_products", return_value=products):
             assert resolve_lf_product("annual_disturbance", "2024") is None
 
+    @pytest.mark.parametrize("version", ["2024", "2025"])
+    def test_fdist_registry_key_resolves_via_acronym_override(self, version):
+        products = [
+            _make_coverage_product("FDist", f"LF{version}", theme="Disturbance")
+        ]
+        with patch("lib.landfire.lfps.list_products", return_value=products):
+            match = resolve_lf_product("fdist", version)
+
+        assert match is not None
+        assert match.layer_name == f"LF{version}_FDist"
+
+    def test_fdist_returns_none_on_version_mismatch(self):
+        products = [_make_coverage_product("FDist", "LF2025", theme="Disturbance")]
+        with patch("lib.landfire.lfps.list_products", return_value=products):
+            assert resolve_lf_product("fdist", "2024") is None
+
     @pytest.mark.parametrize(
         ("product", "acronym", "version"),
         [
@@ -611,6 +760,10 @@ RELEASE_REGISTRY = {
         "lfps_available": ["2025"],
         "default": "2024",
     },
+    "fdist": {
+        "lfps_available": ["2024", "2025"],
+        "default": "2025",
+    },
 }
 ALL_SEASONS = {"ES": SW, "SP": SW, "SU": SW, "FA": SW}
 
@@ -619,8 +772,10 @@ def _patched_releases(products, product="fbfm40", geometry=None, seasons=()):
     """Run list_releases with the registry, catalog, and boundaries patched."""
     geometry = geometry if geometry is not None else box(1, 1, 2, 2)
     with patch("lib.landfire.lfps.LANDFIRE_VERSIONS", RELEASE_REGISTRY):
-        with patch("lib.landfire.lfps.GEOAREA_BOUNDARIES", GEOAREAS):
-            with patch("lib.landfire.lfps.SEASONAL_BOUNDARIES", ALL_SEASONS):
+        with patch("lib.landfire.lfps._geoarea_boundaries", return_value=GEOAREAS):
+            with patch(
+                "lib.landfire.lfps._seasonal_boundaries", return_value=ALL_SEASONS
+            ):
                 with patch("lib.landfire.lfps.list_products", return_value=products):
                     return list_releases(product, geometry, seasons)
 
@@ -712,4 +867,13 @@ class TestListReleases:
         assert [(r.version, r.season, r.year) for r in releases] == [
             ("2025", None, 2025),
             ("2024", None, 2024),
+        ]
+
+    def test_product_with_no_staged_versions_yields_on_demand_releases_only(self):
+        """fdist has no `available` key -- only LFPS-served versions exist."""
+        products = [_make_coverage_product("FDist", "LF2025", geo_areas="SW")]
+        releases = _patched_releases(products, product="fdist")
+        assert releases == [
+            LandfireRelease("2025", None, 2025, CoverageStatus.FULL),
+            LandfireRelease("2024", None, 2024, CoverageStatus.NO_SUCH_PRODUCT),
         ]

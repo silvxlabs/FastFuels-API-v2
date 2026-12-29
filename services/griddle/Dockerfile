@@ -10,6 +10,7 @@ COPY services/griddle/ /app/griddle/
 
 WORKDIR /app/griddle
 
+ENV UV_COMPILE_BYTECODE=1
 RUN uv sync --locked
 
 ENV PYTHONPATH=/app/griddle
@@ -18,4 +19,4 @@ ENV FUNCTION_SOURCE=griddle/main.py
 ENV FUNCTION_SIGNATURE_TYPE=http
 ENV CPL_MACHINE_IS_GCE=YES
 
-ENTRYPOINT ["uv", "run", "functions-framework"]
+ENTRYPOINT ["uv", "run", "--no-sync", "functions-framework"]

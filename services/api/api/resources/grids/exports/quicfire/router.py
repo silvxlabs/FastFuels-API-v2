@@ -49,13 +49,16 @@ async def create_quicfire_export(
         Body(openapi_examples=CREATE_QUICFIRE_EXPORT_OPENAPI_EXAMPLES),
     ],
 ):
-    """Bundle surface fuel + canopy fuel + (optional) topography grids into a
-    QUIC-Fire-loadable zip archive.
+    """Bundle surface fuel + (optional) canopy fuel + (optional) topography
+    grids into a QUIC-Fire-loadable zip archive.
 
     The output zip contains `treesrhof.dat`, `treesmoist.dat`,
     `treesfueldepth.dat`, `metadata.json`, and `domain.geojson` always; plus
     `topo.dat` when a topography role is provided, plus `treesss.dat` when
-    both canopy and surface SAVR roles are provided.
+    SAVR roles are provided.
+
+    Omit both canopy roles for a surface-only export. Every `.dat` file then
+    has one layer (`nz = 1`) holding the surface fuel.
 
     Returns an Export resource with status `pending`. Poll
     `GET /exports/{export_id}` until status is `completed` to retrieve the

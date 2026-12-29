@@ -168,6 +168,42 @@ class InventoryExportSource(BaseModel):
     )
 
 
+class FeatureExportFormat(StrEnum):
+    """Supported feature export formats."""
+
+    parquet = "parquet"
+    geopackage = "geopackage"
+    geodatabase = "geodatabase"
+    shapefile = "shapefile"
+
+
+class ExportFeatureRequest(BaseModel):
+    """Request body for creating a feature export.
+
+    Used at: POST /domains/{domain_id}/features/{feature_id}/exports/{format}
+    """
+
+    expiration_days: int = Field(
+        default=7,
+        ge=1,
+        le=7,
+        description="Number of days until the signed download URL expires (max 7). Default: 7.",
+    )
+    name: str = Field("", max_length=255)
+    description: str = Field("", max_length=2000)
+    tags: list[str] = Field(default_factory=list, max_length=50)
+
+
+class FeatureExportSource(BaseModel):
+    """Stored source metadata for feature exports.
+
+    Recorded in the Export.source field for provenance.
+    """
+
+    name: FeatureExportFormat
+    feature_id: str
+
+
 class GridExportSource(BaseModel):
     """Stored source metadata for grid exports.
 

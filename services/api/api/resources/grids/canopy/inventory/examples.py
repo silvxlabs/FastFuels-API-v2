@@ -161,7 +161,7 @@ EXAMPLE_INVENTORY_CANOPY_LIDAR_CROWNS = {
     "source_inventory_id": "9c1f2ab4708d4290a8ab6ecf35f21ab4",
     "max_crown_radius_source": {
         "type": "inventory_column",
-        "column": "crown_radius_m",
+        "column": "crown_radius",
         "unit": "m",
     },
 }
@@ -187,7 +187,7 @@ CREATE_INVENTORY_CANOPY_OPENAPI_EXAMPLES: dict = {
             "lowest and highest threshold crossings, and cover is the "
             "geometric union of projected crowns.\n\n"
             "The inventory must be a completed tree inventory in this "
-            "domain with species, dbh, height, and crown ratio columns."
+            "domain with species, dbh, height, and crown base height columns."
         ),
     },
     "explicit_defaults": {

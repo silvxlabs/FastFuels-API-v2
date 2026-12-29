@@ -12,15 +12,16 @@ Includes the band vocabulary, the calibration models, and the request and
 persisted-source schemas.
 """
 
-from enum import StrEnum
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from api.resources.band_metadata import BandEnum, publish_band_defs
 from api.resources.grids.schema import Band, BandType, validate_no_duplicates
+from api.resources.input_requirements import grid, input_requirements
 
 
-class DuetBand(StrEnum):
+class DuetBand(BandEnum):
     """Available output bands for DUET surface fuel grids.
 
     DUET decomposes surface fuels by fuel *type*, not by size class, so this
@@ -161,6 +162,9 @@ DUET_BAND_DEFS: dict[DuetBand, dict] = {
 }
 
 
+publish_band_defs(DuetBand, DUET_BAND_DEFS)
+
+
 def build_duet_bands(requested: list[DuetBand]) -> list[Band]:
     """Build Band objects for requested DUET bands with indices in request order."""
     return [Band(index=i, **DUET_BAND_DEFS[band]) for i, band in enumerate(requested)]
@@ -294,18 +298,29 @@ def _default_bands() -> list[DuetBand]:
 # keys its litter parameters off species, and requires a canopy moisture field.
 DUET_REQUIRED_SOURCE_BANDS = ("bulk_density.foliage.live", "spcd", "fuel_moisture.live")
 
+# Size limits that keep a DUET job inside treevox's memory and request timeout
+# (#794). DUET's memory scales with the number of cells, not the area they
+# cover: a 607k-cell grid runs on treevox's 16 GiB and a 1.15M-cell grid does
+# not. Its runtime grows faster than the square of the years simulated.
+DUET_MAX_YEARS_SINCE_BURN = 25
+DUET_MAX_HORIZONTAL_CELLS = 600_000
+
+# DUET's litter spreading is unstable on horizontal cells larger than 2 m and
+# gives negative litter there (#865).
+DUET_MAX_CELL_SIZE = 2.0
+
 
 class DuetSourceBase(BaseModel):
     """Fields shared by the DUET request and the persisted source."""
 
     years_since_burn: int = Field(
         ge=1,
-        le=100,
+        le=DUET_MAX_YEARS_SINCE_BURN,
         description=(
-            "Years of litter accumulation to simulate. DUET begins the year of "
-            "the last burn, when standing grass and litter have been consumed, "
-            "so this is the stand's time since fire. It is the highest-leverage "
-            "parameter in the model and also drives runtime."
+            "Years of litter accumulation to simulate, 1–25. DUET begins the "
+            "year of the last burn, when standing grass and litter have been "
+            "consumed, so this is the stand's time since fire. It is the "
+            "highest-leverage parameter in the model and also drives runtime."
         ),
     )
     # Integers, not floats: DUET reads both with a Fortran integer list read, so
@@ -389,7 +404,12 @@ class CreateDuetRequest(DuetSourceBase):
     DUET grids do not support modifications.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra=input_requirements(
+            grid("source_grid_id", bands=DUET_REQUIRED_SOURCE_BANDS, dims=3),
+        ),
+    )
 
     name: str = Field("", max_length=255)
     description: str = Field("", max_length=2000)

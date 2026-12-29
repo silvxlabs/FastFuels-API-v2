@@ -10,8 +10,8 @@ from unittest.mock import MagicMock
 
 import pytest
 from api.auth import hash_api_key
-from api.resources.keys.router import create_key
-from api.resources.keys.schema import CreateKeyRequest
+from api.resources.keys.router import create_key, delete_key, get_key_by_id
+from api.resources.keys.schema import CreatePersonalKeyRequest
 from fastapi import HTTPException
 
 from lib.config import APPLICATIONS_COLLECTION, KEYS_COLLECTION
@@ -24,18 +24,105 @@ class TestGuestCreateKey:
         request = MagicMock()
         request.state = SimpleNamespace(id="guest-uid", is_guest=True)
         with pytest.raises(HTTPException) as exc:
-            await create_key(request, CreateKeyRequest(name="k"))
+            await create_key(request, CreatePersonalKeyRequest(name="k"))
         assert exc.value.status_code == 403
+
+
+def _legacy_key_data(owner_id="legacy-owner"):
+    """Key document in the old stored shape, with no ``access`` field."""
+    data = make_key_data(owner_id=owner_id, name="Legacy Key")
+    data.pop("_test_secret")
+    data.pop("access")
+    return data
+
+
+class TestKeyWithoutAccessField:
+    """Stored keys missing ``access`` are treated as personal (schema default)."""
+
+    @staticmethod
+    def _patch_lookup(monkeypatch, data):
+        async def fake_get(collection, doc_id):
+            return None, SimpleNamespace(to_dict=lambda: dict(data))
+
+        monkeypatch.setattr("api.resources.keys.router.get_document_async", fake_get)
+
+    @staticmethod
+    def _request(uid):
+        request = MagicMock()
+        request.state = SimpleNamespace(id=uid)
+        return request
+
+    @pytest.mark.anyio
+    async def test_get_by_owner(self, monkeypatch):
+        data = _legacy_key_data()
+        self._patch_lookup(monkeypatch, data)
+        key = await get_key_by_id(self._request("legacy-owner"), data["id"])
+        assert key.id == data["id"]
+        assert key.access == "personal"
+
+    @pytest.mark.anyio
+    async def test_get_by_other_owner_404(self, monkeypatch):
+        data = _legacy_key_data()
+        self._patch_lookup(monkeypatch, data)
+        with pytest.raises(HTTPException) as exc:
+            await get_key_by_id(self._request("someone-else"), data["id"])
+        assert exc.value.status_code == 404
+
+    @pytest.mark.anyio
+    async def test_delete_by_owner(self, monkeypatch):
+        data = _legacy_key_data()
+        self._patch_lookup(monkeypatch, data)
+        deleted = []
+
+        async def fake_delete(collection, doc_id):
+            deleted.append(doc_id)
+
+        async def fake_invalidate(doc_id):
+            pass
+
+        monkeypatch.setattr(
+            "api.resources.keys.router.delete_document_async", fake_delete
+        )
+        monkeypatch.setattr(
+            "api.resources.keys.router.invalidate_key_cache", fake_invalidate
+        )
+        await delete_key(self._request("legacy-owner"), data["id"])
+        assert deleted == [data["id"]]
+
+    @pytest.mark.anyio
+    async def test_delete_by_other_owner_404(self, monkeypatch):
+        data = _legacy_key_data()
+        self._patch_lookup(monkeypatch, data)
+        with pytest.raises(HTTPException) as exc:
+            await delete_key(self._request("someone-else"), data["id"])
+        assert exc.value.status_code == 404
+
+
+@pytest.fixture
+def post_key(client):
+    """POST /keys, then delete every key it created at teardown.
+
+    The created keys are real, so without this every run would leave them
+    in the shared project.
+    """
+    created = []
+
+    def _post(json):
+        response = client.post("/keys", json=json)
+        if response.status_code == 201:
+            created.append(response.json()["id"])
+        return response
+
+    yield _post
+    for key_id in created:
+        client.delete(f"/keys/{key_id}")
 
 
 class TestCreateKey:
     route = "/keys"
 
-    def test_personal_key(self, client):
-        response = client.post(
-            self.route,
-            json={"name": "Personal Test Key"},
-        )
+    def test_personal_key(self, post_key):
+        response = post_key({"name": "Personal Test Key"})
         assert response.status_code == 201
 
         data = response.json()
@@ -43,43 +130,36 @@ class TestCreateKey:
         assert data["access"] == "personal"
         assert "secret" in data
 
-    def test_secret_is_64_char_hex(self, client):
-        response = client.post(self.route, json={"name": "Hex Check Key"})
+    def test_secret_is_64_char_hex(self, post_key):
+        response = post_key({"name": "Hex Check Key"})
         assert response.status_code == 201
 
         secret = response.json()["secret"]
         assert len(secret) == 64
         int(secret, 16)  # Should not raise — valid hex
 
-    def test_id_is_sha256_of_secret(self, client):
-        response = client.post(self.route, json={"name": "Hash Check Key"})
+    def test_id_is_sha256_of_secret(self, post_key):
+        response = post_key({"name": "Hash Check Key"})
         assert response.status_code == 201
 
         data = response.json()
         expected_id = hash_api_key(data["secret"])
         assert data["id"] == expected_id
 
-    def test_custom_scopes(self, client):
-        response = client.post(
-            self.route,
-            json={"name": "RW Key", "scopes": ["read", "write"]},
-        )
+    def test_custom_scopes(self, post_key):
+        response = post_key({"name": "RW Key", "scopes": ["read", "write"]})
         assert response.status_code == 201
         assert response.json()["scopes"] == ["read", "write"]
 
-    def test_custom_valid_days(self, client):
-        response = client.post(
-            self.route,
-            json={"name": "Short Key", "valid_days": 7},
-        )
+    def test_custom_valid_days(self, post_key):
+        response = post_key({"name": "Short Key", "valid_days": 7})
         assert response.status_code == 201
         assert response.json()["valid_days"] == 7
 
-    def test_application_key(self, client, application_for_testing):
+    def test_application_key(self, post_key, application_for_testing):
         app_id = application_for_testing["id"]
-        response = client.post(
-            self.route,
-            json={
+        response = post_key(
+            {
                 "name": "App Key",
                 "access": "application",
                 "application_id": app_id,
@@ -91,11 +171,10 @@ class TestCreateKey:
         assert data["access"] == "application"
         assert data["application_id"] == app_id
 
-    def test_application_key_owner_is_app_id(self, client, application_for_testing):
+    def test_application_key_owner_is_app_id(self, post_key, application_for_testing):
         app_id = application_for_testing["id"]
-        response = client.post(
-            self.route,
-            json={
+        response = post_key(
+            {
                 "name": "App Owner Key",
                 "access": "application",
                 "application_id": app_id,
@@ -203,7 +282,9 @@ class TestGetKey:
     def personal_key(self, client):
         response = client.post(self.route, json={"name": "Get Test Key"})
         assert response.status_code == 201
-        return response.json()
+        key = response.json()
+        yield key
+        client.delete(f"{self.route}/{key['id']}")
 
     @pytest.fixture(scope="class")
     def application_key(self, client, application_for_testing):
@@ -216,7 +297,9 @@ class TestGetKey:
             },
         )
         assert response.status_code == 201
-        return response.json()
+        key = response.json()
+        yield key
+        client.delete(f"{self.route}/{key['id']}")
 
     def test_personal_key(self, client, personal_key):
         key_id = personal_key["id"]
@@ -245,6 +328,36 @@ class TestGetKey:
 
         key_data = make_key_data(owner_id="different-owner", name="Other User Key")
         key_data.pop("_test_secret")
+        key_ref = firestore_client.collection(KEYS_COLLECTION).document(key_data["id"])
+        key_ref.set(key_data)
+
+        try:
+            response = client.get(f"{self.route}/{key_data['id']}")
+            assert response.status_code == 404
+        finally:
+            key_ref.delete()
+
+    def test_missing_access_field_returns_200(self, client, firestore_client):
+        """A stored key without ``access`` is treated as personal."""
+        key_data = make_key_data(name="Legacy Key")
+        key_data.pop("_test_secret")
+        key_data.pop("access")
+        key_ref = firestore_client.collection(KEYS_COLLECTION).document(key_data["id"])
+        key_ref.set(key_data)
+
+        try:
+            response = client.get(f"{self.route}/{key_data['id']}")
+            assert response.status_code == 200
+            assert response.json()["access"] == "personal"
+        finally:
+            key_ref.delete()
+
+    def test_missing_access_field_wrong_owner_returns_404(
+        self, client, firestore_client
+    ):
+        key_data = make_key_data(owner_id="different-owner", name="Legacy Key")
+        key_data.pop("_test_secret")
+        key_data.pop("access")
         key_ref = firestore_client.collection(KEYS_COLLECTION).document(key_data["id"])
         key_ref.set(key_data)
 
@@ -304,6 +417,34 @@ class TestDeleteKey:
 
         key_data = make_key_data(owner_id="different-owner", name="Other User Key")
         key_data.pop("_test_secret")
+        key_ref = firestore_client.collection(KEYS_COLLECTION).document(key_data["id"])
+        key_ref.set(key_data)
+
+        try:
+            response = client.delete(f"{self.route}/{key_data['id']}")
+            assert response.status_code == 404
+        finally:
+            key_ref.delete()
+
+    def test_missing_access_field_returns_204(self, client, firestore_client):
+        key_data = make_key_data(name="Legacy Key")
+        key_data.pop("_test_secret")
+        key_data.pop("access")
+        key_ref = firestore_client.collection(KEYS_COLLECTION).document(key_data["id"])
+        key_ref.set(key_data)
+
+        try:
+            response = client.delete(f"{self.route}/{key_data['id']}")
+            assert response.status_code == 204
+        finally:
+            key_ref.delete()
+
+    def test_missing_access_field_wrong_owner_returns_404(
+        self, client, firestore_client
+    ):
+        key_data = make_key_data(owner_id="different-owner", name="Legacy Key")
+        key_data.pop("_test_secret")
+        key_data.pop("access")
         key_ref = firestore_client.collection(KEYS_COLLECTION).document(key_data["id"])
         key_ref.set(key_data)
 

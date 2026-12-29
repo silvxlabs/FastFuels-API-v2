@@ -412,8 +412,10 @@ dependencies = [
     { name = "lib", extra = ["firestore", "gcs", "zarr"] },
     { name = "pandas" },
     { name = "pyarrow" },
+    { name = "pyogrio" },
     { name = "rioxarray" },
     { name = "scipy" },
+    { name = "shapely" },
 ]
 
 [package.optional-dependencies]
@@ -443,11 +445,13 @@ requires-dist = [
     { name = "h5netcdf", extras = ["h5py"], specifier = ">=1.8" },
     { name = "lib", extras = ["firestore", "gcs", "zarr"], editable = "../lib" },
     { name = "pandas", specifier = ">=2.0.0" },
-    { name = "pyarrow", specifier = ">=15.0.0" },
+    { name = "pyarrow", specifier = ">=21.0.0" },
+    { name = "pyogrio", specifier = ">=0.8.0" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8.0.0" },
     { name = "pytest-xdist", marker = "extra == 'test'", specifier = ">=3.5.0" },
     { name = "rioxarray", specifier = ">=0.21.0" },
     { name = "scipy", specifier = ">=1.13" },
+    { name = "shapely", specifier = ">=2.0.0" },
 ]
 provides-extras = ["test"]
 
@@ -1057,6 +1061,7 @@ requires-dist = [
     { name = "rasterio", marker = "extra == 'raster'", specifier = ">=1.5.0" },
     { name = "requests", marker = "extra == 'entwine'", specifier = ">=2.32" },
     { name = "requests", marker = "extra == 'landfire'", specifier = ">=2.32" },
+    { name = "requests", marker = "extra == 'threedep'", specifier = ">=2.32" },
     { name = "rioxarray", marker = "extra == 'raster'", specifier = ">=0.21.0" },
     { name = "s3fs", marker = "extra == 'threedep'", specifier = ">=2024.2.0" },
     { name = "shapely", marker = "extra == 'entwine'", specifier = ">=2.0" },

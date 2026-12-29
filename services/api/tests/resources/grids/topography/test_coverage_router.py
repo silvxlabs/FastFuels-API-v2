@@ -3,12 +3,22 @@ Integration tests for the 3DEP coverage pre-flight endpoint.
 
 GET /domains/{domain_id}/grids/topography/3dep/coverage
 
-Tests use two domain fixtures with known 3DEP coverage characteristics:
+Tests use three domain fixtures with known 3DEP coverage characteristics:
 - Bondurant, WY (EPSG:32612): Has S1M 1m coverage
-- Blue Mountain, MT (EPSG:32611): No S1M 1m coverage, but has 10m/30m
+- Blue Mountain, MT (EPSG:32611): No S1M, and no lidar collected over it,
+  though 1m lidar project tiles from a nearby project reach it (empty
+  there); has 10m/30m
+- CSKT Ronan, MT (EPSG:32611): No S1M, but lidar collected and 1m lidar
+  project tiles (so 1m via the project fallback, and 2m)
+- Pacific offshore, CA (EPSG:32610): No 1m coverage of either kind
 
-These tests make real HTTP requests to the API and real S3 calls for 1m
-resolution. They require a running API server and valid GCP/AWS credentials.
+These tests make real HTTP requests to the API, real S3 calls for 1m
+resolution, and real USGS lidar work-unit and TNM Access queries for 1m and
+2m. They require a
+running API server and valid GCP/AWS credentials. When a USGS service does
+not respond, the API returns 503 SOURCE_UNAVAILABLE and the shared client
+skips the test (see ``skip_on_source_unavailable`` in conftest.py). The
+outside-failure paths themselves are unit-tested in test_coverage_unit.py.
 """
 
 import json
@@ -54,8 +64,36 @@ def bondurant_domain(firestore_client, test_owner_id):
 
 @pytest.fixture(scope="session")
 def blue_mtn_domain(firestore_client, test_owner_id):
-    """Blue Mountain, MT — no S1M 1m coverage, has 10m/30m."""
+    """Blue Mountain, MT — no S1M, has 1m lidar project tiles and 10m/30m."""
     domain_data = _load_domain(SHARED_TEST_DOMAINS_DIR / "blue_mtn.json", test_owner_id)
+    doc_ref = firestore_client.collection(DOMAINS_COLLECTION).document(
+        domain_data["id"]
+    )
+    doc_ref.set(domain_data)
+    yield domain_data
+    doc_ref.delete()
+
+
+@pytest.fixture(scope="session")
+def cskt_ronan_domain(firestore_client, test_owner_id):
+    """CSKT Ronan, MT — no S1M, has lidar and 1m lidar project tiles."""
+    domain_data = _load_domain(
+        SHARED_TEST_DOMAINS_DIR / "cskt_ronan.json", test_owner_id
+    )
+    doc_ref = firestore_client.collection(DOMAINS_COLLECTION).document(
+        domain_data["id"]
+    )
+    doc_ref.set(domain_data)
+    yield domain_data
+    doc_ref.delete()
+
+
+@pytest.fixture(scope="session")
+def offshore_domain(firestore_client, test_owner_id):
+    """Pacific offshore, CA — no 1m coverage of either kind."""
+    domain_data = _load_domain(
+        SHARED_TEST_DOMAINS_DIR / "pacific_offshore.json", test_owner_id
+    )
     doc_ref = firestore_client.collection(DOMAINS_COLLECTION).document(
         domain_data["id"]
     )
@@ -79,6 +117,7 @@ class TestThreeDepCoverage10m:
         data = response.json()
         assert data["resolution"] == 10
         assert data["available"] is True
+        assert data["coverage_fraction"] is None
         assert data["tile_count"] >= 1
         assert len(data["tiles"]) == data["tile_count"]
         assert all(url.endswith(".tif") for url in data["tiles"])
@@ -136,9 +175,32 @@ class TestThreeDepCoverage1m:
         assert data["acquisition_dates"] is not None
         assert len(data["acquisition_dates"]) >= 1
 
-    def test_not_available_when_no_s1m_coverage(self, client, blue_mtn_domain):
-        """Blue Mountain, MT has no S1M coverage — should return empty."""
+    def test_falls_back_to_lidar_projects_without_s1m(self, client, cskt_ronan_domain):
+        """CSKT Ronan, MT has no S1M coverage, but has lidar project tiles."""
+        response = client.get(_route(cskt_ronan_domain["id"]), params={"resolution": 1})
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["resolution"] == 1
+        assert data["available"] is True
+        assert 0 < data["coverage_fraction"] <= 1
+        assert data["tile_count"] == len(data["tiles"]) >= 1
+        assert all("/1m/Projects/" in url for url in data["tiles"])
+        assert data["acquisition_dates"]
+
+    def test_not_available_where_no_lidar_collected(self, client, blue_mtn_domain):
+        """Blue Mountain's nearby tiles hold no data over it."""
         response = client.get(_route(blue_mtn_domain["id"]), params={"resolution": 1})
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["available"] is False
+        assert data["coverage_fraction"] == 0.0
+        assert data["tiles"] == []
+
+    def test_not_available_without_any_1m_coverage(self, client, offshore_domain):
+        """Offshore has neither S1M nor lidar project tiles — should return empty."""
+        response = client.get(_route(offshore_domain["id"]), params={"resolution": 1})
 
         assert response.status_code == 200
         data = response.json()
@@ -156,11 +218,45 @@ class TestThreeDepCoverage1m:
         assert response.json()["resolution"] == 1
 
 
+class TestThreeDepCoverage2m:
+    """Tests for 2m resolution coverage (real TNM Access search)."""
+
+    def test_available_from_lidar_projects(self, client, cskt_ronan_domain):
+        response = client.get(_route(cskt_ronan_domain["id"]), params={"resolution": 2})
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["resolution"] == 2
+        assert data["available"] is True
+        assert 0 < data["coverage_fraction"] <= 1
+        assert data["tile_count"] == len(data["tiles"]) >= 1
+        assert all("/1m/Projects/" in url for url in data["tiles"])
+        assert data["acquisition_dates"]
+
+    def test_not_available_where_no_lidar_collected(self, client, blue_mtn_domain):
+        response = client.get(_route(blue_mtn_domain["id"]), params={"resolution": 2})
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["available"] is False
+        assert data["coverage_fraction"] == 0.0
+        assert data["tiles"] == []
+
+    def test_not_available_without_lidar_projects(self, client, offshore_domain):
+        response = client.get(_route(offshore_domain["id"]), params={"resolution": 2})
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["available"] is False
+        assert data["tiles"] == []
+        assert data["acquisition_dates"] is None
+
+
 class TestThreeDepCoverageValidation:
     """Tests for input validation and auth."""
 
     def test_invalid_resolution_returns_422(self, client, blue_mtn_domain):
-        """Resolution must be 1, 10, or 30."""
+        """Resolution must be 1, 2, 10, or 30."""
         response = client.get(_route(blue_mtn_domain["id"]), params={"resolution": 5})
 
         assert response.status_code == 422
@@ -184,7 +280,7 @@ class TestThreeDepCoverageValidation:
         assert response.status_code == 404
 
 
-class TestThreeDepCoverageResponseStructure:
+class TestThreeDepTopographyCoverageResponseStructure:
     """Verify the response schema is correct."""
 
     def test_response_has_all_fields(self, client, blue_mtn_domain):

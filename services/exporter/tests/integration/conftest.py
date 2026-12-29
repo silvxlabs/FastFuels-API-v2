@@ -25,6 +25,7 @@ from lib.config import (
     DOMAINS_COLLECTION,
     EXPORTS_BUCKET,
     EXPORTS_COLLECTION,
+    FEATURES_BUCKET,
     GRIDS_BUCKET,
     GRIDS_COLLECTION,
     INVENTORIES_BUCKET,
@@ -356,6 +357,87 @@ def inventory_exporter_runner():
     yield _run
 
     # Teardown: delete GCS export files and Firestore documents
+    for export_id in export_ids:
+        gcs_path = f"gs://{EXPORTS_BUCKET}/{export_id}"
+        if exists(gcs_path):
+            delete_directory(gcs_path)
+        delete_document(EXPORTS_COLLECTION, export_id)
+
+
+@pytest.fixture
+def source_feature(request):
+    """Copy a static feature GeoParquet into a test domain path.
+
+    Used with ``@pytest.mark.parametrize("source_feature", [...], indirect=True)``.
+    The exporter reads only the blob, so no Firestore feature document is made.
+    Yields ``(domain_id, feature_id)``.
+    """
+    static_name = request.param
+    domain_id = f"test-{uuid4().hex}"
+    feature_id = f"test-{uuid4().hex}"
+
+    fs = gcsfs.GCSFileSystem()
+    dst = f"gs://{FEATURES_BUCKET}/{domain_id}/{feature_id}.parquet"
+    fs.cp(f"{FEATURES_BUCKET}/{static_name}.parquet", dst)
+
+    yield domain_id, feature_id
+
+    if exists(dst):
+        fs.rm(dst)
+
+
+@pytest.fixture
+def feature_exporter_runner():
+    """Run the exporter for a source feature and return the final export document.
+
+    Usage::
+
+        def test_something(feature_exporter_runner, source_feature):
+            export = feature_exporter_runner(source_feature, "geopackage")
+            assert export["status"] == "completed"
+    """
+    export_ids = []
+
+    def _run(feature: tuple[str, str], fmt: str, timeout: int = 120) -> dict:
+        domain_id, feature_id = feature
+        export_id = f"test-{uuid4().hex}"
+        export_data = {
+            "id": export_id,
+            "domain_id": domain_id,
+            "owner_id": "integration-test",
+            "name": f"Test feature {fmt} export",
+            "description": "Integration test export",
+            "status": "pending",
+            "progress": None,
+            "error": None,
+            "signed_url": None,
+            "expiration_days": 1,
+            "expires_on": None,
+            "tags": [],
+            "source": {"name": fmt, "feature_id": feature_id},
+        }
+        set_document(EXPORTS_COLLECTION, export_id, export_data)
+        export_ids.append(export_id)
+
+        _run_exporter(export_id)
+
+        if DEPLOYMENT_ENV != "local":
+            export = _poll_for_completion(export_id, timeout=timeout)
+        else:
+            _, snapshot = get_document(EXPORTS_COLLECTION, export_id)
+            export = snapshot.to_dict()
+
+        assert export["status"] == "completed", (
+            f"Export did not complete: status={export['status']}, "
+            f"error={export.get('error')}"
+        )
+        assert export["signed_url"] is not None, "signed_url should be set"
+        assert export["size_bytes"] > 0
+
+        return export
+
+    yield _run
+
     for export_id in export_ids:
         gcs_path = f"gs://{EXPORTS_BUCKET}/{export_id}"
         if exists(gcs_path):

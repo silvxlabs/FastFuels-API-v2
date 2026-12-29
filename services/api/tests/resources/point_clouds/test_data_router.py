@@ -9,6 +9,7 @@ from api.app import app
 from api.dependencies import get_verified_domain
 from api.resources.point_clouds import router as point_clouds_router
 from api.resources.point_clouds import utils as point_cloud_utils
+from api.resources.point_clouds.schema import PointCloudTileDataResponse
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -182,7 +183,7 @@ class TestMetadata:
 def test_openapi_documents_routes_parameters_workflows_and_response_fields():
     openapi = app.openapi()
     paths = openapi["paths"]
-    prefix = "/domains/{domain_id}/pointclouds/{point_cloud_id}/data"
+    prefix = "/v2/domains/{domain_id}/pointclouds/{point_cloud_id}/data"
 
     metadata = paths[f"{prefix}/metadata"]["get"]
     json_data = paths[f"{prefix}/{{tile_x}}/{{tile_y}}"]["get"]
@@ -273,7 +274,7 @@ class TestJsonTile:
         }
         calls = _install_storage(monkeypatch, data=data)
 
-        response = await point_clouds_router.get_point_cloud_data_json(
+        raw = await point_clouds_router.get_point_cloud_data_json(
             request=_request(),
             domain={"id": "domain-1"},
             point_cloud_id="cloud-1",
@@ -283,6 +284,8 @@ class TestJsonTile:
             classes="5,2,5",
             columns="Z,classification",
         )
+        assert raw.media_type == "application/json"
+        response = PointCloudTileDataResponse.model_validate_json(raw.body)
 
         assert response.lod == 4
         assert response.classes == [2, 5]

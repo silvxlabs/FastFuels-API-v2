@@ -128,6 +128,12 @@ def _upload_geojson(inventory_id: str, lon_lat_points: list, attrs: dict) -> str
     return object_name
 
 
+def _read_inventory(inventory_id: str) -> pd.DataFrame:
+    """Read the written Parquet back in tree_id (here, file row) order."""
+    df = pd.read_parquet(f"gs://{INVENTORIES_BUCKET}/{inventory_id}")
+    return df.sort_values("tree_id").reset_index(drop=True)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _cleanup_gcsfs_sessions():
     yield
@@ -187,11 +193,7 @@ class TestCsvUpload:
             assert exists(f"gs://{INVENTORIES_BUCKET}/{inventory_id}")
             assert not exists(f"gs://{UPLOADS_BUCKET}/{object_name}")
 
-            import dask.dataframe as dd
-
-            parquet_df = dd.read_parquet(
-                f"gs://{INVENTORIES_BUCKET}/{inventory_id}"
-            ).compute()
+            parquet_df = _read_inventory(inventory_id)
             assert len(parquet_df) == len(SAMPLE_X)
             assert list(parquet_df["x"]) == SAMPLE_X
             assert list(parquet_df["y"]) == SAMPLE_Y
@@ -235,6 +237,97 @@ class TestCsvUpload:
                 "dbh",
                 "height",
             ]
+        finally:
+            gcs_path = f"gs://{INVENTORIES_BUCKET}/{inventory_id}"
+            if exists(gcs_path):
+                delete_directory(gcs_path)
+            delete_document(INVENTORIES_COLLECTION, inventory_id)
+            delete_document(DOMAINS_COLLECTION, domain_id)
+
+    def test_csv_with_crown_radius_preserves_values(self):
+        """A mapped crown_radius column is recorded and stored unrounded, nulls kept."""
+        inventory_id = f"test-{uuid4().hex}"
+        domain_id = f"test-{uuid4().hex}"
+
+        domain_doc = _load_domain_doc(domain_id)
+        set_document(DOMAINS_COLLECTION, domain_id, domain_doc)
+
+        radii = [1.2345678901, None, 4.5]
+        object_name = _upload_csv(
+            inventory_id,
+            SAMPLE_X,
+            SAMPLE_Y,
+            SAMPLE_HEIGHT,
+            extra={"CrownRad_m": radii},
+        )
+        inv_doc = _make_inventory_doc(
+            inventory_id, domain_id, "csv", col_map={"crown_radius": "CrownRad_m"}
+        )
+        inv_doc["source"]["object_name"] = object_name
+        set_document(INVENTORIES_COLLECTION, inventory_id, inv_doc)
+
+        try:
+            handle_inventory(inventory_id, UPLOADS_BUCKET, object_name, inv_doc)
+            _, snap = get_document(INVENTORIES_COLLECTION, inventory_id)
+            result = snap.to_dict()
+            assert result["status"] == "completed"
+            assert [c["key"] for c in result["columns"]] == [
+                "tree_id",
+                "x",
+                "y",
+                "height",
+                "crown_radius",
+            ]
+
+            parquet_df = _read_inventory(inventory_id)
+            stored = parquet_df["crown_radius"].tolist()
+            assert stored[0] == pytest.approx(radii[0], rel=1e-12)
+            assert pd.isna(stored[1])
+            assert stored[2] == pytest.approx(radii[2], rel=1e-12)
+        finally:
+            gcs_path = f"gs://{INVENTORIES_BUCKET}/{inventory_id}"
+            if exists(gcs_path):
+                delete_directory(gcs_path)
+            delete_document(INVENTORIES_COLLECTION, inventory_id)
+            delete_document(DOMAINS_COLLECTION, domain_id)
+
+    def test_csv_with_live_fuel_moisture_preserves_values(self):
+        """A mapped live_fuel_moisture column is recorded and stored, nulls kept."""
+        inventory_id = f"test-{uuid4().hex}"
+        domain_id = f"test-{uuid4().hex}"
+
+        domain_doc = _load_domain_doc(domain_id)
+        set_document(DOMAINS_COLLECTION, domain_id, domain_doc)
+
+        object_name = _upload_csv(
+            inventory_id,
+            SAMPLE_X,
+            SAMPLE_Y,
+            SAMPLE_HEIGHT,
+            extra={"LFMC_pct": [87.5, None, 250.0]},
+        )
+        inv_doc = _make_inventory_doc(
+            inventory_id, domain_id, "csv", col_map={"live_fuel_moisture": "LFMC_pct"}
+        )
+        inv_doc["source"]["object_name"] = object_name
+        set_document(INVENTORIES_COLLECTION, inventory_id, inv_doc)
+
+        try:
+            handle_inventory(inventory_id, UPLOADS_BUCKET, object_name, inv_doc)
+            _, snap = get_document(INVENTORIES_COLLECTION, inventory_id)
+            result = snap.to_dict()
+            assert result["status"] == "completed"
+            [column] = [
+                c for c in result["columns"] if c["key"] == "live_fuel_moisture"
+            ]
+            assert column["type"] == "continuous"
+            assert column["unit"] == "%"
+            assert column["summary"]["null_count"] == 1
+
+            stored = _read_inventory(inventory_id)["live_fuel_moisture"].tolist()
+            assert stored[0] == 87.5
+            assert pd.isna(stored[1])
+            assert stored[2] == 250.0
         finally:
             gcs_path = f"gs://{INVENTORIES_BUCKET}/{inventory_id}"
             if exists(gcs_path):

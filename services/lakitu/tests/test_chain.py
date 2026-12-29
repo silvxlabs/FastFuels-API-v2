@@ -41,4 +41,5 @@ def test_corrupt_node_is_reported_as_fetch_failure(monkeypatch):
         )
 
     assert exc.value.code == "EPT_FETCH_FAILED"
+    assert exc.value.retryable is False  # the archive serves the same bytes again
     assert node.data_url in exc.value.traceback

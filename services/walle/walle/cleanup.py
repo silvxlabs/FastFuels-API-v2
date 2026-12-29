@@ -12,6 +12,8 @@ idempotent GCS-then-doc routine:
    doc-only).
 5. Stale test resources — an ephemeral ``test-`` doc past a short retention
    window (doc + artifact; test domains are purged doc-only).
+6. Expired test keys — an API key owned by a test owner, once it has expired
+   (doc only).
 
 Docs are deleted synchronously by the API, so orphaned blobs (category 1) are
 the common case; 2 and 3 are the durable backstop and the retention policy; 4
@@ -30,10 +32,12 @@ from datetime import UTC, datetime, timedelta
 
 import firebase_admin
 from firebase_admin import auth as firebase_auth
+from google.cloud.firestore import FieldFilter
 
 from lib.config import (
     APPLICATIONS_COLLECTION,
     DOMAINS_COLLECTION,
+    KEYS_COLLECTION,
     USERS_COLLECTION,
 )
 from lib.firestore.documents import firestore_client
@@ -51,6 +55,7 @@ from walle.config import (
 from walle.layouts import (
     RESOURCE_LAYOUTS,
     ResourceLayout,
+    artifact_mtime,
     artifact_path,
     delete_artifacts,
     list_artifact_ids,
@@ -59,8 +64,10 @@ from walle.layouts import (
 logger = logging.getLogger(__name__)
 
 # Lifecycle defaults mirror api/quota.py Quotas / TIER_PRESETS. The ONLY tier
-# rule that changes a TTL is that the application tier never expires; everything
-# else uses the standard defaults plus any per-owner quota_overrides. Kept as a
+# rules that change a TTL are that the application tier never expires and the
+# guest tier gets 1 day (clamped to TTL_FLOOR_DAYS; anonymous owners are reaped
+# separately by find_guest_expired); everything else uses the standard defaults
+# plus any per-owner quota_overrides. Pinned to api/quota.py by a test. Kept as a
 # small local copy rather than importing the api package into walle's image
 # (neither service depends on the other) — keep these values in sync with
 # api/quota.py by hand.
@@ -68,7 +75,10 @@ FAILED_STATUS = "failed"
 DEFAULT_RESOURCE_TTL_DAYS = 180
 DEFAULT_FAILED_RESOURCE_TTL_DAYS = 14
 _DEFAULT_TTLS = (DEFAULT_RESOURCE_TTL_DAYS, DEFAULT_FAILED_RESOURCE_TTL_DAYS)
-_TIER_TTL_OVERRIDES: dict[str, dict] = {"application": {"resource_ttl_days": None}}
+_TIER_TTL_OVERRIDES: dict[str, dict] = {
+    "application": {"resource_ttl_days": None},
+    "guest": {"resource_ttl_days": 1},
+}
 
 # Firestore fields the single scan projects — everything the categories need.
 _SCAN_FIELDS = [
@@ -421,8 +431,30 @@ def find_stale_test(records: list[Record], now: datetime) -> list[Record]:
     ]
 
 
+def find_expired_test_keys(now: datetime) -> list:
+    """References to expired API keys owned by a test owner.
+
+    The key tests mint real keys through the API. Expiry is the dividing line:
+    an expired key can no longer authenticate, and the long-lived shared CI
+    key, also owned by ``test-owner``, is never touched while it is valid.
+    """
+    query = (
+        firestore_client.collection(KEYS_COLLECTION)
+        .where(filter=FieldFilter("expires_on", "<", now))
+        .select(["owner_id"])
+    )
+    return [
+        snap.reference
+        for snap in query.stream()
+        if ((snap.to_dict() or {}).get("owner_id") or "").startswith("test-")
+    ]
+
+
 def find_orphan_blobs(
-    layout: ResourceLayout, artifacts: dict[str, str], live_ids: set[str]
+    layout: ResourceLayout,
+    artifacts: dict[str, str],
+    live_ids: set[str],
+    now: datetime,
 ) -> dict[str, str]:
     """Artifact id -> path for artifacts whose owning doc is gone.
 
@@ -432,10 +464,22 @@ def find_orphan_blobs(
     always written before their GCS, so "artifact, no doc" is otherwise a
     reliable orphan signal. The re-check is batched — a mostly-orphaned bucket
     can have thousands of candidates.
+
+    Ids containing ``__`` are worker staging prefixes (standgen's
+    ``<id>__rev``), not resource ids, and are never reaped. Confirmed orphans
+    written within ``ORPHAN_MIN_AGE_HOURS`` are spared, so doc-less test
+    fixtures are not reaped mid-run.
     """
-    candidate_ids = [i for i in set(artifacts) - live_ids if not _is_protected(i)]
+    candidate_ids = [
+        i for i in set(artifacts) - live_ids if not _is_protected(i) and "__" not in i
+    ]
     still_live = _existing_ids(layout.collection, candidate_ids)
-    return {i: artifacts[i] for i in candidate_ids if i not in still_live}
+    cutoff = now - timedelta(hours=ORPHAN_MIN_AGE_HOURS)
+    return {
+        i: artifacts[i]
+        for i in candidate_ids
+        if i not in still_live and _older_than(artifact_mtime(artifacts[i]), cutoff)
+    }
 
 
 # --- reaping --------------------------------------------------------------
@@ -567,7 +611,7 @@ def run() -> dict:
         ]
 
         artifacts = list_artifact_ids(layout)
-        orphan_blobs = find_orphan_blobs(layout, artifacts, live_ids)
+        orphan_blobs = find_orphan_blobs(layout, artifacts, live_ids, now)
 
         logger.info(
             "%s: %d docs, %d artifacts | orphan_blobs=%d orphan_docs=%d expired=%d guest=%d test=%d",
@@ -643,6 +687,15 @@ def run() -> dict:
                 gcs_deletes=gcs_deletes,
                 doc_deletes=doc_deletes,
             )
+
+    # Expired test keys carry no artifact; delete them with the other docs.
+    test_keys = find_expired_test_keys(now)
+    logger.info("keys: expired test keys=%d", len(test_keys))
+    if TEST_PURGE_DRY_RUN:
+        summary.dry_run["test_key"] += len(test_keys)
+    else:
+        doc_deletes.extend(test_keys)
+        summary.deleted["test_key"] += len(test_keys)
 
     # Execute the accumulated deletes in bulk: every GCS artifact first, then the
     # docs, so a crash between leaves the docs behind for the next run to re-reap.

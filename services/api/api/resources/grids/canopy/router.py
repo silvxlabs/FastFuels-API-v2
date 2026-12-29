@@ -4,6 +4,7 @@ api/v2/resources/grids/canopy/router.py
 Router for canopy grid product endpoints.
 """
 
+import asyncio
 import uuid
 from datetime import datetime
 from typing import Annotated
@@ -20,7 +21,12 @@ from fastapi import (
 
 from api.db.documents import get_document_async, set_document_async
 from api.dependencies import VerifiedDomain
-from api.quota import QUOTA_429_RESPONSE, enforce_create_quotas, register_dispatch
+from api.quota import (
+    QUOTA_429_RESPONSE,
+    SOURCE_503_RESPONSE,
+    enforce_create_quotas,
+    register_dispatch,
+)
 from api.resources.grids.canopy.examples import (
     CREATE_LANDFIRE_CANOPY_OPENAPI_EXAMPLES,
     CREATE_META_CHM_OPENAPI_EXAMPLES,
@@ -37,15 +43,24 @@ from api.resources.grids.canopy.schema import (
     CreatePointCloudChmRequest,
     LandfireCanopySource,
     MetaChmSource,
+    NaipChmCoverageResponse,
     NaipChmSource,
     PointCloudChmSource,
     build_chm_bands,
     build_landfire_canopy_bands,
+    build_naip_chm_coverage_response,
+)
+from api.resources.grids.providers.landfire import (
+    LandfireCoverageResponse,
+    build_landfire_coverage_response,
 )
 from api.resources.grids.schema import CHUNK_SHAPE, Grid
 from api.resources.grids.utils import (
     dump_modifications_for_firestore,
+    list_landfire_releases,
     validate_feature_modifications,
+    validate_lfps_coverage,
+    validate_naip_chm_year_coverage,
     validate_target_grid_alignment,
 )
 from api.resources.point_clouds.schema import PointCloudType
@@ -57,6 +72,9 @@ from lib.config import (
     GRIDS_COLLECTION,
     POINT_CLOUDS_COLLECTION,
 )
+from lib.domain_utils import parse_domain_gdf
+from lib.landfire import LANDFIRE_VERSIONS
+from lib.naip_chm import naip_chm_coverage
 
 router = APIRouter()
 
@@ -171,10 +189,20 @@ async def create_naip_chm(
     """
     # Create NAIP CHM Grid
 
-    Creates a grid with canopy height data from the NAIP high-resolution
-    canopy height model at ~0.6m resolution (CONUS).
+    Creates a grid with canopy height data from the NAIP-CHM v1 canopy height
+    model at ~0.6m resolution (CONUS), derived from NAIP aerial imagery.
+
+    NAIP imagery is flown state by state, so the years available differ across
+    the country and some places have several. Use
+    `GET /domains/{domain_id}/grids/canopy/naip/coverage` to see which years
+    cover this domain.
 
     ## Request Body
+    - **year**: (optional) NAIP year to use. Omit it to use the latest year
+      that fully covers the domain; if no single year does, each part of the
+      domain uses the latest year available there. With a year, parts of the
+      domain it doesn't cover are nodata, and a year that covers none of the
+      domain is rejected with 422.
     - **name**: (optional) Name for the grid.
     - **description**: (optional) Description.
     - **tags**: (optional) Tags for organizing grids.
@@ -192,9 +220,13 @@ async def create_naip_chm(
     await validate_target_grid_alignment(body.alignment, owner_id, domain_id)
     await validate_feature_modifications(body.modifications, owner_id, domain_id)
 
+    if body.year is not None:
+        await asyncio.to_thread(validate_naip_chm_year_coverage, body.year, domain)
+
     grid_id = uuid.uuid4().hex
     request_time = datetime.now()
     source = NaipChmSource(
+        year=body.year,
         extent_buffer_cells=body.extent_buffer_cells,
         alignment=body.alignment,
     )
@@ -227,12 +259,44 @@ async def create_naip_chm(
     return Grid(**grid_data)
 
 
+@router.get(
+    "/naip/coverage",
+    response_model=NaipChmCoverageResponse,
+    summary="Check NAIP CHM year coverage for a domain",
+)
+async def check_naip_chm_coverage(request: Request, domain: VerifiedDomain):
+    """
+    # Check NAIP CHM Coverage
+
+    Immediate pre-flight check reporting every NAIP year in the NAIP-CHM v1
+    dataset and how much of this domain each one covers. NAIP imagery is flown
+    state by state, so the years that cover a domain depend on where it is.
+
+    ## Response
+
+    `default` is the year a create request without `year` uses: the latest
+    year that fully covers the domain, or null when no single year does. `years`
+    lists every year, newest first, with the share of the domain it covers.
+    Each year that covers the domain carries a `links.create` request: send its
+    `body` to its `href`, a path relative to this API's base URL, to create
+    the grid.
+    """
+    gdf = parse_domain_gdf(domain)
+    coverage = await asyncio.to_thread(
+        naip_chm_coverage, gdf.geometry.union_all(), gdf.crs
+    )
+    create_href = str(
+        request.app.url_path_for("create_naip_chm", domain_id=domain["id"])
+    )
+    return build_naip_chm_coverage_response(coverage, create_href)
+
+
 @router.post(
     "/landfire",
     response_model=Grid,
     status_code=status.HTTP_201_CREATED,
     summary="Create a grid from LANDFIRE canopy data",
-    responses=QUOTA_429_RESPONSE,
+    responses={**QUOTA_429_RESPONSE, **SOURCE_503_RESPONSE},
 )
 async def create_landfire_canopy(
     request: Request,
@@ -279,6 +343,9 @@ async def create_landfire_canopy(
 
     await validate_target_grid_alignment(body.alignment, owner_id, domain_id)
     await validate_feature_modifications(body.modifications, owner_id, domain_id)
+    if body.version in LANDFIRE_VERSIONS["canopy"]["lfps_available"]:
+        # Coverage is determined from only the canopy height layer.
+        await asyncio.to_thread(validate_lfps_coverage, "canopy", body.version, domain)
 
     grid_id = uuid.uuid4().hex
     request_time = datetime.now()
@@ -315,6 +382,37 @@ async def create_landfire_canopy(
     register_dispatch(request, response, background_tasks)
 
     return Grid(**grid_data)
+
+
+@router.get(
+    "/landfire/coverage",
+    response_model=LandfireCoverageResponse,
+    summary="Check LANDFIRE canopy release coverage for a domain",
+    responses=SOURCE_503_RESPONSE,
+)
+async def check_landfire_canopy_coverage(request: Request, domain: VerifiedDomain):
+    """
+    # Check LANDFIRE Canopy Coverage
+
+    Immediate pre-flight check reporting every LANDFIRE canopy release the API
+    serves and how much of this domain each one covers. Staged annual releases
+    are national; newer releases are served by LANDFIRE Product Service region
+    by region, so coverage depends on where the domain is and on what LANDFIRE
+    has published so far. Coverage is determined from the canopy height layer.
+
+    ## Response
+
+    `latest` is the release representing the most recent point in time that
+    fully covers the domain. `releases` lists every release, newest first.
+    Each release that covers the domain carries a `links.create` request:
+    send its `body` to its `href`, a path relative to this API's base URL,
+    to create the grid.
+    """
+    releases = await asyncio.to_thread(list_landfire_releases, "canopy", domain)
+    create_href = str(
+        request.app.url_path_for("create_landfire_canopy", domain_id=domain["id"])
+    )
+    return build_landfire_coverage_response("canopy", releases, create_href)
 
 
 @router.post(
@@ -432,7 +530,14 @@ async def create_point_cloud_chm(
             ),
         )
 
-    await validate_target_grid_alignment(body.alignment, owner_id, domain_id)
+    # Returns are read in the domain CRS and not reprojected, so a target
+    # lattice in another CRS would misplace every cell.
+    await validate_target_grid_alignment(
+        body.alignment,
+        owner_id,
+        domain_id,
+        domain_crs=domain["crs"]["properties"]["name"],
+    )
     await validate_feature_modifications(body.modifications, owner_id, domain_id)
 
     # Against a grid, `resolution: null` already means something — match that

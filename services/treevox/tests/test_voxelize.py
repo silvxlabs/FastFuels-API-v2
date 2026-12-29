@@ -36,10 +36,13 @@ def fake_tree_df(
     status=1,
     dbh=20.0,
     height=15.0,
-    crown_ratio=0.4,
+    crown_base_height=None,
     xs=None,
     ys=None,
 ) -> pd.DataFrame:
+    """`crown_base_height` defaults to 60% of `height` (crown ratio 0.4)."""
+    if crown_base_height is None:
+        crown_base_height = 0.6 * height
     xs = xs if xs is not None else np.linspace(10, 90, n)
     ys = ys if ys is not None else np.linspace(10, 90, n)
     return pd.DataFrame(
@@ -50,7 +53,7 @@ def fake_tree_df(
             "fia_status_code": [status] * n,
             "dbh": [dbh] * n,
             "height": [height] * n,
-            "crown_ratio": [crown_ratio] * n,
+            "crown_base_height": [crown_base_height] * n,
         }
     )
 
@@ -159,7 +162,7 @@ class TestBuildTree:
             "fia_status_code": 1,
             "dbh": 20.0,
             "height": 15.0,
-            "crown_ratio": 0.4,
+            "crown_base_height": 9.0,
             "x": 5.0,
             "y": 5.0,
         }
@@ -172,7 +175,7 @@ class TestBuildTree:
         assert tree.status_code == 1
         assert tree.diameter == 20.0
         assert tree.height == 15.0
-        assert tree.crown_ratio == 0.4
+        assert tree.crown_base_height == 9.0
         assert tree.x == 5.0
         assert tree.y == 5.0
 
@@ -310,13 +313,17 @@ class TestBiomassComponentDistribution:
 
 class TestComputeCacheKeys:
     def test_identical_trees_share_key(self):
-        df = fake_tree_df(n=5, species=131, dbh=20.0, height=15.0, crown_ratio=0.4)
+        df = fake_tree_df(
+            n=5, species=131, dbh=20.0, height=15.0, crown_base_height=9.0
+        )
         keys = voxelize.compute_cache_keys(df)
         assert keys.nunique() == 1
 
     def test_null_radius_is_its_own_key(self):
         """Null radii share a key with each other, never with measured radii."""
-        df = fake_tree_df(n=4, species=131, dbh=20.0, height=15.0, crown_ratio=0.4)
+        df = fake_tree_df(
+            n=4, species=131, dbh=20.0, height=15.0, crown_base_height=9.0
+        )
         df["lidar_radius"] = [np.nan, 2.0, np.nan, 2.0]
         keys = voxelize.compute_cache_keys(
             df, _profile_config("purves", "lidar_radius")
@@ -333,7 +340,7 @@ class TestComputeCacheKeys:
                 "fia_status_code": [1, 1],
                 "dbh": [20.0, 20.0],
                 "height": [15.0, 15.0],
-                "crown_ratio": [0.4, 0.4],
+                "crown_base_height": [9.0, 9.0],
                 "x": [1, 2],
                 "y": [1, 2],
             }
@@ -341,10 +348,19 @@ class TestComputeCacheKeys:
         keys = voxelize.compute_cache_keys(df)
         assert keys.nunique() == 2
 
+    def test_zero_height_tree_has_a_key(self):
+        """Height 0 (crown base 0) bins as crownless instead of failing."""
+        df = fake_tree_df(n=2, height=1.0)
+        df.loc[1, ["height", "crown_base_height"]] = 0.0
+        keys = voxelize.compute_cache_keys(df)
+        assert keys.notna().all()
+        assert keys.nunique() == 2
+
     def test_bin_boundary_equality(self):
         """height=1.0 and 1.9 land in the same bin at HEIGHT_BIN_M=1."""
         df = fake_tree_df(n=2, height=1.0)
         df.loc[1, "height"] = 1.9
+        df.loc[1, "crown_base_height"] = 0.6 * 1.9
         keys = voxelize.compute_cache_keys(df)
         assert keys.nunique() == 1
 
@@ -356,7 +372,9 @@ class TestComputeCacheKeys:
         assert keys.nunique() == 2
 
     def test_inventory_foliage_biomass_splits_same_morphology(self):
-        df = fake_tree_df(n=2, species=131, dbh=20.0, height=15.0, crown_ratio=0.4)
+        df = fake_tree_df(
+            n=2, species=131, dbh=20.0, height=15.0, crown_base_height=9.0
+        )
         df["my_fuel_load"] = [10.0, 25.0]
         cfg = base_source_config()
         cfg["biomass_source"] = {
@@ -370,7 +388,9 @@ class TestComputeCacheKeys:
         assert keys.nunique() == 2
 
     def test_allometry_ignores_unconfigured_biomass_columns(self):
-        df = fake_tree_df(n=2, species=131, dbh=20.0, height=15.0, crown_ratio=0.4)
+        df = fake_tree_df(
+            n=2, species=131, dbh=20.0, height=15.0, crown_base_height=9.0
+        )
         df["my_fuel_load"] = [10.0, 25.0]
 
         keys = voxelize.compute_cache_keys(df, base_source_config())
@@ -378,7 +398,9 @@ class TestComputeCacheKeys:
         assert keys.nunique() == 1
 
     def test_inventory_max_crown_radius_splits_same_morphology(self):
-        df = fake_tree_df(n=2, species=131, dbh=20.0, height=15.0, crown_ratio=0.4)
+        df = fake_tree_df(
+            n=2, species=131, dbh=20.0, height=15.0, crown_base_height=9.0
+        )
         df["lidar_max_radius"] = [2.5, 4.0]
         cfg = base_source_config()
         cfg["max_crown_radius_source"] = {
@@ -391,8 +413,28 @@ class TestComputeCacheKeys:
 
         assert keys.nunique() == 2
 
+    def test_inventory_max_crown_radius_is_binned(self):
+        """Radii within one CROWN_RADIUS_BIN_M bin share a key."""
+        df = fake_tree_df(
+            n=4, species=131, dbh=20.0, height=15.0, crown_base_height=9.0
+        )
+        df["crown_radius"] = [2.40, 2.55, 2.60, 3.05]
+        cfg = base_source_config()
+        cfg["max_crown_radius_source"] = {
+            "type": "inventory_column",
+            "column": "crown_radius",
+            "unit": "m",
+        }
+
+        keys = voxelize.compute_cache_keys(df, cfg)
+
+        assert keys[0] == keys[1] == keys[2]
+        assert keys.nunique() == 2
+
     def test_allometry_crown_radius_source_does_not_split(self):
-        df = fake_tree_df(n=2, species=131, dbh=20.0, height=15.0, crown_ratio=0.4)
+        df = fake_tree_df(
+            n=2, species=131, dbh=20.0, height=15.0, crown_base_height=9.0
+        )
         df["lidar_max_radius"] = [2.5, 4.0]
         cfg = base_source_config()
         cfg["max_crown_radius_source"] = {"type": "allometry"}
@@ -509,7 +551,53 @@ class TestBatchUnionSlices:
 
     def test_empty_batch_raises(self):
         with pytest.raises(ValueError):
-            voxelize.batch_union_slices([], 100, 100, chunk_xy=50)
+            voxelize.batch_union_slices([], 100, 100, chunk_xy=50, overlap_cells=10)
+
+
+def _block_order(num_rows: int, num_cols: int) -> list[tuple[int, int]]:
+    """Chunk order from `handlers.voxelize._plan_grid_layout`."""
+    return sorted(
+        [(r, c) for r in range(num_rows) for c in range(num_cols)],
+        key=lambda loc: (loc[0] // 2, loc[1] // 2, loc[0], loc[1]),
+    )
+
+
+class TestChunkBatches:
+    def test_odd_column_count_does_not_wrap_stripes(self):
+        """6x11 chunks: the plain 4-slice put (0,10),(1,10),(2,0),(2,1) in one
+        batch, whose union spanned the full grid width (#729)."""
+        locations = _block_order(6, 11)
+        batches = voxelize.chunk_batches(locations, batch_size=4)
+
+        assert [loc for batch in batches for loc in batch] == locations
+        for batch in batches:
+            assert len(batch) <= 4
+            assert len({r // 2 for r, _ in batch}) == 1
+
+        ny, nx = 2674, 5224
+        areas = []
+        for batch in batches:
+            y, x = voxelize.batch_union_slices(
+                batch, ny, nx, chunk_xy=500, overlap_cells=10
+            )
+            areas.append((y.stop - y.start) * (x.stop - x.start))
+        # No batch reads more than one 2x2 block plus its halo.
+        assert max(areas) <= (2 * 500 + 2 * 10) ** 2
+
+    def test_even_column_count_matches_plain_slicing(self):
+        locations = _block_order(6, 10)
+        batches = voxelize.chunk_batches(locations, batch_size=4)
+        assert batches == [locations[i : i + 4] for i in range(0, len(locations), 4)]
+
+    def test_single_row_grid(self):
+        locations = _block_order(1, 5)
+        assert voxelize.chunk_batches(locations, batch_size=4) == [
+            locations[:4],
+            locations[4:],
+        ]
+
+    def test_empty(self):
+        assert voxelize.chunk_batches([], batch_size=4) == []
 
 
 class TestChunkSlice:
@@ -526,6 +614,70 @@ class TestChunkSlice:
         assert (s_x.start, s_x.stop) == (u_x.start, u_x.stop)
 
 
+class TestCrownHaloCells:
+    @staticmethod
+    def _radius_config(profile="purves"):
+        config = base_source_config()
+        config["crown_profile_model"] = profile
+        config["max_crown_radius_source"] = {
+            "type": "inventory_column",
+            "column": "crown_radius",
+        }
+        return config
+
+    def test_small_crowns_keep_minimum_halo(self):
+        df = fake_tree_df(dbh=20.0)
+        halo = voxelize.crown_halo_cells(df, base_source_config(), hr=2.0)
+        assert halo == voxelize.OVERLAP_CELLS
+
+    def test_inventory_column_max_sets_halo(self):
+        df = fake_tree_df(n=2).assign(crown_radius=[3.0, 10.0])
+        assert voxelize.crown_halo_cells(df, self._radius_config(), hr=0.5) == 20
+        df = fake_tree_df(n=2).assign(crown_radius=[3.0, 12.3])
+        assert voxelize.crown_halo_cells(df, self._radius_config(), hr=1.0) == 13
+
+    def test_negative_column_radius_counts_at_its_magnitude(self):
+        """Core draws a negative radius at its absolute value."""
+        df = fake_tree_df(n=2).assign(crown_radius=[3.0, -12.0])
+        assert voxelize.crown_halo_cells(df, self._radius_config(), hr=0.5) == 24
+
+    def test_null_column_value_uses_allometric_radius(self):
+        df = fake_tree_df(n=2, dbh=80.0, height=20.0, crown_base_height=8.0).assign(
+            crown_radius=[1.0, np.nan]
+        )
+        config = self._radius_config()
+        allometric = voxelize.build_tree(df.iloc[1], config).max_crown_radius
+        halo = voxelize.crown_halo_cells(df, config, hr=0.1)
+        assert halo == math.ceil(allometric / 0.1)
+
+    @pytest.mark.parametrize("profile", ["purves", "beta", "cone", "dual_ellipsoid"])
+    def test_allometric_halo_covers_widest_built_tree(self, profile):
+        df = pd.DataFrame(
+            {
+                "x": [1.0, 2.0, 3.0],
+                "y": [1.0, 2.0, 3.0],
+                "fia_species_code": [131, 202, 122],
+                "fia_status_code": [1, 1, 1],
+                "dbh": [80.0, 40.0, 25.0],
+                "height": [20.0, 30.0, 12.0],
+                "crown_base_height": [8.0, 15.0, 2.4],
+            }
+        )
+        config = base_source_config()
+        config["crown_profile_model"] = profile
+        widest = max(
+            voxelize.build_tree(row, config).max_crown_radius
+            for _, row in df.iterrows()
+        )
+        halo = voxelize.crown_halo_cells(df, config, hr=0.1)
+        assert halo == math.ceil(widest / 0.1)
+
+    def test_unknown_species_is_skipped(self):
+        df = fake_tree_df(n=2, species=999999)
+        halo = voxelize.crown_halo_cells(df, base_source_config(), hr=0.1)
+        assert halo == voxelize.OVERLAP_CELLS
+
+
 # build_chunk_cache (mocked fastfuels-core)
 
 
@@ -537,7 +689,7 @@ class TestBuildChunkCache:
                 "fia_status_code": [],
                 "dbh": [],
                 "height": [],
-                "crown_ratio": [],
+                "crown_base_height": [],
                 "x": [],
                 "y": [],
                 "_cache_key": [],
@@ -578,7 +730,7 @@ class TestBuildChunkCache:
                 "fia_status_code": [1, 1, 1],
                 "dbh": [20.0, 20.0, 20.0],
                 "height": [15.0, 15.0, 15.0],
-                "crown_ratio": [0.4, 0.4, 0.4],
+                "crown_base_height": [9.0, 9.0, 9.0],
                 "x": [1, 2, 3],
                 "y": [1, 2, 3],
             }
@@ -598,6 +750,66 @@ class TestBuildChunkCache:
             assert entry.species_code in {131, 202}
             assert entry.foliage_sav > 0
             assert entry.crown_base_height >= 0
+
+    def test_bins_in_first_appearance_order_with_first_tree_and_size(self, monkeypatch):
+        """Bins are built in first-appearance order, not key order, so the
+        seeded rng gives the same draws to the same bins."""
+        from types import SimpleNamespace
+
+        seen = []
+
+        def spy_build_tree(row, source_config, jenkins_species_group=None):
+            seen.append(row["x"])
+            return SimpleNamespace(
+                crown_base_height=1.0,
+                foliage_sav=1.0,
+                specific_leaf_area=1.0,
+                species_code=131,
+            )
+
+        sizes = []
+
+        def spy_arrays_to_cache(nonzero, frequency, **kw):
+            sizes.append(frequency)
+            return 1
+
+        canopy = np.ones((2, 3, 3))
+        monkeypatch.setattr(voxelize, "build_tree", spy_build_tree)
+        monkeypatch.setattr(voxelize, "calculate_arrays_to_cache", spy_arrays_to_cache)
+        monkeypatch.setattr(
+            voxelize, "discretize_crown_profile", lambda *a, **kw: canopy.copy()
+        )
+        monkeypatch.setattr(
+            voxelize,
+            "compute_crown_probability_field",
+            lambda m, **kw: (m, int(np.count_nonzero(m))),
+        )
+        monkeypatch.setattr(
+            voxelize, "sample_occupancy", lambda m, field, n, **kw: m.copy()
+        )
+
+        class FakeVT:
+            def __init__(self, tree, mask, hr, vr):
+                self.mask = mask
+
+            def distribute_biomass(self):
+                return self.mask * 1.0
+
+        monkeypatch.setattr(voxelize, "VoxelizedTree", FakeVT)
+
+        df = pd.DataFrame(
+            {
+                "x": [10.0, 11.0, 12.0, 13.0, 14.0, 15.0],
+                "_cache_key": [5, 2, 5, 9, 2, 5],
+            }
+        )
+        cache = voxelize.build_chunk_cache(
+            df, 1.0, 1.0, base_source_config(), np.random.default_rng(0)
+        )
+
+        assert list(cache) == [5, 2, 9]
+        assert seen == [10.0, 11.0, 13.0]
+        assert sizes == [3, 2, 1]
 
     def test_biomass_column_flows_to_tree_crown_fuel_load(self, monkeypatch):
         """Inventory foliage column flows to Tree's crown_fuel_load.
@@ -647,7 +859,7 @@ class TestBuildChunkCache:
                 "fia_status_code": [1],
                 "dbh": [20.0],
                 "height": [15.0],
-                "crown_ratio": [0.4],
+                "crown_base_height": [9.0],
                 "x": [1.0],
                 "y": [1.0],
                 "my_fuel_load": [42.0],
@@ -703,7 +915,7 @@ class TestBuildChunkCache:
                 "fia_status_code": [1, 1],
                 "dbh": [20.0, 20.0],
                 "height": [15.0, 15.0],
-                "crown_ratio": [0.4, 0.4],
+                "crown_base_height": [9.0, 9.0],
                 "x": [1.0, 2.0],
                 "y": [1.0, 2.0],
                 "my_fuel_load": [10.0, 25.0],
@@ -748,7 +960,7 @@ class TestBuildChunkCache:
                 "fia_status_code": [1],
                 "dbh": [20.0],
                 "height": [15.0],
-                "crown_ratio": [0.4],
+                "crown_base_height": [9.0],
                 "x": [1.0],
                 "y": [1.0],
             }
@@ -788,7 +1000,7 @@ class TestFieldHoistEquivalence:
                     "fia_status_code": 1,
                     "dbh": 25.0,
                     "height": 18.0,
-                    "crown_ratio": 0.5,
+                    "crown_base_height": 9.0,
                     "x": 5.0,
                     "y": 5.0,
                 }
@@ -824,7 +1036,7 @@ def _real_row(**overrides):
         "fia_status_code": 1,
         "dbh": 25.0,
         "height": 18.0,
-        "crown_ratio": 0.5,
+        "crown_base_height": 9.0,
         "x": 5.0,
         "y": 5.0,
     }
@@ -863,7 +1075,7 @@ def _closed_form_radius(profile, z, hb, ht, r):
 
 
 class TestGeometricCrownProfiles:
-    HB, HT = 9.0, 18.0  # height 18 m, crown_ratio 0.5
+    HB, HT = 9.0, 18.0  # height 18 m, crown base 9 m
     HEIGHTS = [9.0, 10.0, 11.25, 13.5, 15.0, 16.75, 18.0]
 
     @pytest.mark.parametrize(
@@ -935,8 +1147,18 @@ class TestGeometricCrownProfiles:
         "row_overrides",
         [
             {},
-            {"fia_species_code": 202, "dbh": 40.0, "height": 30.0, "crown_ratio": 0.3},
-            {"fia_species_code": 316, "dbh": 12.0, "height": 9.5, "crown_ratio": 0.8},
+            {
+                "fia_species_code": 202,
+                "dbh": 40.0,
+                "height": 30.0,
+                "crown_base_height": 21.0,
+            },
+            {
+                "fia_species_code": 316,
+                "dbh": 12.0,
+                "height": 9.5,
+                "crown_base_height": 1.9,
+            },
         ],
     )
     def test_allometry_radius_equals_purves(self, profile, row_overrides):
@@ -997,10 +1219,10 @@ class TestGeometricCrownProfiles:
             )
 
     @pytest.mark.parametrize("profile", GEOMETRIC_PROFILES)
-    @pytest.mark.parametrize("crown_ratio", [0.0, 1.0])
-    def test_degenerate_crown_ratio_does_not_raise(self, profile, crown_ratio):
+    @pytest.mark.parametrize("crown_base_height", [18.0, 0.0])
+    def test_degenerate_crown_does_not_raise(self, profile, crown_base_height):
         tree = voxelize.build_tree(
-            _real_row(crown_ratio=crown_ratio), _profile_config(profile)
+            _real_row(crown_base_height=crown_base_height), _profile_config(profile)
         )
         assert np.all(
             np.isfinite(tree.get_crown_radius_at_height(np.linspace(0, 18, 37)))
@@ -1026,7 +1248,7 @@ def _pre_614_build_tree(row, source_config: dict):
         status_code=int(row["fia_status_code"]),
         diameter=float(row["dbh"]),
         height=float(row["height"]),
-        crown_ratio=float(row["crown_ratio"]),
+        crown_base_height=float(row["crown_base_height"]),
         x=float(row["x"]),
         y=float(row["y"]),
         crown_profile_model_type=source_config["crown_profile_model"],
@@ -1051,14 +1273,14 @@ class TestPurvesBetaUnchanged:
                 fia_species_code=202,
                 dbh=40.0,
                 height=30.0,
-                crown_ratio=0.3,
+                crown_base_height=21.0,
                 lidar_radius=3.1,
             ),
             _real_row(
                 fia_species_code=316,
                 dbh=12.0,
                 height=9.5,
-                crown_ratio=0.8,
+                crown_base_height=1.9,
                 lidar_radius=1.4,
             ),
         ]
@@ -1114,7 +1336,7 @@ class TestVoxelizeChunk:
                 "fia_status_code": [1],
                 "dbh": [20.0],
                 "height": [height],
-                "crown_ratio": [0.5],
+                "crown_base_height": [0.5 * height],
                 "x": [x],
                 "y": [y],
                 "tree_id": [tree_id],
@@ -1179,7 +1401,7 @@ class TestVoxelizeChunk:
                 "fia_status_code": [1, 1],
                 "dbh": [20.0, 20.0],
                 "height": [5.0, 10.0],
-                "crown_ratio": [0.5, 0.5],
+                "crown_base_height": [2.5, 5.0],
                 "x": [15.0, 15.0],
                 "y": [15.0, 15.0],
                 "tree_id": [0, 1],
@@ -1229,7 +1451,7 @@ class TestVoxelizeChunk:
                 "fia_status_code": [1, 1],
                 "dbh": [20.0, 20.0],
                 "height": [5.0, 5.0],
-                "crown_ratio": [0.5, 0.5],
+                "crown_base_height": [2.5, 2.5],
                 "x": [15.0, 15.0],
                 "y": [15.0, 15.0],
                 "tree_id": [0, 1],
@@ -1347,7 +1569,7 @@ class TestVoxelizeChunk:
                     "fia_status_code": [],
                     "dbh": [],
                     "height": [],
-                    "crown_ratio": [],
+                    "crown_base_height": [],
                     "x": [],
                     "y": [],
                     "tree_id": [],

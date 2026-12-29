@@ -19,7 +19,9 @@ class TestLandfireVersionsTable:
             "fbfm13",
             "fbfm40",
             "fccs",
+            "canopy",
             "annual_disturbance",
+            "fdist",
             "fvt",
             "fvc",
             "fvh",
@@ -52,10 +54,33 @@ class TestLandfireVersionsTable:
         assert LANDFIRE_VERSIONS["fccs"]["lfps_available"] == ["2025"]
         assert LANDFIRE_VERSIONS["fccs"]["default"] == "2023"
 
+    def test_canopy_versions(self):
+        assert LANDFIRE_VERSIONS["canopy"]["available"] == ["2024"]
+        assert LANDFIRE_VERSIONS["canopy"]["lfps_available"] == ["2025"]
+        assert LANDFIRE_VERSIONS["canopy"]["default"] == "2024"
+        assert LANDFIRE_VERSIONS["canopy"]["layers"] == ["chm", "cbd", "cbh", "cc"]
+
+    @pytest.mark.parametrize(
+        ("band", "acronym"),
+        [("chm", "CH"), ("cbd", "CBD"), ("cbh", "CBH"), ("cc", "CC")],
+    )
+    def test_canopy_bands(self, band, acronym):
+        """Only chm needs the override; the rest upper-case cleanly."""
+        assert lfps_acronym(band) == acronym
+
+    def test_grouped_product_uses_its_first_layer(self):
+        """canopy has no LFPS acronym of its own; it stands in as chm."""
+        assert lfps_acronym("canopy") == "CH"
+
     def test_annual_disturbance_versions(self):
         assert LANDFIRE_VERSIONS["annual_disturbance"]["lfps_available"] == ["2025"]
         assert LANDFIRE_VERSIONS["annual_disturbance"]["default"] == "2025"
         assert "available" not in LANDFIRE_VERSIONS["annual_disturbance"]
+
+    def test_fdist_versions(self):
+        assert LANDFIRE_VERSIONS["fdist"]["lfps_available"] == ["2024", "2025"]
+        assert LANDFIRE_VERSIONS["fdist"]["default"] == "2025"
+        assert "available" not in LANDFIRE_VERSIONS["fdist"]
 
     @pytest.mark.parametrize("product", ["fvt", "fvc", "fvh"])
     def test_fuel_vegetation_versions(self, product):
@@ -88,6 +113,15 @@ class TestValidateLandfireVersion:
         message = str(exc_info.value)
         assert "2024" in message
         assert "2023" in message
+
+    @pytest.mark.parametrize("product", list(LANDFIRE_VERSIONS))
+    def test_every_product_validates_and_rejects(self, product):
+        info = LANDFIRE_VERSIONS[product]
+        versions = info.get("available", info["lfps_available"])
+        assert validate_landfire_version(product, info["default"]) == info["default"]
+        with pytest.raises(UnknownLandfireVersionError) as exc_info:
+            validate_landfire_version(product, "1999")
+        assert ", ".join(versions) in str(exc_info.value)
 
     def test_error_carries_product_and_version(self):
         with pytest.raises(UnknownLandfireVersionError) as exc_info:
@@ -127,3 +161,8 @@ class TestLfpsAcronym:
         """annual_disturbance's real LFPS acronym ("LDist") isn't derivable
         by upper-casing the registry key -- it needs the override table."""
         assert lfps_acronym("annual_disturbance") == "LDist"
+
+    def test_fdist_uses_the_override(self):
+        """fdist's real LFPS acronym ("FDist") isn't derivable by
+        upper-casing the registry key ("FDIST")."""
+        assert lfps_acronym("fdist") == "FDist"

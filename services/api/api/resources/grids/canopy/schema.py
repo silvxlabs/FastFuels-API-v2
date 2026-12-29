@@ -15,6 +15,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from api.resources.band_metadata import BandEnum, publish_band_defs
 from api.resources.grids.alignment import (
     GridLatticeDomainTarget,
     GridLatticeSpecification,
@@ -27,9 +28,13 @@ from api.resources.grids.schema import (
     TileMetadata,
     validate_no_duplicates,
 )
+from api.resources.input_requirements import input_requirements, point_cloud
+from api.resources.point_clouds.schema import PointCloudType
+from lib.landfire import LANDFIRE_VERSIONS
+from lib.naip_chm import NaipChmCoverage as LibNaipChmCoverage
 
 
-class LandfireCanopyFuelBand(StrEnum):
+class LandfireCanopyFuelBand(BandEnum):
     """Selectable bands on the LANDFIRE canopy fuel source.
 
     These are the four LANDFIRE canopy fuel products: canopy height
@@ -75,6 +80,9 @@ LANDFIRE_CANOPY_BAND_DEFS = {
         "unit": "%",
     },
 }
+
+
+publish_band_defs(LandfireCanopyFuelBand, LANDFIRE_CANOPY_BAND_DEFS)
 
 
 def build_landfire_canopy_bands(
@@ -147,19 +155,52 @@ def build_chm_bands() -> list[Band]:
     return [CHM_BAND]
 
 
+NAIP_CHM_FIRST_YEAR = 2007
+
+
+class NaipChmTileMetadata(TileMetadata):
+    """Tiles read for a NAIP CHM grid.
+
+    The ``tile_*`` lists run parallel to ``tiles``: entry *i* describes tile *i*.
+    """
+
+    tile_years: list[int] | None = Field(
+        default=None, description="NAIP acquisition year of each tile."
+    )
+    tile_source_gsds: list[float] | None = Field(
+        default=None,
+        description="Pixel size of the NAIP imagery each tile was derived from, in meters.",
+    )
+    tile_models: list[str] | None = Field(
+        default=None, description="Model that produced each tile's canopy heights."
+    )
+
+
 class NaipChmSource(CanopySource):
     """Source for NAIP high-resolution canopy height data.
 
-    Returns a continuous canopy height raster at ~0.6m resolution (CONUS).
+    Returns a continuous canopy height raster at ~0.6m resolution (CONUS)
+    from the NAIP-CHM v1 dataset.
     """
 
     product: Literal["naip"] = "naip"
     description: Literal[
         "NAIP high-resolution canopy height model at ~0.6m resolution (CONUS)"
     ] = "NAIP high-resolution canopy height model at ~0.6m resolution (CONUS)"
+    year: int | None = Field(
+        default=None,
+        description=(
+            "NAIP year the grid was built from: the requested year. When no "
+            "year was requested it is null until the grid finishes "
+            "processing, then holds the latest year that fully covers the "
+            "domain, or stays null when no single year did and tiles from "
+            "several years were combined; `tile_metadata.tile_years` lists "
+            "each tile's year."
+        ),
+    )
 
     # Post-processing metadata populated by Griddle after processing
-    tile_metadata: TileMetadata | None = None
+    tile_metadata: NaipChmTileMetadata | None = None
 
 
 class CreateNaipChmRequest(CreateSourceGridRequestBase):
@@ -168,6 +209,147 @@ class CreateNaipChmRequest(CreateSourceGridRequestBase):
     Returns a grid with a single continuous band:
     - chm: Canopy height in meters
     """
+
+    year: int | None = Field(
+        default=None,
+        ge=NAIP_CHM_FIRST_YEAR,
+        description=(
+            "NAIP year to build the grid from. Omit it to use the latest year "
+            "that fully covers the domain; if no single year does, each part "
+            "of the domain uses the latest year available there. With a year, "
+            "only that year's tiles are used: parts of the domain it doesn't "
+            "cover are nodata, and a year that covers none of the domain is "
+            "rejected with 422. `GET /domains/{domain_id}/grids/canopy/naip/coverage` "
+            "lists each year's coverage of the domain."
+        ),
+    )
+
+
+class NaipChmCoverage(StrEnum):
+    """How much of a domain a NAIP year covers."""
+
+    full = "full"
+    partial = "partial"
+    none = "none"
+
+
+class NaipChmCreateLink(BaseModel):
+    """The create request that builds a grid from one NAIP year."""
+
+    href: str = Field(
+        description="Path of the create endpoint on the API host, including `/v2`."
+    )
+    method: Literal["POST"] = "POST"
+    body: dict = Field(description="Request body selecting this year.")
+
+
+class NaipChmYearLinks(BaseModel):
+    """Actions available for a NAIP year on this domain."""
+
+    create: NaipChmCreateLink | None = Field(
+        description=(
+            "Request that creates a grid from this year. Null when the year "
+            "doesn't cover the domain, so the create would be rejected."
+        )
+    )
+
+
+class NaipChmYearCoverageResponse(BaseModel):
+    """One NAIP year and its coverage of the domain."""
+
+    year: int = Field(description="NAIP acquisition year.")
+    coverage: NaipChmCoverage = Field(
+        description=(
+            "`full` or `partial` years can be created for this domain; a "
+            "`partial` year leaves the uncovered part of the domain nodata. "
+            "`none` years don't cover the domain."
+        )
+    )
+    percent: float = Field(
+        ge=0, le=100, description="Share of the domain this year covers, in percent."
+    )
+    links: NaipChmYearLinks
+
+
+class NaipChmCoverageResponse(BaseModel):
+    """Response model for the NAIP CHM coverage pre-flight check."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "product": "naip",
+                    "default": 2023,
+                    "years": [
+                        {
+                            "year": 2025,
+                            "coverage": "partial",
+                            "percent": 62.76,
+                            "links": {
+                                "create": {
+                                    "href": "/v2/domains/abc123/grids/canopy/naip",
+                                    "method": "POST",
+                                    "body": {"year": 2025},
+                                }
+                            },
+                        },
+                        {
+                            "year": 2023,
+                            "coverage": "full",
+                            "percent": 100.0,
+                            "links": {
+                                "create": {
+                                    "href": "/v2/domains/abc123/grids/canopy/naip",
+                                    "method": "POST",
+                                    "body": {"year": 2023},
+                                }
+                            },
+                        },
+                        {
+                            "year": 2022,
+                            "coverage": "none",
+                            "percent": 0.0,
+                            "links": {"create": None},
+                        },
+                    ],
+                }
+            ]
+        }
+    )
+
+    product: Literal["naip"] = "naip"
+    default: int | None = Field(
+        description=(
+            "Year a create request without `year` uses: the latest year that "
+            "fully covers the domain. Null when no single year does; such a "
+            "request then uses the latest year available in each part of the "
+            "domain."
+        )
+    )
+    years: list[NaipChmYearCoverageResponse] = Field(
+        description="Every NAIP year in the dataset, newest first."
+    )
+
+
+def build_naip_chm_coverage_response(
+    coverage: LibNaipChmCoverage, create_href: str
+) -> NaipChmCoverageResponse:
+    """Build the coverage response, attaching a create link to each creatable year."""
+    years = []
+    for item in coverage.years:
+        status = NaipChmCoverage(item.coverage)
+        create = None
+        if status is not NaipChmCoverage.none:
+            create = NaipChmCreateLink(href=create_href, body={"year": item.year})
+        years.append(
+            NaipChmYearCoverageResponse(
+                year=item.year,
+                coverage=status,
+                percent=round(item.percent, 2),
+                links=NaipChmYearLinks(create=create),
+            )
+        )
+    return NaipChmCoverageResponse(default=coverage.default_year, years=years)
 
 
 class PointCloudGroundSource(StrEnum):
@@ -372,6 +554,12 @@ class CreatePointCloudChmRequest(CreateSourceGridRequestBase):
     raster-backed canopy sources there is no source pixel size to inherit.
     """
 
+    model_config = ConfigDict(
+        json_schema_extra=input_requirements(
+            point_cloud("source_point_cloud_id", type=PointCloudType.als.value)
+        ),
+    )
+
     source_point_cloud_id: str = Field(
         description="ID of the point cloud to rasterize. Must be an ALS cloud in this domain."
     )
@@ -402,10 +590,17 @@ class CreatePointCloudChmRequest(CreateSourceGridRequestBase):
     )
 
 
-class LandfireCanopyVersion(StrEnum):
-    """Available LANDFIRE canopy data versions."""
-
-    v2024 = "2024"
+# Staged annual versions plus on-demand LFPS versions, both accepted here.
+_CANOPY_ALL_VERSIONS = list(
+    dict.fromkeys(
+        LANDFIRE_VERSIONS["canopy"]["available"]
+        + LANDFIRE_VERSIONS["canopy"]["lfps_available"]
+    )
+)
+LandfireCanopyVersion = StrEnum(
+    "LandfireCanopyVersion",
+    {f"v{version}": version for version in _CANOPY_ALL_VERSIONS},
+)
 
 
 class LandfireCanopySource(CanopySource):
@@ -439,7 +634,15 @@ class CreateLandfireCanopyRequest(CreateSourceGridRequestBase):
     duplicated.
     """
 
-    version: LandfireCanopyVersion = LandfireCanopyVersion.v2024
+    version: LandfireCanopyVersion = Field(
+        default=LandfireCanopyVersion(LANDFIRE_VERSIONS["canopy"]["default"]),
+        description=(
+            "LANDFIRE landscape vintage year (e.g. '2024'). Most years are "
+            "served from staged LANDFIRE data; version "
+            f"{', '.join(LANDFIRE_VERSIONS['canopy']['lfps_available'])} "
+            "is instead fetched on demand from LANDFIRE Product Service."
+        ),
+    )
     bands: list[LandfireCanopyFuelBand] = Field(
         default=[
             LandfireCanopyFuelBand.chm,

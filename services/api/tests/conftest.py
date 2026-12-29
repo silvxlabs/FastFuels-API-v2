@@ -3,7 +3,7 @@ Pytest configuration for API tests.
 
 Provides shared fixtures:
 - test_owner_id: Lazy lookup of owner from pre-seeded test key in Firestore
-- client: HTTP client for API requests
+- client: HTTP client for API requests; skips worker dispatch (see below)
 - firestore_client: Firestore client for direct database operations
 - domain_for_testing: A domain owned by test-owner for tests that need a domain
 - domain_with_different_owner: A domain owned by different-owner for ownership tests
@@ -12,6 +12,10 @@ Leaked ``test-``-prefixed resources are reclaimed nightly by walle (by id
 prefix, with an age guard), so there is no pre-run owner sweep here. A broad
 ``owner_id ==`` delete with no age guard raced concurrent suites (#353); the
 suite tolerates accumulation (list assertions use ``>=`` / membership).
+
+The shared clients send ``SKIP_DISPATCH_HEADER``, so creates return and persist
+as usual but queue no worker task (#680). Tests that need a job to run use a
+client without it (``tests/e2e`` overrides ``client``).
 """
 
 import os
@@ -20,8 +24,10 @@ from uuid import uuid4
 
 import pytest
 from api.auth import hash_api_key
+from api.dependencies import API_PREFIX
+from api.tasks import SKIP_DISPATCH_HEADER
 from google.cloud import firestore
-from httpx import Client
+from httpx import Client, Response
 
 from lib.config import (
     APPLICATIONS_COLLECTION,
@@ -37,8 +43,34 @@ from tests.fixtures import (
     make_key_data,
 )
 
-TEST_URL = os.getenv("TEST_API_URL", "http://127.0.0.1:8080")
+# TEST_API_URL is the service root; every route lives under API_PREFIX.
+TEST_URL = os.getenv("TEST_API_URL", "http://127.0.0.1:8080").rstrip("/") + API_PREFIX
 TEST_API_KEY = os.environ.get("TEST_API_KEY", "")
+SKIP_DISPATCH = {SKIP_DISPATCH_HEADER: "1"}
+
+
+def skip_on_source_unavailable(response: Response) -> None:
+    """Skip, not fail, a test whose request hit an outside-source outage.
+
+    A 503 ``SOURCE_UNAVAILABLE`` (#831) means USGS or LANDFIRE did not respond:
+    their outage, not an API bug. Installed as a response hook on the shared
+    clients, so every router test that calls an outside source skips with the
+    source's own message.
+    """
+    if response.status_code != 503:
+        return
+    response.read()
+    try:
+        detail = response.json().get("detail")
+    except ValueError:
+        return
+    if isinstance(detail, dict) and detail.get("code") == "SOURCE_UNAVAILABLE":
+        pytest.skip(
+            f"Outside source {detail['source']} unavailable: {detail['message']}"
+        )
+
+
+SOURCE_HOOKS = {"response": [skip_on_source_unavailable]}
 
 
 @pytest.fixture(scope="session")
@@ -60,8 +92,10 @@ def client(test_owner_id):
     Depends on ``test_owner_id`` so ``fixtures.DEFAULT_OWNER_ID`` is populated
     before any test seeds data through the shared client.
     """
-    headers = {"API-KEY": TEST_API_KEY}
-    with Client(base_url=TEST_URL, headers=headers, timeout=30.0) as client:
+    headers = {"API-KEY": TEST_API_KEY, **SKIP_DISPATCH}
+    with Client(
+        base_url=TEST_URL, headers=headers, timeout=30.0, event_hooks=SOURCE_HOOKS
+    ) as client:
         yield client
 
 
@@ -69,7 +103,7 @@ def client(test_owner_id):
 def _warmup_api(client):
     """Fire a warmup request to absorb Cloud Run cold start while unit tests run."""
     thread = threading.Thread(
-        target=lambda: client.get("/", timeout=120.0),
+        target=lambda: client.get("/openapi.json", timeout=120.0),
         daemon=True,
     )
     print("Warming up API")
@@ -106,7 +140,10 @@ def isolated_owner(firestore_client):
         tracked.append((collection, doc["id"]))
         return doc
 
-    with Client(base_url=TEST_URL, headers={"API-KEY": secret}, timeout=30.0) as c:
+    headers = {"API-KEY": secret, **SKIP_DISPATCH}
+    with Client(
+        base_url=TEST_URL, headers=headers, timeout=30.0, event_hooks=SOURCE_HOOKS
+    ) as c:
         yield c, owner_id, seed
 
     for collection, doc_id in tracked:
@@ -144,6 +181,21 @@ def domain_with_different_owner(firestore_client):
 def second_domain(firestore_client, test_owner_id):
     """An extra domain owned by test-owner, for tests that need multiple domains."""
     domain_data = make_domain_data(name="Extra Domain for Testing")
+    doc_ref = firestore_client.collection(DOMAINS_COLLECTION).document(
+        domain_data["id"]
+    )
+    doc_ref.set(domain_data)
+    yield domain_data
+    doc_ref.delete()
+
+
+@pytest.fixture(scope="session")
+def blackfoot_domain(firestore_client, test_owner_id):
+    """The Blackfoot example domain (EPSG:32612), owned by test-owner."""
+    domain_data = load_domain_from_file(
+        SHARED_TEST_DOMAINS_DIR / "blackfoot.json",
+        owner_id=test_owner_id,
+    )
     doc_ref = firestore_client.collection(DOMAINS_COLLECTION).document(
         domain_data["id"]
     )

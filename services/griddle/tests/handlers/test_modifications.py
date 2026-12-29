@@ -18,7 +18,9 @@ import xarray as xr
 from affine import Affine
 from griddle.modifications import (
     _resolve_band,
+    apply_in_place_modifications,
     apply_modifications,
+    record_applied_modifications,
 )
 from shapely.geometry import LineString, MultiPolygon, Polygon
 
@@ -143,6 +145,30 @@ def test_replace_does_not_clamp():
     ]
     apply_modifications(ds, mods, "d")
     assert (ds["fuel_load.1hr"].values == -1.0).all()
+
+
+@pytest.mark.parametrize(
+    "make_ds, band, select",
+    [
+        (_flat_dataset, "fuel_load.1hr", lambda ds: ds["fuel_load.1hr"]),
+        (
+            _layerset_dataset,
+            "shrub.loading",
+            lambda ds: ds["shrub"].sel(band="loading"),
+        ),
+    ],
+)
+def test_modifications_apply_to_dask_backed_dataset(make_ds, band, select):
+    """Handlers (e.g. compose) can return lazy Datasets; edits must persist."""
+    ds = make_ds(4.0).chunk({"y": 5, "x": 5})
+    mods = [
+        {
+            "conditions": [{"band": band, "operator": "gt", "value": 0.0}],
+            "actions": [{"band": band, "modifier": "multiply", "value": 0.5}],
+        }
+    ]
+    result = apply_modifications(ds, mods, "d")
+    assert (select(result).values == 2.0).all()
 
 
 # --------------------------------------------------- attribute conditions
@@ -421,6 +447,15 @@ def test_resolve_band_layerset():
     assert coord == "loading"
 
 
+def test_resolve_band_legacy_layerset_splits_on_last_dot():
+    """Pre-#672 keys are `<fuel_type>.<property>`; a dotted fuel type keeps
+    its dots, matching summarize's split."""
+    ds = _layerset_dataset().rename({"shrub": "tl.3"})
+    var, coord = _resolve_band(ds, "tl.3.loading")
+    assert var == "tl.3"
+    assert coord == "loading"
+
+
 def test_resolve_band_unknown_raises():
     ds = _flat_dataset()
     with pytest.raises(ProcessingError) as exc:
@@ -527,6 +562,48 @@ def test_feature_not_ready():
     assert exc.value.code == "FEATURE_NOT_READY"
 
 
+@pytest.mark.parametrize(
+    "operator, target, expected",
+    [
+        ("within", "centroid", 1.0),
+        ("intersects", "centroid", 1.0),
+        ("within", "cell", 1.0),
+        ("intersects", "cell", 1.0),
+        ("outside", "centroid", 0.0),
+        ("outside", "cell", 0.0),
+    ],
+)
+def test_feature_empty_is_empty_geometry(operator, target, expected):
+    """A feature with no rows (e.g. OSM water over a domain with none) selects
+    no cells with within/intersects and every cell with outside. The empty
+    parquet carries no CRS and a buffer is requested, so the reproject/buffer
+    steps must be skipped."""
+    ds = _flat_dataset(1.0)
+    mods = [
+        {
+            "conditions": [
+                {
+                    "source": "feature",
+                    "operator": operator,
+                    "target": target,
+                    "feature_id": "f1",
+                    "buffer_m": 5,
+                }
+            ],
+            "actions": [{"band": "fuel_load.1hr", "modifier": "replace", "value": 0.0}],
+        }
+    ]
+    with (
+        patch("griddle.modifications.get_document", return_value=_patch_feature()),
+        patch(
+            "griddle.modifications.gpd.read_parquet",
+            return_value=gpd.GeoDataFrame(geometry=[]),
+        ),
+    ):
+        apply_modifications(ds, mods, "d")
+    assert (ds["fuel_load.1hr"].values == expected).all()
+
+
 # ----------------------------------------------------- feature cache
 
 
@@ -570,6 +647,66 @@ def test_feature_cache_reads_once_per_buffer():
 
     assert mock_get.call_count == 1
     assert mock_read.call_count == 1
+
+
+def test_building_feature_marks_footprints_non_burnable(tmp_path):
+    """A building Feature (Polygon and MultiPolygon footprints carrying etcher's
+    height columns) reclassifies exactly the cells whose centers fall inside a
+    footprint."""
+    arr = np.full(GRID_SHAPE, 165, dtype=np.int16)  # TU5
+    ds = xr.Dataset({"fbfm": xr.DataArray(arr, dims=["y", "x"])})
+    ds = ds.rio.write_crs(GRID_CRS).rio.write_transform(GRID_TRANSFORM)
+
+    # Footprints sit on cell edges, so every cell center is clearly in or out.
+    buildings = gpd.GeoDataFrame(
+        {
+            "height": [6.5, None],
+            "height_source": ["OpenStreetMap", None],
+            "source_dataset": ["OpenStreetMap", "Microsoft ML Buildings"],
+        },
+        geometry=[
+            Polygon([(1, 6), (4, 6), (4, 9), (1, 9)]),
+            MultiPolygon(
+                [
+                    Polygon([(6, 1), (8, 1), (8, 3), (6, 3)]),
+                    Polygon([(8, 6), (9, 6), (9, 8), (8, 8)]),
+                ]
+            ),
+        ],
+        crs=GRID_CRS,
+    )
+    parquet_path = tmp_path / "building.parquet"
+    buildings.to_parquet(parquet_path)
+
+    mods = [
+        {
+            "conditions": [
+                {"source": "feature", "operator": "within", "feature_id": "b1"}
+            ],
+            "actions": [{"band": "fbfm", "modifier": "replace", "value": 91}],
+        }
+    ]
+    with (
+        patch(
+            "griddle.modifications.get_document",
+            return_value=_patch_feature(),
+        ),
+        patch(
+            "griddle.modifications.gpd.read_parquet",
+            return_value=gpd.read_parquet(parquet_path),
+        ),
+    ):
+        apply_modifications(ds, mods, "d")
+
+    # Rows count down from y=10, so y in [6, 9] is rows 1-3.
+    expected = np.zeros(GRID_SHAPE, dtype=bool)
+    expected[1:4, 1:4] = True
+    expected[7:9, 6:8] = True
+    expected[2:4, 8] = True
+    values = ds["fbfm"].values
+    assert values.dtype == np.int16
+    np.testing.assert_array_equal(values == 91, expected)
+    assert (values[~expected] == 165).all()
 
 
 # ----------------------------------------------- multi-modification
@@ -692,6 +829,42 @@ def test_empty_conditions_preserves_nan_nodata():
     values = ds["fuel_load.1hr"].values
     assert np.isnan(values[0, 0])
     assert (values[~np.isnan(values)] == 0.75).all()
+
+
+@pytest.mark.parametrize(
+    "dtype, modifier, value, expected",
+    [
+        (np.float32, "multiply", 2.0, 8.0),
+        (np.float32, "replace", 0.0, 0.0),
+        (np.int16, "multiply", 1.5, 6),
+        (np.int16, "divide", 3.0, 1),
+    ],
+)
+def test_actions_skip_sentinel_nodata_and_support_int_bands(
+    dtype, modifier, value, expected
+):
+    """Sentinel-nodata cells are left untouched, and non-integer arithmetic
+    on an integer band rounds back to the band dtype."""
+    arr = np.full(GRID_SHAPE, 4, dtype=dtype)
+    arr[0, 0] = -9999
+    ds = xr.Dataset({"fuel_load.1hr": xr.DataArray(arr, dims=["y", "x"])})
+    ds = ds.rio.write_crs(GRID_CRS).rio.write_transform(GRID_TRANSFORM)
+    ds["fuel_load.1hr"].rio.write_nodata(-9999, inplace=True)
+    mods = [
+        {
+            "conditions": [],
+            "actions": [
+                {"band": "fuel_load.1hr", "modifier": modifier, "value": value}
+            ],
+        }
+    ]
+    apply_modifications(ds, mods, "d")
+    values = ds["fuel_load.1hr"].values
+    assert values.dtype == dtype
+    assert values[0, 0] == -9999
+    valid = np.ones(GRID_SHAPE, dtype=bool)
+    valid[0, 0] = False
+    assert (values[valid] == expected).all()
 
 
 def test_empty_actions_skips_rule():
@@ -843,3 +1016,81 @@ def test_combined_spatial_and_attribute_conditions():
     assert (arr[:5, 5:] == 1.0).all()  # top-right = was 1.0, attribute mismatch
     assert (arr[5:, :5] == 2.0).all()  # bottom-left = was 2.0, outside polygon
     assert (arr[5:, 5:] == 1.0).all()  # bottom-right = neither
+
+
+# ------------------------------------------- in-place edit of an existing grid
+
+
+def _whole_grid_rule(modifier: str, value: float) -> dict:
+    """A rule that applies ``modifier`` with ``value`` to every cell."""
+    return {
+        "conditions": [],
+        "actions": [{"band": "fuel_load.1hr", "modifier": modifier, "value": value}],
+    }
+
+
+def test_apply_in_place_modifications_edits_the_stored_grid():
+    stored = _flat_dataset(1.0)
+    grid = {
+        "id": "g",
+        "domain_id": "d",
+        "pending_modifications": [_whole_grid_rule("replace", 0.0)],
+    }
+    progress = MagicMock()
+
+    with patch("griddle.modifications.load_zarr", return_value=stored) as mock_load:
+        result = apply_in_place_modifications(grid, progress)
+
+    mock_load.assert_called_once_with("g")
+    assert (result["fuel_load.1hr"].values == 0.0).all()
+    progress.assert_called_once_with("Applying modifications...", 40)
+
+
+def test_apply_in_place_modifications_applies_only_the_pending_rules():
+    """Rules already applied are not applied again. The stored grid already
+    holds the "add 1" (1 became 2). Applying only the pending "multiply by 2"
+    gives 4; re-applying the add as well would give 6."""
+    stored = _flat_dataset(2.0)
+    grid = {
+        "id": "g",
+        "domain_id": "d",
+        "modifications": [_whole_grid_rule("add", 1.0)],
+        "pending_modifications": [_whole_grid_rule("multiply", 2.0)],
+    }
+
+    with patch("griddle.modifications.load_zarr", return_value=stored):
+        result = apply_in_place_modifications(grid, MagicMock())
+
+    assert (result["fuel_load.1hr"].values == 4.0).all()
+
+
+def test_record_applied_modifications_moves_pending_into_applied():
+    applied = _whole_grid_rule("replace", 5.0)
+    pending = _whole_grid_rule("add", 1.0)
+    grid = {"modifications": [applied], "pending_modifications": [pending]}
+
+    assert record_applied_modifications(grid) == {
+        "modifications": [applied, pending],
+        "pending_modifications": [],
+    }
+
+
+@pytest.mark.parametrize("no_applied", [None, []])
+def test_record_applied_modifications_with_nothing_applied_yet(no_applied):
+    pending = _whole_grid_rule("add", 1.0)
+    grid = {"modifications": no_applied, "pending_modifications": [pending]}
+
+    assert record_applied_modifications(grid) == {
+        "modifications": [pending],
+        "pending_modifications": [],
+    }
+
+
+def test_record_applied_modifications_does_not_change_the_grid():
+    applied = _whole_grid_rule("replace", 5.0)
+    pending = _whole_grid_rule("add", 1.0)
+    grid = {"modifications": [applied], "pending_modifications": [pending]}
+
+    record_applied_modifications(grid)
+
+    assert grid == {"modifications": [applied], "pending_modifications": [pending]}

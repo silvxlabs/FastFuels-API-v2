@@ -24,6 +24,7 @@ from griddle.handlers import (
     threedep,
     uniform,
 )
+from griddle.modifications import apply_modifications
 from lib.config import GRIDS_COLLECTION, POINT_CLOUDS_COLLECTION
 from lib.errors import ProcessingError
 from lib.firestore import (
@@ -98,7 +99,10 @@ def dispatch_handler(
     domain_gdf: gpd.GeoDataFrame,
     progress_callback: Callable[[str, int | None], None],
 ) -> xr.Dataset:
-    """Route to appropriate handler based on source type.
+    """Build a grid: source handler, then modifications, then boundary scatter.
+
+    Modifications and scatter are optional and run in that order, so any
+    scatter applies to the modified grid.
 
     Args:
         grid: Grid document from Firestore
@@ -107,6 +111,33 @@ def dispatch_handler(
 
     Returns:
         Dataset with processed grid data
+
+    Raises:
+        ProcessingError: If source type is unknown or processing fails
+    """
+    ds = _run_source_handler(grid, domain_gdf, progress_callback)
+
+    if grid.get("modifications"):
+        progress_callback("Applying modifications...", 80)
+        ds = apply_modifications(ds, grid["modifications"], grid["domain_id"])
+
+    # Last, so modified areas get the same ragged edges as the rest (#861).
+    source = grid["source"]
+    if source.get("boundary_scatter"):
+        progress_callback("Scattering fuel model boundaries...", 85)
+        ds = landfire.scatter_fuel_model_dataset(
+            ds, source["product"], source["boundary_scatter"]
+        )
+
+    return ds
+
+
+def _run_source_handler(
+    grid: dict,
+    domain_gdf: gpd.GeoDataFrame,
+    progress_callback: Callable[[str, int | None], None],
+) -> xr.Dataset:
+    """Route to appropriate handler based on source type.
 
     Raises:
         ProcessingError: If source type is unknown or processing fails
@@ -128,7 +159,9 @@ def dispatch_handler(
         case "uniform":
             return handle_uniform(domain_gdf, source, progress_callback)
         case "canopy":
-            return handle_canopy(domain_gdf, source, progress_callback)
+            return handle_canopy(
+                domain_gdf, source, progress_callback, domain_id=grid["domain_id"]
+            )
         case "3dep":
             return handle_3dep(domain_gdf, source, progress_callback)
         case "compose":
@@ -154,6 +187,25 @@ def handle_landfire(
     alignment = source.get("alignment") or {"target": "domain"}
     target_grid_doc = _load_target_grid_doc(alignment)
 
+    # A disturbance plan stored on a fuel model grid's source means the grid is
+    # built from the plan; the API decides it, griddle only executes it.
+    disturbance = source.get("disturbance")
+    if disturbance and product in ("fbfm13", "fbfm40", "fccs"):
+        version = source.get("version", LANDFIRE_VERSIONS[product]["default"])
+        progress(f"Fetching LANDFIRE {product} v{version} with disturbance...", 10)
+        return landfire.fetch_disturbed_fuel(
+            domain_gdf,
+            product,
+            version,
+            disturbance,
+            progress,
+            remove_non_burnable=source.get("remove_non_burnable"),
+            remove_bare_ground=source.get("remove_bare_ground", False),
+            extent_buffer_cells=extent_buffer_cells,
+            alignment=alignment,
+            target_grid_doc=target_grid_doc,
+        )
+
     match product:
         case "annual_disturbance":
             version = source.get(
@@ -177,7 +229,6 @@ def handle_landfire(
                 progress,
                 version,
                 remove_non_burnable=remove_non_burnable,
-                boundary_scatter=source.get("boundary_scatter"),
                 extent_buffer_cells=extent_buffer_cells,
                 alignment=alignment,
                 target_grid_doc=target_grid_doc,
@@ -192,7 +243,6 @@ def handle_landfire(
                 progress,
                 version,
                 remove_non_burnable=remove_non_burnable,
-                boundary_scatter=source.get("boundary_scatter"),
                 extent_buffer_cells=extent_buffer_cells,
                 alignment=alignment,
                 target_grid_doc=target_grid_doc,
@@ -207,7 +257,6 @@ def handle_landfire(
                 progress,
                 version,
                 remove_bare_ground=remove_bare_ground,
-                boundary_scatter=source.get("boundary_scatter"),
                 extent_buffer_cells=extent_buffer_cells,
                 alignment=alignment,
                 target_grid_doc=target_grid_doc,
@@ -304,12 +353,13 @@ def handle_layerset(
         target_grid_doc=target_grid_doc,
     )
 
-    # Persist the real bands list — see docstring above.
-    bands = layerset.build_layerset_bands(ds)
+    # Store one variable per band, named by its key, and persist the real
+    # bands list — see docstring above.
+    flat, bands = layerset.flatten_layerset(ds)
     update_grid_metadata(grid["id"], {"bands": bands})
     grid["bands"] = bands  # keep the in-memory dict consistent for the caller
 
-    return ds
+    return flat
 
 
 def handle_lookup(
@@ -326,18 +376,25 @@ def handle_lookup(
         case "fbfm13":
             return lookup.fbfm13_lookup(
                 source_grid_id=source["source_grid_id"],
+                source_band=source["source_band"],
                 bands=grid["bands"],
                 progress=progress,
             )
         case "fbfm40":
+            # Grids created before #675 carry no curing; their herbaceous load
+            # stayed live.
+            curing = source.get("herbaceous_curing")
             return lookup.fbfm40_lookup(
                 source_grid_id=source["source_grid_id"],
+                source_band=source["source_band"],
                 bands=grid["bands"],
                 progress=progress,
+                herbaceous_curing=0.0 if curing is None else curing,
             )
         case "fccs":
             return lookup.fccs_lookup(
                 source_grid_id=source["source_grid_id"],
+                source_band=source["source_band"],
                 bands=grid["bands"],
                 progress=progress,
             )
@@ -457,6 +514,7 @@ def handle_canopy(
     domain_gdf: gpd.GeoDataFrame,
     source: dict,
     progress: Callable[[str, int | None], None],
+    domain_id: str | None = None,
 ) -> xr.Dataset:
     """Handle canopy source grids."""
     product = source["product"]
@@ -487,13 +545,15 @@ def handle_canopy(
 
             return dataset
         case "naip":
-            dataset, tile_metadata = chm.fetch_naip_chm(
+            dataset, tile_metadata, year = chm.fetch_naip_chm(
                 domain_gdf,
+                source.get("year"),
                 progress,
                 extent_buffer_cells=extent_buffer_cells,
                 alignment=alignment,
                 target_grid_doc=target_grid_doc,
             )
+            source["year"] = year
             source["tile_metadata"] = tile_metadata
             return dataset
         case "landfire":
@@ -543,6 +603,7 @@ def handle_canopy(
                 target_grid_doc=target_grid_doc,
                 progress=progress,
                 extent_buffer_cells=extent_buffer_cells,
+                domain_id=domain_id,
             )
         case _:
             raise ProcessingError(

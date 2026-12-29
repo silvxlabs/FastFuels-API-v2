@@ -18,12 +18,15 @@ class ProcessingError(Exception):
         message: User-friendly explanation of what went wrong
         suggestion: Actionable advice for the user
         traceback: Full Python stack trace for debugging (not exposed in API)
+        retryable: True when an outside data service failed, so the same
+            request can succeed later. False for every other failure.
     """
 
     code: str
     message: str
     suggestion: str | None = None
     traceback: str | None = None
+    retryable: bool = False
 
     def to_dict(self) -> dict:
         result = {"code": self.code, "message": self.message}
@@ -31,4 +34,5 @@ class ProcessingError(Exception):
             result["suggestion"] = self.suggestion
         if self.traceback:
             result["traceback"] = self.traceback
+        result["retryable"] = self.retryable
         return result

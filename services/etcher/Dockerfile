@@ -10,6 +10,7 @@ COPY services/etcher/ /app/etcher/
 
 WORKDIR /app/etcher
 
+ENV UV_COMPILE_BYTECODE=1
 RUN uv sync --locked
 
 ENV PYTHONPATH=/app/etcher
@@ -18,4 +19,4 @@ ENV FUNCTION_SOURCE=etcher/main.py
 ENV FUNCTION_SIGNATURE_TYPE=http
 ENV CPL_MACHINE_IS_GCE=YES
 
-ENTRYPOINT ["uv", "run", "functions-framework"]
+ENTRYPOINT ["uv", "run", "--no-sync", "functions-framework"]

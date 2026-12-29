@@ -128,7 +128,6 @@ class TestHandleLandfire:
             progress,
             "2023",
             remove_non_burnable=None,
-            boundary_scatter=None,
             extent_buffer_cells=0,
             alignment={"target": "domain"},
             target_grid_doc=None,
@@ -180,7 +179,6 @@ class TestHandleLandfire:
             progress,
             "2022",
             remove_non_burnable=None,
-            boundary_scatter=None,
             extent_buffer_cells=0,
             alignment={"target": "domain"},
             target_grid_doc=None,
@@ -246,7 +244,6 @@ class TestHandleLandfire:
             progress,
             "2023",
             remove_bare_ground=False,
-            boundary_scatter=None,
             extent_buffer_cells=0,
             alignment={"target": "domain"},
             target_grid_doc=None,
@@ -270,7 +267,6 @@ class TestHandleLandfire:
             progress,
             "2023",
             remove_bare_ground=True,
-            boundary_scatter=None,
             extent_buffer_cells=0,
             alignment={"target": "domain"},
             target_grid_doc=None,
@@ -306,6 +302,79 @@ class TestHandleLandfire:
         call_args = progress.call_args[0]
         assert "LANDFIRE" in call_args[0]
         assert "fccs" in call_args[0]
+
+    @pytest.mark.parametrize(
+        ("product", "options", "expected"),
+        [
+            ("fbfm13", {}, {"remove_non_burnable": None, "remove_bare_ground": False}),
+            (
+                "fbfm40",
+                {"remove_non_burnable": ["NB9"]},
+                {"remove_non_burnable": ["NB9"], "remove_bare_ground": False},
+            ),
+            (
+                "fccs",
+                {"remove_bare_ground": True},
+                {"remove_non_burnable": None, "remove_bare_ground": True},
+            ),
+        ],
+    )
+    @patch("griddle.dispatch.landfire.fetch_fccs")
+    @patch("griddle.dispatch.landfire.fetch_fbfm40")
+    @patch("griddle.dispatch.landfire.fetch_fbfm13")
+    @patch("griddle.dispatch.landfire.fetch_disturbed_fuel")
+    def test_disturbance_routes_to_fetch_disturbed_fuel(
+        self,
+        mock_disturbed,
+        mock_fbfm13,
+        mock_fbfm40,
+        mock_fccs,
+        product,
+        options,
+        expected,
+    ):
+        mock_gdf = MagicMock(spec=gpd.GeoDataFrame)
+        progress = MagicMock()
+        plan = {
+            "source": "landfire",
+            "mode": "ldist_and_last_year_fdist",
+            "ldist_version": "2025",
+            "fdist_version": "2024",
+        }
+        source = {
+            "product": product,
+            "version": "2024",
+            "disturbance": plan,
+            **options,
+        }
+
+        result = handle_landfire(mock_gdf, source, progress)
+
+        mock_disturbed.assert_called_once_with(
+            mock_gdf,
+            product,
+            "2024",
+            plan,
+            progress,
+            extent_buffer_cells=0,
+            alignment={"target": "domain"},
+            target_grid_doc=None,
+            **expected,
+        )
+        assert result == mock_disturbed.return_value
+        mock_fbfm13.assert_not_called()
+        mock_fbfm40.assert_not_called()
+        mock_fccs.assert_not_called()
+
+    @patch("griddle.dispatch.landfire.fetch_disturbed_fuel")
+    @patch("griddle.dispatch.landfire.fetch_fbfm13")
+    def test_null_disturbance_is_a_plain_fetch(self, mock_fetch, mock_disturbed):
+        source = {"product": "fbfm13", "version": "2024", "disturbance": None}
+
+        handle_landfire(MagicMock(spec=gpd.GeoDataFrame), source, MagicMock())
+
+        mock_fetch.assert_called_once()
+        mock_disturbed.assert_not_called()
 
     @patch("griddle.dispatch.landfire.fetch_topography")
     def test_routes_topography_to_handler(self, mock_fetch):
@@ -461,6 +530,82 @@ class TestDispatchHandler:
 
         mock_handle_lookup.assert_called_once_with(grid, grid["source"], progress)
         assert result == mock_result
+
+
+class TestDispatchHandlerModificationsAndScatter:
+    """dispatch_handler applies modifications, then scatters once, so modified
+    areas get the same ragged edges as the rest of the grid (#861)."""
+
+    SCATTER = {"depth": 10, "seed": 42}
+    MODIFICATIONS = [
+        {
+            "conditions": [{"source": "geometry", "operator": "within"}],
+            "actions": [{"attribute": "fbfm", "modifier": "replace", "value": 165}],
+        }
+    ]
+
+    def _run(self, modifications=None, boundary_scatter=None):
+        """Run dispatch_handler with each step mocked.
+
+        Each step returns a different value, so the result shows which steps
+        ran and in what order. Returns (result, calls), where ``calls``
+        records the steps as source_handler, modify and scatter.
+        """
+        source = {"name": "landfire", "product": "fbfm40"}
+        if boundary_scatter:
+            source["boundary_scatter"] = boundary_scatter
+        grid = {"source": source, "domain_id": "test-domain-id"}
+        if modifications:
+            grid["modifications"] = modifications
+
+        calls = MagicMock()
+        calls.source_handler.return_value = "fetched"
+        calls.modify.return_value = "modified"
+        calls.scatter.return_value = "scattered"
+        with (
+            patch("griddle.dispatch._run_source_handler", calls.source_handler),
+            patch("griddle.dispatch.apply_modifications", calls.modify),
+            patch(
+                "griddle.dispatch.landfire.scatter_fuel_model_dataset", calls.scatter
+            ),
+        ):
+            result = dispatch_handler(
+                grid, MagicMock(spec=gpd.GeoDataFrame), MagicMock()
+            )
+        return result, calls
+
+    def test_modifications_run_before_the_scatter(self):
+        result, calls = self._run(self.MODIFICATIONS, self.SCATTER)
+
+        assert [c[0] for c in calls.mock_calls] == [
+            "source_handler",
+            "modify",
+            "scatter",
+        ]
+        calls.modify.assert_called_once_with(
+            "fetched", self.MODIFICATIONS, "test-domain-id"
+        )
+        calls.scatter.assert_called_once_with("modified", "fbfm40", self.SCATTER)
+        assert result == "scattered"
+
+    def test_modifications_without_scatter(self):
+        result, calls = self._run(self.MODIFICATIONS)
+
+        assert [c[0] for c in calls.mock_calls] == ["source_handler", "modify"]
+        assert result == "modified"
+
+    def test_scatter_without_modifications(self):
+        result, calls = self._run(boundary_scatter=self.SCATTER)
+
+        assert [c[0] for c in calls.mock_calls] == ["source_handler", "scatter"]
+        calls.scatter.assert_called_once_with("fetched", "fbfm40", self.SCATTER)
+        assert result == "scattered"
+
+    def test_neither_returns_the_source_handler_result(self):
+        result, calls = self._run()
+
+        assert [c[0] for c in calls.mock_calls] == ["source_handler"]
+        assert result == "fetched"
 
 
 class TestHandleCompose:
@@ -642,12 +787,14 @@ class TestHandleLookup:
         source = {
             "table": "fbfm13",
             "source_grid_id": "test-source-grid-id",
+            "source_band": "fbfm13",
         }
 
         result = handle_lookup(grid, source, progress)
 
         mock_fbfm13_lookup.assert_called_once_with(
             source_grid_id="test-source-grid-id",
+            source_band=source["source_band"],
             bands=grid["bands"],
             progress=progress,
         )
@@ -666,16 +813,34 @@ class TestHandleLookup:
         source = {
             "table": "fbfm40",
             "source_grid_id": "test-source-grid-id",
+            "source_band": "fbfm",
+            "herbaceous_curing": 0.5,
         }
 
         result = handle_lookup(grid, source, progress)
 
         mock_fbfm40_lookup.assert_called_once_with(
             source_grid_id="test-source-grid-id",
+            source_band=source["source_band"],
             bands=grid["bands"],
             progress=progress,
+            herbaceous_curing=0.5,
         )
         assert result == mock_result
+
+    @patch("griddle.dispatch.lookup.fbfm40_lookup")
+    def test_fbfm40_without_curing_keeps_herb_live(self, mock_fbfm40_lookup):
+        """A pre-#675 fbfm40 source (no herbaceous_curing) runs with no curing."""
+        grid = {"bands": [{"key": "fuel_load.live_herb"}]}
+        source = {
+            "table": "fbfm40",
+            "source_grid_id": "test-source-grid-id",
+            "source_band": "fbfm",
+        }
+
+        handle_lookup(grid, source, MagicMock())
+
+        assert mock_fbfm40_lookup.call_args.kwargs["herbaceous_curing"] == 0.0
 
     @patch("griddle.dispatch.lookup.fccs_lookup")
     def test_routes_fccs_table(self, mock_fccs_lookup):
@@ -690,12 +855,14 @@ class TestHandleLookup:
         source = {
             "table": "fccs",
             "source_grid_id": "test-source-grid-id",
+            "source_band": "fccs",
         }
 
         result = handle_lookup(grid, source, progress)
 
         mock_fccs_lookup.assert_called_once_with(
             source_grid_id="test-source-grid-id",
+            source_band=source["source_band"],
             bands=grid["bands"],
             progress=progress,
         )
@@ -720,7 +887,7 @@ class TestHandleLookup:
         progress = MagicMock()
 
         grid = {"bands": [{"key": "fuel_load.1hr"}]}
-        source = {"table": "fbfm40", "source_grid_id": "id"}
+        source = {"table": "fbfm40", "source_grid_id": "id", "source_band": "fbfm"}
 
         handle_lookup(grid, source, progress)
 
@@ -993,7 +1160,9 @@ class TestDispatchHandlerCanopy:
 
         result = dispatch_handler(grid, mock_gdf, progress)
 
-        mock_handle_canopy.assert_called_once_with(mock_gdf, grid["source"], progress)
+        mock_handle_canopy.assert_called_once_with(
+            mock_gdf, grid["source"], progress, domain_id="test-domain-id"
+        )
         assert result == mock_result
 
 
@@ -1072,7 +1241,7 @@ class TestHandleCanopy:
             "native_crs": "EPSG:32611",
             "acquisition_dates": None,
         }
-        mock_fetch.return_value = (mock_dataset, mock_metadata)
+        mock_fetch.return_value = (mock_dataset, mock_metadata, 2023)
         progress = MagicMock()
 
         source = {
@@ -1084,6 +1253,7 @@ class TestHandleCanopy:
 
         mock_fetch.assert_called_once_with(
             mock_gdf,
+            None,
             progress,
             extent_buffer_cells=0,
             alignment={"target": "domain"},
@@ -1091,6 +1261,19 @@ class TestHandleCanopy:
         )
         assert result == mock_dataset
         assert source["tile_metadata"] == mock_metadata
+        assert source["year"] == 2023
+
+    @pytest.mark.parametrize("resolved", [2019, None])
+    @patch("griddle.dispatch.chm.fetch_naip_chm")
+    def test_naip_writes_back_resolved_year(self, mock_fetch, resolved):
+        """The requested year goes to the handler; the resolved one is stored."""
+        mock_fetch.return_value = (MagicMock(), {}, resolved)
+        source = {"product": "naip", "year": 2019 if resolved else None}
+
+        handle_canopy(MagicMock(spec=gpd.GeoDataFrame), source, MagicMock())
+
+        assert mock_fetch.call_args.args[1] == (2019 if resolved else None)
+        assert source["year"] == resolved
 
     @patch("griddle.dispatch.chm.fetch_meta_chm")
     def test_calls_progress_callback(self, mock_fetch):
@@ -1148,7 +1331,7 @@ class TestHandleCanopy:
     def test_naip_does_not_populate_attribution(self, mock_fetch):
         """handle_canopy does not populate attribution for naip product."""
         mock_gdf = MagicMock(spec=gpd.GeoDataFrame)
-        mock_fetch.return_value = (MagicMock(), {})
+        mock_fetch.return_value = (MagicMock(), {}, 2023)
         progress = MagicMock()
 
         source = {"product": "naip", "version": "2020"}

@@ -19,6 +19,11 @@ GDAL_COG_CONFIG = {
     "VSI_CACHE": "TRUE",
     "VSI_CACHE_SIZE": "5000000",
     "GDAL_INGESTED_BYTES_AT_OPEN": "32768",
+    # Retry 429 and 5xx reads with a growing, jittered delay. Tiles come from
+    # outside hosts (USGS, Meta, NAIP), and Cloud Tasks does not retry a
+    # failed grid (#664).
+    "GDAL_HTTP_MAX_RETRY": "3",
+    "GDAL_HTTP_RETRY_DELAY": "1",
 }
 
 REPROJECTION_GUARD_CELLS = 3
@@ -212,8 +217,8 @@ class RasterConnection:
         outside the ROI when the destination lattice extends beyond it
         (e.g. ``target='grid'`` aligned to a grid with its own footprint
         buffer, or ``extent_buffer_cells > 0``). The destination footprint
-        is north-up by construction (``alignment.lattice_from_bounds``),
-        so ``e < 0`` and ``a > 0`` here.
+        is north-up (``alignment.lattice_from_bounds``, or a target grid's
+        own north-up lattice), so ``e < 0`` and ``a > 0`` here.
         """
         h, w = destination_shape
         a = destination_transform.a

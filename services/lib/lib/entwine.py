@@ -25,12 +25,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import geopandas as gpd
-import requests
 from shapely import make_valid, set_precision
 from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
 from shapely.geometry.base import BaseGeometry
 
 from lib.config import RASTERS_BUCKET
+from lib.http_retry import get_with_retries
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +167,7 @@ def load_catalog(refresh: bool = False) -> gpd.GeoDataFrame:
             "falling back to the live catalog"
         )
         try:
-            response = requests.get(CATALOG_URL, timeout=60)
+            response = get_with_retries(CATALOG_URL, timeout=30, attempts=2)
             response.raise_for_status()
             catalog = gpd.read_file(response.text)
         except Exception as source_error:

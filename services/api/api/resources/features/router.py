@@ -24,6 +24,7 @@ from api.db.documents import (
     update_document_async,
 )
 from api.dependencies import VerifiedDomain
+from api.resources.features.building.router import router as building_router
 from api.resources.features.cache import (
     GEOJSON_MEDIA_TYPE,
     InvalidFeatureParquet,
@@ -32,6 +33,9 @@ from api.resources.features.cache import (
     fetch_partition_geojson,
     get_feature_metadata,
 )
+from api.resources.features.crown.router import router as crown_router
+from api.resources.features.disturbance.router import router as disturbance_router
+from api.resources.features.exports.router import router as feature_exports_router
 from api.resources.features.layerset.router import router as layerset_router
 from api.resources.features.road.router import router as road_router
 from api.resources.features.schema import (
@@ -581,6 +585,10 @@ async def get_feature_data_partition(
     return Response(content=payload, media_type=GEOJSON_MEDIA_TYPE)
 
 
-router.include_router(road_router, prefix="/road", tags=["Features - Road"])
-router.include_router(water_router, prefix="/water", tags=["Features - Water"])
-router.include_router(layerset_router, prefix="/layerset", tags=["Features - Layerset"])
+router.include_router(road_router, prefix="/road")
+router.include_router(water_router, prefix="/water")
+router.include_router(layerset_router, prefix="/layerset")
+router.include_router(crown_router, prefix="/crown")
+router.include_router(building_router, prefix="/building")
+router.include_router(disturbance_router, prefix="/disturbance")
+router.include_router(feature_exports_router, prefix="/{feature_id}/exports")

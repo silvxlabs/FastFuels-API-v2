@@ -17,7 +17,10 @@ from uuid import uuid4
 
 import dask.dataframe as dd
 import geopandas as gpd
+import numpy as np
+import pandas as pd
 import pytest
+from scipy.spatial import cKDTree
 from shapely.geometry import box
 from standgen.storage import load_grid
 
@@ -337,15 +340,15 @@ def test_higher_crown_ratio_reduces_tree_count(standgen_runner, module_chm_grid)
     )
 
 
-# --- Treatment Rejection ---
+# --- Treatments ---
 
 
-def test_treatment_bearing_chm_inventory_fails(module_chm_grid):
-    """A CHM inventory carrying treatments fails fast (no diameter to thin against).
+def test_diameter_treatment_on_chm_inventory_fails(module_chm_grid):
+    """A CHM inventory carrying a diameter treatment fails before any write.
 
-    The API rejects this at create time; this verifies standgen's defensive guard
-    in case such a document still reaches the worker. The guard fires before the
-    grid is loaded, so the grid contents are irrelevant.
+    CHM extraction has no dbh to thin against. The API rejects this at create
+    time; this verifies standgen's column check in case such a document still
+    reaches the worker.
     """
     domain_data = load_json(DOMAINS_DIR / "blackfoot.json")
     domain_id = f"test-{uuid4().hex}"
@@ -366,6 +369,12 @@ def test_treatment_bearing_chm_inventory_fails(module_chm_grid):
             "source_chm_grid_id": module_chm_grid,
             "algorithm": {"name": "lmf"},
         },
+        "columns": [
+            {"key": "tree_id", "type": "categorical", "unit": None},
+            {"key": "x", "type": "continuous", "unit": "m"},
+            {"key": "y", "type": "continuous", "unit": "m"},
+            {"key": "height", "type": "continuous", "unit": "m"},
+        ],
         "treatments": [{"metric": "diameter", "method": "from_below", "value": 10.0}],
     }
     set_document(INVENTORIES_COLLECTION, inv_id, inv_data)
@@ -375,7 +384,7 @@ def test_treatment_bearing_chm_inventory_fails(module_chm_grid):
         _, snapshot = get_document(INVENTORIES_COLLECTION, inv_id)
         inventory = snapshot.to_dict()
         assert inventory["status"] == "failed"
-        assert inventory["error"]["code"] == "TREATMENTS_NOT_SUPPORTED_FOR_CHM"
+        assert inventory["error"]["code"] == "TREATMENT_COLUMNS_MISSING"
     finally:
         gcs_path = f"gs://{INVENTORIES_BUCKET}/{inv_id}"
         if exists(gcs_path):
@@ -404,3 +413,70 @@ def test_column_summaries_reflect_data(shared_chm_inventory, shared_chm_df):
     assert (
         pytest.approx(cols["height"]["max"], rel=1e-4) == shared_chm_df["height"].max()
     )
+
+
+# --- Crown Segmentation ---
+
+
+def test_crown_segmentation_adds_crown_radius(
+    shared_chm_df, standgen_runner, module_chm_grid
+):
+    """Segmentation adds a non-null crown_radius of at least one cell, leaves the
+    detected trees unchanged, and repeats exactly."""
+    runs = [
+        standgen_runner(
+            "blackfoot.json",
+            "chm_lmf_crown_segmentation.json",
+            source_chm_grid_id=module_chm_grid,
+        )
+        for _ in range(2)
+    ]
+    dfs = [
+        dd.read_parquet(f"gs://{INVENTORIES_BUCKET}/{inv['id']}")
+        .compute()
+        .sort_values("tree_id", ignore_index=True)
+        for inv in runs
+    ]
+    df = dfs[0]
+    assert df.columns.tolist() == ["tree_id", "x", "y", "height", "crown_radius"]
+
+    cell_size = abs(load_grid(module_chm_grid)["chm"].rio.resolution()[0])
+    one_cell = cell_size / np.sqrt(np.pi)
+    assert df["crown_radius"].notna().all()
+    assert (df["crown_radius"] >= one_cell * (1 - 1e-9)).all()
+    assert df["crown_radius"].max() > one_cell
+
+    baseline = shared_chm_df.sort_values("tree_id", ignore_index=True)
+    pd.testing.assert_frame_equal(df[["tree_id", "x", "y", "height"]], baseline)
+    pd.testing.assert_series_equal(df["crown_radius"], dfs[1]["crown_radius"])
+
+    summary = {c["key"]: c["summary"] for c in runs[0]["columns"]}["crown_radius"]
+    assert summary["count"] == len(df)
+    assert summary["null_count"] == 0
+
+
+def test_crown_spacing_on_segmented_crowns(standgen_runner, module_chm_grid):
+    """A crown-spacing thin ranked by height on the segmented crown_radius
+    leaves every retained crown at least `value` from every other."""
+    spacing = 2.0
+    inv = standgen_runner(
+        "blackfoot.json",
+        "chm_lmf_crown_segmentation.json",
+        source_chm_grid_id=module_chm_grid,
+    )
+    untreated = len(dd.read_parquet(f"gs://{INVENTORIES_BUCKET}/{inv['id']}"))
+
+    treated = standgen_runner(
+        "blackfoot.json",
+        "chm_lmf_crown_segmentation_crown_spacing.json",
+        source_chm_grid_id=module_chm_grid,
+    )
+    df = dd.read_parquet(f"gs://{INVENTORIES_BUCKET}/{treated['id']}").compute()
+    assert 0 < len(df) < untreated
+
+    xy = df[["x", "y"]].to_numpy()
+    radius = df["crown_radius"].to_numpy()
+    pairs = cKDTree(xy).query_pairs(spacing + 2 * radius.max(), output_type="ndarray")
+    i, j = pairs[:, 0], pairs[:, 1]
+    gaps = np.hypot(*(xy[i] - xy[j]).T) - radius[i] - radius[j]
+    assert (gaps >= spacing - 1e-6).all()

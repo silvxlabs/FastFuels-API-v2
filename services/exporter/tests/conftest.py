@@ -5,8 +5,17 @@ import sys
 
 import pytest
 
+from tests.fake_gcs import CONTENT_TYPES, UPLOADS
+
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+
+@pytest.fixture(autouse=True)
+def _clear_fake_uploads():
+    """Each test sees only its own fake uploads."""
+    UPLOADS.clear()
+    CONTENT_TYPES.clear()
 
 
 @pytest.fixture(autouse=True, scope="session")

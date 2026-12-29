@@ -5,7 +5,7 @@ Tree inventory modification processing.
 
 Applies condition-based modifications to tree DataFrames. Supports
 attribute conditions, expression conditions, and actions with optional
-pint unit conversion.
+pint unit conversion. ``crown_base_height`` is kept within ``[0, height]``.
 """
 
 import copy
@@ -13,11 +13,13 @@ import json
 import logging
 import operator
 
+import dask.dataframe as dd
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import pint
 import pyproj
-from shapely.geometry import shape
+from shapely.geometry import GeometryCollection, shape
 
 from lib.config import FEATURES_BUCKET, FEATURES_COLLECTION
 from lib.domain_utils import buffer_gdf
@@ -48,13 +50,19 @@ MODIFIER_MAP = {
 NATIVE_UNITS = {
     "dbh": "cm",
     "height": "m",
-    "crown_ratio": "dimensionless",
+    "crown_base_height": "m",
 }
 
 CLAMP_RULES = {
     "dbh": (0, None),
     "height": (0, None),
-    "crown_ratio": (0, 1),
+    "crown_base_height": (0, None),
+}
+
+LIVE_FUEL_MOISTURE_COLUMN = {
+    "key": "live_fuel_moisture",
+    "type": "continuous",
+    "unit": "%",
 }
 
 
@@ -70,11 +78,53 @@ def convert_value(attribute: str, value, unit: str | None):
     if native is None:
         return value
 
-    if native == "dimensionless":
-        return float(value)
-
     converted = Q_(value, unit).to(native).magnitude
     return converted
+
+
+def add_live_fuel_moisture(
+    ddf: dd.DataFrame, columns: list[dict], modifications: list[dict]
+) -> tuple[dd.DataFrame, list[dict]]:
+    """Add the optional ``live_fuel_moisture`` column if a modification sets it.
+
+    Call before ``apply_modifications``, which needs the column in every
+    partition. ``columns`` decides if the inventory has the column, not the
+    data: an upload stores an empty column that ``columns`` does not list.
+    Returns both inputs unchanged when no action names the column.
+
+    Raises:
+        ProcessingError: A condition tests the column before the inventory has
+            it. An empty value is "not equal" to every number, so such a rule
+            could remove every tree.
+    """
+    key = LIVE_FUEL_MOISTURE_COLUMN["key"]
+    if any(col["key"] == key for col in columns):
+        return ddf, columns
+
+    is_set = False
+    for mod in modifications:
+        is_tested = any(c.get("attribute") == key for c in mod.get("conditions", []))
+        if is_tested and not is_set:
+            raise ProcessingError(
+                code="MISSING_REQUIRED_COLUMNS",
+                message=(
+                    f"A modification has a condition on '{key}', but the "
+                    "inventory has no such column."
+                ),
+                suggestion=(
+                    f"Set '{key}' with an earlier modification, or upload an "
+                    "inventory that has the column."
+                ),
+            )
+        is_set = is_set or any(
+            a.get("attribute") == key for a in mod.get("actions", [])
+        )
+    if not is_set:
+        return ddf, columns
+
+    if key not in ddf.columns:
+        ddf = ddf.assign(**{key: np.nan})
+    return ddf, [*columns, LIVE_FUEL_MOISTURE_COLUMN]
 
 
 def apply_modifications(df: pd.DataFrame, modifications: list[dict]) -> pd.DataFrame:
@@ -218,6 +268,16 @@ def apply_action(df: pd.DataFrame, action: dict, mask: pd.Series) -> pd.DataFram
         if hi is not None:
             df.loc[mask, attribute] = df.loc[mask, attribute].clip(upper=hi)
 
+    # A crown base cannot sit above its tree. A NaN height leaves it unbounded.
+    if (
+        attribute in ("crown_base_height", "height")
+        and "crown_base_height" in df.columns
+        and mask.any()
+    ):
+        df.loc[mask, "crown_base_height"] = df.loc[mask, "crown_base_height"].clip(
+            upper=df.loc[mask, "height"]
+        )
+
     return df
 
 
@@ -336,11 +396,12 @@ def _resolve_feature_geometry(
     parquet_path = f"gs://{FEATURES_BUCKET}/{domain_id}/{feature_id}.parquet"
     gdf = gpd.read_parquet(parquet_path)
     if gdf.empty:
-        raise ProcessingError(
-            code="FEATURE_EMPTY",
-            message=f"Feature '{feature_id}' has no geometry rows.",
-            suggestion="Re-create the feature so it contains geometries.",
-        )
+        # A feature with no rows (e.g. OSM water over a domain with none) is an
+        # empty geometry: `within`/`intersects` select nothing, `outside`
+        # selects everything.
+        geom = GeometryCollection()
+        cache[key] = geom
+        return geom
 
     # Reproject is a safety net — features are written in the domain CRS by
     # construction, and trees are in the domain CRS too. When both agree,

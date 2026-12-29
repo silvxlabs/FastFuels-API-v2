@@ -43,6 +43,20 @@ class TestDispatchHandler:
         assert result == "result"
         mock_duet.assert_called_once()
 
+    @patch("treevox.handlers.lfmc.compute_lfmc")
+    def test_lfmc_routes_to_lfmc(self, mock_lfmc):
+        mock_lfmc.return_value = "result"
+        grid = {
+            "source": {
+                "operation": "lfmc",
+                "input": "grid",
+                "entity": "canopy",
+            }
+        }
+        result = dispatch_handler(grid, MagicMock(), lambda *a, **k: None)
+        assert result == "result"
+        mock_lfmc.assert_called_once()
+
     def test_unknown_source_raises_processing_error(self):
         grid = {
             "source": {

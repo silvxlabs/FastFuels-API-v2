@@ -55,12 +55,21 @@ class JobError(BaseModel):
         suggestion: Optional actionable advice for resolving the error.
         traceback: Full Python stack trace for debugging. Stored in Firestore
             but not included in API responses.
+        retryable: Whether the same request can succeed later.
     """
 
     code: str = Field(..., description="Machine-readable error code")
     message: str = Field(..., description="User-friendly error message")
     suggestion: str | None = Field(
         None, description="Actionable suggestion for the user"
+    )
+    retryable: bool = Field(
+        False,
+        description=(
+            "True when an outside data source (for example USGS or LANDFIRE) "
+            "failed, so the same request can succeed if you send it again "
+            "later. False when the same request will fail again."
+        ),
     )
     traceback: str | None = Field(
         None,

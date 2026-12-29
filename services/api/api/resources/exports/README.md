@@ -21,6 +21,12 @@ Exports let users download v2 data in usable formats (GeoTIFF, QUIC-Fire, etc.).
 | `POST /v2/domains/{domain_id}/grids/{grid_id}/exports/geotiff` | *(none — grid_id in URL)* | Export a single grid                        |
 | `POST /v2/domains/{domain_id}/grids/exports/quicfire`          | typed roles (see below)   | Combined surface + canopy fuel (+ terrain)  |
 
+### Creation (feature)
+
+`POST /v2/domains/{domain_id}/features/{feature_id}/exports/{format}`, with `format` one of `parquet`,
+`geopackage`, `geodatabase`, `shapefile`. The body holds only `name`, `description`, `tags` and
+`expiration_days`. The router also checks that the feature's GeoParquet blob exists (422 if not).
+
 ### Lifecycle (top-level)
 
 ```
@@ -68,10 +74,18 @@ POST /v2/domains/{domain_id}/grids/exports/geotiff
 POST /v2/domains/{domain_id}/grids/exports/quicfire
 ```
 
-Each role is `{grid_id, band}`. Five roles are required (`canopy_bulk_density`,
-`canopy_moisture`, `surface_fuel_load`, `surface_fuel_depth`, `surface_moisture`)
-and three are optional (`topography`, `canopy_savr`, `surface_savr`). The SAVR
-roles are paired — supply both or neither.
+Each role is `{grid_id, band}`. Three roles are required (`surface_fuel_load`,
+`surface_fuel_depth`, `surface_moisture`). The canopy roles (`canopy_bulk_density`,
+`canopy_moisture`) are paired — supply both or neither. `topography`,
+`canopy_savr`, and `surface_savr` are optional. With canopy roles, the SAVR
+roles are paired too.
+
+Omit both canopy roles for a surface-only export. The fire grid is then one
+layer (`nz = 1`, `z_origin = 0`), and each `.dat` file holds only the surface
+fuel: `treesrhof = fuel_load / dz`, `treesmoist = moisture / 100`,
+`treesfueldepth = depth`, and `treesss = 2 / surface_savr` when
+`surface_savr` is given. `canopy_savr` is rejected. The merge fields have no
+effect. This matches the v1 surface-only QUIC-Fire export.
 
 ```json
 {
@@ -209,6 +223,34 @@ capability becomes relevant): each per-fuel-type role accepts
 `FieldSource | dict[FuelType, FieldSource]` keyed by the canonical names
 (`dead_thin`, `live_thin`, `dead_thick`, `unburnable`). Today's scalar
 requests keep working unchanged.
+
+### Feature
+
+```json
+{
+    "source": {
+        "name": "geodatabase",
+        "feature_id": "abc123"
+    }
+}
+```
+
+Feature and inventory exports share the `parquet` and `geopackage` names; the exporter routes on
+whether the source has `feature_id` or `inventory_id`. The exporter reads the stored blob at
+`gs://{FEATURES_BUCKET}/{domain_id}/{feature_id}.parquet`:
+
+- `parquet` rewrites the blob row group by row group into a zip (`ZIP_STORED`; zstd inside). The
+  geometry keeps its GeoParquet `geo` metadata and also gets Parquet's native GEOMETRY type with
+  the CRS. GDAL 3.12 (QGIS 4.2) ignores the GeoParquet CRS of a geopandas-written file, so without
+  the native type QGIS loads the layer with no CRS. pyarrow 20 and geopandas read both forms.
+  1,000,000 synthetic crowns: 0.9 s locally.
+- `geopackage`, `geodatabase` and `shapefile` read it with geopandas and write with GDAL
+  (`to_file`) to tmpfs, then upload; the last two are zipped. The geodatabase keeps int64
+  (`TARGET_ARCGIS_VERSION=ARCGIS_PRO_3_2_OR_LATER`) and promotes Polygon to MultiPolygon. Shapefile
+  column names are cut to 10 characters. An empty feature is written as a MultiPolygon layer.
+- Measured on Cloud Run (1 vCPU, 4 GiB, 2026-12-02) with 1,000,000 synthetic crown polygons
+  (175 MiB GeoParquet, heavier than real crowns): GeoPackage 45 s, peak about 2 GiB; file
+  geodatabase 24 s; Shapefile 38 s.
 
 ## Lifecycle
 

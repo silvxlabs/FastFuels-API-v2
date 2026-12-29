@@ -13,7 +13,12 @@ from fastapi import APIRouter, BackgroundTasks, Body, Request, Response, status
 
 from api.db.documents import set_document_async
 from api.dependencies import VerifiedDomain
-from api.quota import QUOTA_429_RESPONSE, enforce_create_quotas, register_dispatch
+from api.quota import (
+    QUOTA_429_RESPONSE,
+    SOURCE_503_RESPONSE,
+    enforce_create_quotas,
+    register_dispatch,
+)
 from api.resources.grids.disturbance.annual.examples import (
     CREATE_LANDFIRE_DISTURBANCE_OPENAPI_EXAMPLES,
 )
@@ -43,7 +48,7 @@ COLLECTION = GRIDS_COLLECTION
     response_model=Grid,
     status_code=status.HTTP_201_CREATED,
     summary="Create a grid from LANDFIRE Limited Annual Disturbance",
-    responses=QUOTA_429_RESPONSE,
+    responses={**QUOTA_429_RESPONSE, **SOURCE_503_RESPONSE},
 )
 async def create_landfire_disturbance(
     request: Request,

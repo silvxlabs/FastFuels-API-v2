@@ -18,6 +18,8 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictFloat,
+    StrictInt,
     field_validator,
     model_validator,
 )
@@ -92,7 +94,7 @@ class InventoryModificationCondition(BaseModel):
             "only select trees; they do not change data."
         ),
     )
-    value: int | float | str | list[int | float | str] = Field(
+    value: StrictInt | StrictFloat | list[StrictInt | StrictFloat] = Field(
         ...,
         description=(
             "The value(s) to compare against. A list with `eq` matches any of "
@@ -197,8 +199,8 @@ class InventoryExpressionCondition(BaseModel):
     @field_validator("expression")
     @classmethod
     def validate_expression_ast(cls, v):
-        """Validate expression only uses allowed names, no function calls,
-        and no attribute access."""
+        """Validate expression only uses allowed names and numbers, no function
+        calls, and no attribute access."""
         try:
             tree = ast.parse(v, mode="eval")
         except SyntaxError:
@@ -215,6 +217,11 @@ class InventoryExpressionCondition(BaseModel):
                 raise ValueError("Function calls are not allowed in expressions")
             if isinstance(node, ast.Attribute):
                 raise ValueError("Attribute access is not allowed in expressions")
+            # bool is a subclass of int, so compare the exact type.
+            if isinstance(node, ast.Constant) and type(node.value) not in (int, float):
+                raise ValueError(
+                    f"Expression values must be numbers, got {node.value!r}"
+                )
 
         return v
 

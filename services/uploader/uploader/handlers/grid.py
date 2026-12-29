@@ -117,22 +117,22 @@ def _is_packed(metadata: dict) -> bool:
 def _convert_unsigned(ds: xr.Dataset) -> xr.Dataset:
     """Give undecoded `_Unsigned` integers the unsigned type they stand for.
 
-    load_zarr ignores `_Unsigned`. Packed variables are left to xarray, which
-    decodes them to floats.
+    load_zarr ignores `_Unsigned`, and xarray doesn't convert `missing_value`.
     """
     converted = {}
     for name, variable in ds.variables.items():
         signed = variable.dtype
-        if (
-            variable.attrs.get("_Unsigned") != "true"
-            or not np.issubdtype(signed, np.integer)
-            or _is_packed(variable.attrs)
+        if variable.attrs.get("_Unsigned") != "true" or not np.issubdtype(
+            signed, np.integer
         ):
             continue
         unsigned = np.dtype(f"u{signed.itemsize}")
         variable = variable.astype(unsigned)
         del variable.attrs["_Unsigned"]
-        for key in _SAME_TYPE_ATTRS:
+        # A packed variable's other attributes can be in real units.
+        packed = _is_packed(variable.attrs)
+        keys = ("_FillValue", "missing_value") if packed else _SAME_TYPE_ATTRS
+        for key in keys:
             value = np.asarray(variable.attrs.get(key, []))
             stored = value.astype(signed)
             # A value the type can't hold, e.g. -9999, would wrap to a real one.

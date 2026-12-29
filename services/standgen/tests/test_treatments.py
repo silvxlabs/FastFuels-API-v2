@@ -373,8 +373,8 @@ class TestApplyTreatmentsDaskPaths:
         assert sorted(lazy["dbh"].tolist()) == [1.0, 10.0, 30.0]
 
 
-class TestTreesWithoutDbhInAnArea:
-    """A treatment of an area leaves the trees with no dbh alone, inside it and
+class TestTreesWithoutDbh:
+    """A treatment leaves the trees with no dbh alone, inside its area and
     outside it, and thins the others."""
 
     AREA = [_within(box(0.5, 0.5, 3.5, 3.5))]
@@ -386,39 +386,46 @@ class TestTreesWithoutDbhInAnArea:
         return pd.concat([sample_df.drop(index=2), extra], ignore_index=True)
 
     @pytest.mark.parametrize(
-        "treatment, kept",
+        "conditions, metric, method, value, kept",
         [
-            ({"metric": "diameter", "method": "from_below", "value": 5.0}, [1, 10, 30]),
-            ({"metric": "diameter", "method": "from_above", "value": 5.0}, [1, 2, 30]),
+            (AREA, "diameter", "from_below", 5.0, [1, 10, 30]),
+            (AREA, "diameter", "from_above", 5.0, [1, 2, 30]),
             # 9 m² at 8.9 m²/ha is a target of 0.0080 m². The tree of dbh 10 has
             # 0.0079 m², so the one of dbh 2 (0.0003 m²) does not fit too.
-            (
-                {"metric": "basal_area", "method": "from_below", "value": 8.9},
-                [1, 10, 30],
-            ),
-            (
-                {"metric": "basal_area", "method": "proportional", "value": 1000.0},
-                [1, 2, 10, 30],
-            ),
+            (AREA, "basal_area", "from_below", 8.9, [1, 10, 30]),
+            (AREA, "basal_area", "proportional", 1000.0, [1, 2, 10, 30]),
+            ([], "diameter", "from_below", 5.0, [10, 30]),
+            ([], "diameter", "from_above", 5.0, [1, 2]),
+            # 100 m² at 7.5 m²/ha is a target of 0.075 m², which dbh 30 fills.
+            ([], "basal_area", "from_below", 7.5, [30]),
+            ([], "basal_area", "proportional", 1000.0, [1, 2, 10, 30]),
+            ([], "basal_area", "proportional", 1e-9, []),
         ],
     )
-    def test_they_are_kept(self, df, domain_gdf, treatment, kept):
-        treatment = {**treatment, "conditions": self.AREA}
+    def test_they_are_kept(
+        self, df, domain_gdf, conditions, metric, method, value, kept
+    ):
+        treatment = {
+            "metric": metric,
+            "method": method,
+            "value": value,
+            "conditions": conditions,
+        }
         eager = apply_single_treatment(df, treatment, domain_gdf)
         lazy = apply_treatments(_ddf(df), [treatment], domain_gdf, seed=0).compute()
         for result in (eager, lazy):
             assert result["dbh"].isna().sum() == 3
             assert sorted(result["dbh"].dropna()) == kept
 
-    def test_area_with_only_such_trees_is_noop(self, df, domain_gdf):
-        df.loc[df["x"] < 3.5, "dbh"] = np.nan
+    @pytest.mark.parametrize("conditions", [AREA, []], ids=["area", "whole"])
+    def test_only_such_trees_is_noop(self, df, domain_gdf, conditions):
         treatment = {
             "metric": "diameter",
             "method": "from_below",
             "value": 5.0,
-            "conditions": self.AREA,
+            "conditions": conditions,
         }
-        result = apply_single_treatment(df, treatment, domain_gdf)
+        result = apply_single_treatment(df.assign(dbh=np.nan), treatment, domain_gdf)
         assert len(result) == len(df)
 
 

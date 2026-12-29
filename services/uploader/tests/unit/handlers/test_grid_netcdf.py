@@ -417,6 +417,70 @@ class TestPacked:
 
         np.testing.assert_allclose(out[self.BAND].values, real, atol=1e-6)
 
+    @pytest.mark.parametrize(
+        "dtype,attrs,expected",
+        [
+            # Rows of the table in #894.
+            (np.uint8, {"missing_value": np.uint8(255)}, [np.nan, 50, 100, 127]),
+            (np.int8, {"_FillValue": np.int8(-1)}, [np.nan, 50, 100, 127]),
+            (
+                np.int8,
+                {"_FillValue": np.int8(-1), "missing_value": np.int8(-1)},
+                [np.nan, 50, 100, 127],
+            ),
+            (np.int8, {"missing_value": np.int8(-1)}, [np.nan, 50, 100, 127]),
+            # Writers often give missing_value a wider type than the band.
+            (np.int8, {"missing_value": np.int32(-1)}, [np.nan, 50, 100, 127]),
+            (
+                np.int8,
+                {"_FillValue": np.int8(-1), "missing_value": np.int8(-2)},
+                [np.nan, 50, 100, np.nan],
+            ),
+            (np.int8, {}, [127.5, 50, 100, 127]),
+        ],
+        ids=["uint8", "fill", "both", "missing", "missing_int32", "differ", "none"],
+    )
+    def test_packed_unsigned_nodata(self, tmp_path, dtype, attrs, expected):
+        """As int8, the bytes of 255, 200 and 254 read as -1, -56 and -2."""
+        stored = np.array([255, 100, 200, 254], dtype=np.uint8).view(dtype)
+        ds = _build_2d_dataset(bands={"cbh": np.resize(stored, (20, 40))})
+        ds["cbh"].attrs.update({"scale_factor": 0.5, **attrs})
+        if dtype == np.int8:
+            ds["cbh"].attrs["_Unsigned"] = "true"
+        path = _write_nc(ds, tmp_path / "packed.nc")
+        with xr.open_dataset(path, engine="h5netcdf", decode_cf=False) as raw:
+            assert raw["cbh"].dtype == dtype
+            assert {"missing_value", "_FillValue"} & raw["cbh"].attrs.keys() == set(
+                attrs
+            )
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)["cbh"]
+
+        np.testing.assert_array_equal(out.values, np.resize(expected, (20, 40)))
+        assert out.dtype == np.float32
+        assert np.isnan(out.rio.nodata)
+
+    def test_packed_unsigned_actual_range_stays_in_real_units(self, tmp_path):
+        """As bytes, -2 m would become 254."""
+        stored = np.resize(np.array([0, 100, -52], dtype=np.int8), (20, 40))
+        ds = _build_2d_dataset(bands={"elevation": stored})
+        ds["elevation"].attrs.update(
+            {
+                "_Unsigned": "true",
+                "scale_factor": 0.5,
+                "add_offset": -2.0,
+                "actual_range": np.array([-2.0, 100.0]),
+            }
+        )
+        path = _write_nc(ds, tmp_path / "range.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)["elevation"]
+
+        np.testing.assert_array_equal(out.values, np.resize([-2, 48, 100], (20, 40)))
+        assert list(out.attrs["actual_range"]) == [-2, 100]
+
     def test_packed_valid_range_is_dropped(self, tmp_path):
         """valid_* are in packed units, so GDAL would mask the real values.
 

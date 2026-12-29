@@ -494,6 +494,165 @@ class TestPacked:
 INT64_MAX = np.iinfo(np.int64).max
 
 
+class TestUnsignedBytes:
+    """Files without a uint8 type store int8 with _Unsigned = "true" (#885).
+
+    As int8, the bytes of 141, 204 and 255 read as -115, -52 and -1.
+    """
+
+    @pytest.mark.parametrize("band,units", [("fbfm", None), ("elevation", "m")])
+    @pytest.mark.parametrize(
+        "stored,attrs",
+        [
+            (np.array([101, -115, -52], dtype=np.int8), {"_Unsigned": "true"}),
+            (np.array([101, 141, 204], dtype=np.uint8), {}),
+        ],
+        ids=["int8_unsigned", "native_uint8"],
+    )
+    def test_values_are_stored_as_uint8(self, tmp_path, band, units, stored, attrs):
+        ds = _build_2d_dataset(
+            bands={band: np.resize(stored, (20, 40))},
+            units={band: units} if units else None,
+        )
+        ds[band].attrs.update(attrs)
+        path = _write_nc(ds, tmp_path / "bytes.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)
+
+        assert out[band].dtype == np.uint8
+        np.testing.assert_array_equal(
+            out[band].values, np.resize([101, 141, 204], (20, 40))
+        )
+        assert out[band].rio.nodata is None
+        assert out[band].attrs.get("units") == units
+        assert "_Unsigned" not in out[band].attrs
+        assert out.rio.crs.to_epsg() == 32611
+
+    @pytest.mark.parametrize("band", ["fbfm", "elevation"])
+    @pytest.mark.parametrize(
+        "nodata",
+        [
+            {"_FillValue": np.int8(-1)},
+            {"missing_value": np.int8(-1)},
+            {"_FillValue": np.int8(-1), "missing_value": np.int8(-1)},
+            # Writers often give missing_value a wider type than the band.
+            {"missing_value": np.int32(-1)},
+            {"missing_value": np.int16(255)},
+        ],
+        ids=["fill", "missing", "both", "missing_int32", "missing_int16_255"],
+    )
+    def test_nodata_is_unsigned_too(self, tmp_path, band, nodata):
+        stored = np.resize(np.array([-1, 101, -115, -52], dtype=np.int8), (20, 40))
+        ds = _build_2d_dataset(bands={band: stored})
+        ds[band].attrs.update({"_Unsigned": "true", **nodata})
+        path = _write_nc(ds, tmp_path / "nodata.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)
+
+        assert out[band].dtype == np.uint8
+        np.testing.assert_array_equal(
+            out[band].values, np.resize([255, 101, 141, 204], (20, 40))
+        )
+        assert out[band].rio.nodata == 255
+
+    def test_3d_band(self, tmp_path):
+        band = "bulk_density.foliage.live"
+        ds = _build_3d_dataset(band_name=band, shape=(3, 20, 40))
+        stored = np.resize(np.array([-1, 0, 2, -56], dtype=np.int8), (3, 20, 40))
+        ds[band] = ds[band].copy(data=stored)
+        ds[band].attrs.update({"_Unsigned": "true", "_FillValue": np.int8(-1)})
+        path = _write_nc(ds, tmp_path / "bytes3d.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        assert built[band].encoding["grid_mapping"] == "spatial_ref"
+        out = _store_and_load(built, tmp_path)
+
+        assert out[band].dims == ("z", "y", "x")
+        assert out[band].dtype == np.uint8
+        np.testing.assert_array_equal(
+            out[band].values, np.resize([255, 0, 2, 200], (3, 20, 40))
+        )
+        assert out[band].rio.nodata == 255
+        assert out[band].attrs["units"] == "kg/m**3"
+        assert out.rio.crs.to_epsg() == 32611
+
+    def test_wider_integers(self, tmp_path):
+        stored = np.resize(np.array([1, -25536, -1], dtype=np.int16), (20, 40))
+        ds = _build_2d_dataset(bands={"elevation": stored})
+        ds["elevation"].attrs.update({"_Unsigned": "true", "_FillValue": np.int16(-1)})
+        path = _write_nc(ds, tmp_path / "shorts.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)
+
+        assert out["elevation"].dtype == np.uint16
+        np.testing.assert_array_equal(
+            out["elevation"].values, np.resize([1, 40000, 65535], (20, 40))
+        )
+        assert out["elevation"].rio.nodata == 65535
+
+    def test_attributes_in_the_band_type_are_unsigned_too(self, tmp_path):
+        """A signed valid_range of 91 to -52 would mask every cell."""
+        stored = np.resize(np.array([101, -115, -52], dtype=np.int8), (20, 40))
+        ds = _build_2d_dataset(bands={"fbfm": stored})
+        ds["fbfm"].attrs.update(
+            {
+                "_Unsigned": "true",
+                "valid_range": np.array([91, -52], dtype=np.int8),
+                "valid_max": np.int16(1000),  # not a byte, so it can't wrap to 232
+                "flag_values": np.array([101, -115, -52], dtype=np.int8),
+                "flag_meanings": "GR1 SH1 SB4",
+            }
+        )
+        path = _write_nc(ds, tmp_path / "flags.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        attrs = _store_and_load(built, tmp_path)["fbfm"].attrs
+
+        assert list(attrs["valid_range"]) == [91, 204]
+        assert attrs["valid_max"] == 1000
+        assert list(attrs["flag_values"]) == [101, 141, 204]
+        assert attrs["flag_meanings"] == "GR1 SH1 SB4"
+
+    def test_z_coordinate(self, tmp_path):
+        ds = _build_3d_dataset(shape=(130, 20, 40))
+        z = np.array([*range(128), -128, -127], dtype=np.int8)
+        attrs = {"positive": "up", "_Unsigned": "true"}
+        ds = ds.assign_coords(z=("z", z, attrs))
+        path = _write_nc(ds, tmp_path / "z.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)
+
+        np.testing.assert_array_equal(out["z"].values, np.arange(130))
+
+    def test_other_bands_and_band_order_are_unchanged(self, tmp_path):
+        ds = _build_2d_dataset(
+            bands={
+                "elevation": np.full((20, 40), 1500, dtype=np.int16),
+                "fbfm": np.full((20, 40), -52, dtype=np.int8),
+                "cbd": np.full((20, 40), 0.5, dtype=np.float32),
+            }
+        )
+        ds["fbfm"].attrs["_Unsigned"] = "true"
+        path = _write_nc(ds, tmp_path / "mixed.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)
+
+        assert list(built.data_vars) == ["elevation", "fbfm", "cbd"]
+        assert {name: da.dtype for name, da in out.items()} == {
+            "elevation": np.int16,
+            "fbfm": np.uint8,
+            "cbd": np.float32,
+        }
+        assert (out["elevation"] == 1500).all()
+        assert (out["fbfm"] == 204).all()
+        assert (out["cbd"] == 0.5).all()
+
+
 class TestIntegerCodes:
     """Integer codes can carry a nodata value (#881)."""
 

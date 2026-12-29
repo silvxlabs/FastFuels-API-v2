@@ -39,6 +39,7 @@ from api.resources.inventories.tree.chm.schema import (
 from api.resources.inventories.utils import (
     validate_feature_conditions,
     validate_inventory_wide_treatment_area,
+    validate_modification_columns,
     validate_treatment_columns,
 )
 from api.resources.modifications import stringify_modification_coordinates
@@ -92,6 +93,9 @@ async def create_chm_inventory(
       Requires a CHM cell size of 2 m or finer. Default parameters are
       provisional.
     - **modifications**: (optional) Modifications to apply after stem extraction.
+      The extracted trees have no `dbh`, `crown_base_height` or
+      `fia_species_code`. A rule that reads one of them is rejected with 422,
+      unless an earlier rule sets it with a `replace` action.
     - **treatments**: (optional) Treatments to apply after modifications. CHM
       extraction produces no diameter or species, so only a `crown_spacing`
       treatment with `rank_by: height` and
@@ -146,7 +150,9 @@ async def create_chm_inventory(
             MAX_CROWN_SEGMENTATION_RESOLUTION_M,
         )
         columns.append(CROWN_RADIUS_COLUMN)
-    validate_treatment_columns(body.treatments, {c.key for c in columns})
+    column_keys = {c.key for c in columns}
+    validate_modification_columns(body.modifications, column_keys)
+    validate_treatment_columns(body.treatments, column_keys)
 
     inventory_id = uuid.uuid4().hex
     request_time = datetime.now()

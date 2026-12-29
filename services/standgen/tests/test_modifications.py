@@ -110,6 +110,33 @@ class TestEvaluateAttributeCondition:
         # 2.0 < 2.54 → True, 1.0 < 2.54 → True
         assert mask.tolist() == [True, False, False, True, False]
 
+    @pytest.mark.parametrize(
+        "attribute, operator, value, expected",
+        [
+            ("dbh", "ne", 90, [False, True, True]),
+            ("dbh", "ne", [80, 90], [False, True, True]),
+            ("dbh", "eq", 10.0, [False, True, False]),
+            ("dbh", "lt", 15.0, [False, True, False]),
+            ("fia_species_code", "eq", 122, [False, True, False]),
+            ("fia_species_code", "ne", 122, [False, False, True]),
+            ("fia_species_code", "eq", [122], [False, True, False]),
+            ("fia_species_code", "ne", [122], [False, False, True]),
+        ],
+    )
+    def test_empty_value_never_matches(self, attribute, operator, value, expected):
+        """The first tree has no value. An Int64 comparison with it gives NA,
+        which would select the tree for removal."""
+        df = pd.DataFrame(
+            {
+                "dbh": [np.nan, 10.0, 20.0],
+                "fia_species_code": pd.array([pd.NA, 122, 202], dtype="Int64"),
+            }
+        )
+        cond = {"attribute": attribute, "operator": operator, "value": value}
+        mask = evaluate_attribute_condition(df, cond)
+        assert mask.dtype == bool
+        assert mask.tolist() == expected
+
     def test_ge(self, sample_df):
         cond = {"attribute": "dbh", "operator": "ge", "value": 5.0}
         mask = evaluate_attribute_condition(sample_df, cond)
@@ -134,6 +161,35 @@ class TestEvaluateExpression:
         mask = evaluate_expression(sample_df, "height - crown_base_height < 1.0")
         # Crown lengths: 0.45, 9, 3.2, 0.1, 12.5
         assert mask.tolist() == [True, False, False, True, False]
+
+    @pytest.mark.parametrize(
+        "expression, expected",
+        [
+            ("dbh != 90", [False, True, True]),
+            ("not (dbh > 15)", [False, True, False]),
+            ("dbh > 15 or height > 9", [False, True, True]),
+            ("height > 9", [True, True, True]),
+        ],
+    )
+    def test_tree_without_a_used_value_never_matches(self, expression, expected):
+        """The first tree has no dbh."""
+        df = pd.DataFrame({"dbh": [np.nan, 10.0, 20.0], "height": [10.0, 12.0, 15.0]})
+        assert evaluate_expression(df, expression).tolist() == expected
+
+    @pytest.mark.parametrize(
+        "expression, expected",
+        [
+            ("height * (dbh > 15)", [False, False, True]),
+            ("dbh - 10", [False, False, True]),
+            ("dbh", [False, True, True]),
+        ],
+    )
+    def test_number_matches_when_it_is_not_zero(self, expression, expected):
+        """The first tree has no dbh."""
+        df = pd.DataFrame({"dbh": [np.nan, 10.0, 20.0], "height": [10.0, 12.0, 15.0]})
+        mask = evaluate_expression(df, expression)
+        assert mask.dtype == bool
+        assert mask.tolist() == expected
 
 
 class TestBuildConditionMask:

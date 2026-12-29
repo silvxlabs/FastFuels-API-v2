@@ -345,6 +345,29 @@ class TestCreateChmInventory:
         finally:
             doc_ref.delete()
 
+    def test_modification_on_missing_column_returns_422(
+        self, client, domain_for_testing, chm_grid_for_inventory
+    ):
+        """CHM extraction produces no dbh for a condition to test (#320)."""
+        response = client.post(
+            self.route(domain_for_testing["id"]),
+            json={
+                "source_chm_grid_id": chm_grid_for_inventory["id"],
+                "modifications": [
+                    {
+                        "conditions": {
+                            "attribute": "dbh",
+                            "operator": "ne",
+                            "value": 90,
+                        },
+                        "actions": {"modifier": "remove"},
+                    }
+                ],
+            },
+        )
+        assert response.status_code == 422
+        assert "`dbh`" in response.json()["detail"]
+
     def test_invalid_lmf_footprint_returns_422(
         self, client, domain_for_testing, chm_grid_for_inventory
     ):

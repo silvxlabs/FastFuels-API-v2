@@ -194,6 +194,7 @@ class TestCsvUpload:
             assert not exists(f"gs://{UPLOADS_BUCKET}/{object_name}")
 
             parquet_df = _read_inventory(inventory_id)
+            assert list(parquet_df.columns) == ["tree_id", "x", "y", "height"]
             assert len(parquet_df) == len(SAMPLE_X)
             assert list(parquet_df["x"]) == SAMPLE_X
             assert list(parquet_df["y"]) == SAMPLE_Y

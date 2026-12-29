@@ -30,8 +30,11 @@ from api.resources.inventories.modifications.examples import (
 )
 from api.resources.inventories.modifications.schema import ApplyModificationsRequest
 from api.resources.inventories.schema import Inventory
-from api.resources.inventories.utils import validate_feature_conditions
-from api.resources.modifications import stringify_modification_coordinates
+from api.resources.inventories.utils import (
+    validate_feature_conditions,
+    validate_modification_columns,
+)
+from api.resources.modifications import Modifier, stringify_modification_coordinates
 from api.schema import JobStatus
 from api.tasks import create_http_task_async
 from lib.config import INVENTORIES_COLLECTION, STANDGEN_QUEUE, STANDGEN_SERVICE
@@ -129,7 +132,17 @@ async def apply_modifications(
 
     - `{"modifier": "remove"}` — remove matching trees (must be sole action)
     - `{"attribute": "...", "modifier": "multiply|divide|add|subtract|replace", "value": ...}`
+      (`fia_species_code` only supports `replace`)
     - `unit` on actions converts the value before applying
+
+    ## Missing columns
+
+    Some inventories do not have every attribute. For example, an inventory
+    made from a CHM has no `dbh`. A rule that tests a missing column, or changes
+    it with `multiply`, `divide`, `add` or `subtract`, is rejected with 422. A
+    `replace` action can set a missing column: the trees it does not select
+    stay empty, and the rules after it can use the column. A condition never
+    matches a tree with no value, also with `ne`.
 
     ## Response
 
@@ -149,8 +162,9 @@ async def apply_modifications(
     - **404 Not Found**: The inventory does not exist, is not owned by the
       caller, or is not in this domain.
     - **422 Unprocessable Content**: The inventory is not in `completed` status
-      (and is not a retryable failed modification), or a referenced
-      `feature_id` is missing, cross-domain, or not completed.
+      (and is not a retryable failed modification); a rule reads a column the
+      inventory does not have; or a referenced `feature_id` is missing,
+      cross-domain, or not completed.
     - **429 Too Many Requests**: You have too many active inventory jobs in
       progress (your `max_active_inventories` quota). Wait for jobs to complete
       or delete unneeded inventories, then retry. The response detail names the
@@ -197,6 +211,17 @@ async def apply_modifications(
                     f"expected 'completed'."
                 ),
             )
+
+        # Reject here, not in the job: a rule that fails there stays queued and
+        # fails every later edit too. Rules already queued run before the new ones.
+        columns = {column["key"] for column in inventory_data.get("columns", [])}
+        queued_columns = {
+            action["attribute"]
+            for modification in pending
+            for action in modification["actions"]
+            if action["modifier"] == Modifier.replace
+        }
+        validate_modification_columns(body.modifications, columns | queued_columns)
 
         # Queue only the delta; standgen merges pending_modifications into the
         # cumulative `modifications` ledger atomically with status=completed, so

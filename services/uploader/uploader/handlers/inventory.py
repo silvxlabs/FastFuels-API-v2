@@ -50,10 +50,9 @@ _V2_COLUMNS = {
 }
 
 # Doc metadata (type, unit) per v2 column, in canonical order. Only x, y, and
-# height are required in an upload, so the inventory document's `columns` field
-# is written from the columns the file actually provided (the Parquet pads the
-# optional ones with nulls) — the API's treatments endpoint relies on it to
-# tell whether an inventory has a `dbh` column to thin against.
+# height are required in an upload. The Parquet and the inventory document's
+# `columns` field hold only the columns the file provided, plus tree_id; the API
+# checks requests against `columns`.
 _COLUMN_METADATA = {
     "tree_id": ("categorical", None),
     "x": ("continuous", "m"),
@@ -68,17 +67,6 @@ _COLUMN_METADATA = {
     "crown_radius": ("continuous", "m"),
     "live_fuel_moisture": ("continuous", "%"),
 }
-
-_OPTIONAL_COLUMNS = [
-    c for c in _COLUMN_METADATA if c not in ("tree_id", "x", "y", "height")
-]
-
-# Missing optional columns are padded with typed nulls for validation; None
-# would make object columns, which pandera coerces row by row.
-_PADDING_DTYPES = {
-    c: "Int64" if c.startswith("fia_") else "float64" for c in _OPTIONAL_COLUMNS
-}
-
 
 # tree_id range: 1 … the int32 maximum (the voxel `tree_id` band uses 0 as nodata).
 MAX_TREE_ID = 2_147_483_647
@@ -130,27 +118,29 @@ class _InventorySchema(DataFrameModel):
 # the whole file instead.
 _BATCH_SCHEMA = _InventorySchema.to_schema().update_column("tree_id", unique=False)
 
-# Persisted columns in canonical order. The pandas metadata makes readers
-# restore the Int64 (not float64) codes.
-_PARQUET_SCHEMA = pa.Schema.from_pandas(
-    pd.DataFrame(
-        {
-            "tree_id": pd.Series(dtype="int32"),
-            "x": pd.Series(dtype="float64"),
-            "y": pd.Series(dtype="float64"),
-            "fia_species_code": pd.Series(dtype="Int64"),
-            "fia_status_code": pd.Series(dtype="Int64"),
-            "fia_crown_class_code": pd.Series(dtype="Int64"),
-            "dbh": pd.Series(dtype="float64"),
-            "height": pd.Series(dtype="float64"),
-            "crown_ratio": pd.Series(dtype="float64"),
-            "crown_base_height": pd.Series(dtype="float64"),
-            "crown_radius": pd.Series(dtype="float64"),
-            "live_fuel_moisture": pd.Series(dtype="float64"),
-        }
-    ),
-    preserve_index=False,
-)
+# Persisted dtypes, in canonical column order.
+_PARQUET_DTYPES = {
+    "tree_id": "int32",
+    "x": "float64",
+    "y": "float64",
+    "fia_species_code": "Int64",
+    "fia_status_code": "Int64",
+    "fia_crown_class_code": "Int64",
+    "dbh": "float64",
+    "height": "float64",
+    "crown_ratio": "float64",
+    "crown_base_height": "float64",
+    "crown_radius": "float64",
+    "live_fuel_moisture": "float64",
+}
+
+
+def _parquet_schema(columns) -> pa.Schema:
+    """Schema of the given columns, in canonical order. Its pandas metadata makes
+    readers restore the Int64 (not float64) codes."""
+    dtypes = {c: dtype for c, dtype in _PARQUET_DTYPES.items() if c in columns}
+    empty = pd.DataFrame({c: pd.Series(dtype=dtype) for c, dtype in dtypes.items()})
+    return pa.Schema.from_pandas(empty, preserve_index=False)
 
 
 class _Stages:
@@ -226,12 +216,10 @@ def handle_inventory(
                     pc.max(y).as_py(),
                 ],
             }
-            # Record the columns the file actually provided (the table holds only
-            # those, plus tree_id), each with a summary over the persisted
-            # (domain-filtered) data. The create endpoint wrote a provisional full
-            # column list, and the Parquet pads the missing optional columns with
-            # nulls for schema compatibility — but an all-null dbh is not a column
-            # treatments can thin against.
+            # Record the columns the file provided (the table holds only those,
+            # plus tree_id), each with a summary over the persisted
+            # (domain-filtered) data. This replaces the provisional column list
+            # that the create endpoint wrote.
             columns = [
                 {
                     "key": key,
@@ -332,16 +320,7 @@ def _collect(batches, bounds: tuple, stages: _Stages) -> pa.Table:
             break
         if provided is None:
             provided = [c for c in _COLUMN_METADATA if c in df.columns]
-            data_schema = pa.schema(
-                [
-                    f
-                    for f in _PARQUET_SCHEMA
-                    if f.name in provided and f.name != "tree_id"
-                ]
-            )
-        for col, dtype in _PADDING_DTYPES.items():
-            if col not in df.columns:
-                df[col] = pd.Series(index=df.index, dtype=dtype)
+            data_schema = _parquet_schema(set(provided) - {"tree_id"})
         try:
             with stages("validate"):
                 df = _BATCH_SCHEMA.validate(df, lazy=True)
@@ -449,10 +428,11 @@ def _write_parquet(
     Rows are sorted by their 1 km tile's position on a Hilbert curve over the
     domain ``bounds``, then by y, then x, so each row group covers a compact
     area. Row groups are capped at ``ROW_GROUP_SIZE`` rows; each is an API data
-    partition (#763). Columns the upload did not provide are written as nulls.
-    ``stages`` records the sort, row-group assembly and write times.
+    partition (#763). The file has only the columns of ``table``, in canonical
+    order. ``stages`` records the sort, row-group assembly and write times.
     """
     stages = stages or _Stages()
+    schema = _parquet_schema(table.column_names)
     with stages("sort"):
         tiles = np.concatenate(
             [
@@ -471,27 +451,23 @@ def _write_parquet(
         fs.open_output_stream(
             f"{root}/part.0.parquet", buffer_size=WRITE_BUFFER_BYTES
         ) as sink,
-        pq.ParquetWriter(sink, _PARQUET_SCHEMA, metadata_collector=collector) as writer,
+        pq.ParquetWriter(sink, schema, metadata_collector=collector) as writer,
     ):
         for start in range(0, len(order), ROW_GROUP_SIZE):
             with stages("take"):
                 rows = table.take(order[start : start + ROW_GROUP_SIZE])
-                arrays = [
-                    rows.column(f.name)
-                    if f.name in rows.column_names
-                    else pa.nulls(rows.num_rows, f.type)
-                    for f in _PARQUET_SCHEMA
-                ]
-                rows = pa.Table.from_arrays(arrays, schema=_PARQUET_SCHEMA)
+                rows = pa.Table.from_arrays(
+                    rows.select(schema.names).columns, schema=schema
+                )
             with stages("write"):
                 writer.write_table(rows, row_group_size=ROW_GROUP_SIZE)
         with stages("write"):
             writer.close()
     with stages("write"):
         collector[0].set_file_path("part.0.parquet")
-        pq.write_metadata(_PARQUET_SCHEMA, f"{root}/_common_metadata", filesystem=fs)
+        pq.write_metadata(schema, f"{root}/_common_metadata", filesystem=fs)
         pq.write_metadata(
-            _PARQUET_SCHEMA,
+            schema,
             f"{root}/_metadata",
             metadata_collector=collector,
             filesystem=fs,

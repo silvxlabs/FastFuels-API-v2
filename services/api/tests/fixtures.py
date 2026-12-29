@@ -207,6 +207,7 @@ def make_inventory_data(
         "modifications": [],
         "columns": columns
         or [
+            {"key": "tree_id", "type": "categorical", "unit": None},
             {"key": "x", "type": "continuous", "unit": "m"},
             {"key": "y", "type": "continuous", "unit": "m"},
             {"key": "fia_species_code", "type": "categorical", "unit": None},

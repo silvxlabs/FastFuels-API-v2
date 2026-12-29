@@ -527,6 +527,54 @@ class TestApplyTreatmentsInPlace:
         assert response.status_code == 422
         assert "`dbh`" in response.json()["detail"]
 
+    def test_trees_without_dbh_return_422(
+        self, client, firestore_client, domain_for_testing, source_inventory
+    ):
+        """A treatment of the whole inventory would remove them, whatever their
+        size (#320). A treatment of an area is accepted: standgen keeps them."""
+        ref = firestore_client.collection(INVENTORIES_COLLECTION).document(
+            source_inventory["id"]
+        )
+        summary = {
+            "type": "continuous",
+            "count": 7,
+            "null_count": 3,
+            "min": 5.0,
+            "max": 40.0,
+            "mean": 20.0,
+            "std": 9.0,
+        }
+        columns = [
+            {**c, "summary": summary} if c["key"] == "dbh" else c
+            for c in source_inventory["columns"]
+        ]
+        ref.update({"columns": columns})
+
+        response = client.post(
+            self.route(domain_for_testing["id"], source_inventory["id"]),
+            json=MINIMAL_TREATMENTS_BODY,
+        )
+        assert response.status_code == 422
+        assert "(3) have no `dbh`" in response.json()["detail"]
+        assert not ref.get().to_dict().get("pending_treatments")
+
+        area = {
+            "source": "geometry",
+            "operator": "within",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [[-114.1, 46.8], [-114.0, 46.8], [-114.0, 46.9], [-114.1, 46.8]]
+                ],
+            },
+        }
+        [treatment] = MINIMAL_TREATMENTS_BODY["treatments"]
+        response = client.post(
+            self.route(domain_for_testing["id"], source_inventory["id"]),
+            json={"treatments": [{**treatment, "conditions": [area]}]},
+        )
+        assert response.status_code == 200, response.json()
+
     def test_crown_spacing_on_segmented_chm_inventory(
         self, client, domain_for_testing, segmented_chm_inventory, firestore_client
     ):
@@ -568,6 +616,38 @@ class TestApplyTreatmentsInPlace:
         )
         assert response.status_code == 422
         assert "rank_by" in response.json()["detail"]
+
+    def test_crown_spacing_ranked_by_a_partly_empty_dbh_returns_422(
+        self, client, domain_for_testing, segmented_chm_inventory, firestore_client
+    ):
+        """A `replace` can set `dbh` on some trees only. The job would fail on
+        the others, and the treatment would stay queued."""
+        ref = firestore_client.collection(INVENTORIES_COLLECTION).document(
+            segmented_chm_inventory["id"]
+        )
+        dbh = {
+            "key": "dbh",
+            "type": "continuous",
+            "unit": "cm",
+            "summary": {
+                "type": "continuous",
+                "count": 7,
+                "null_count": 3,
+                "min": 5.0,
+                "max": 40.0,
+                "mean": 20.0,
+                "std": 9.0,
+            },
+        }
+        ref.update({"columns": [*segmented_chm_inventory["columns"], dbh]})
+
+        response = client.post(
+            self.route(domain_for_testing["id"], segmented_chm_inventory["id"]),
+            json={"treatments": [{**MEASURED_CROWN_SPACING, "rank_by": "dbh"}]},
+        )
+        assert response.status_code == 422
+        assert "(3) have no `dbh`" in response.json()["detail"]
+        assert not ref.get().to_dict().get("pending_treatments")
 
     def test_measured_crown_spacing_without_radius_column_returns_422(
         self, client, domain_for_testing, chm_inventory

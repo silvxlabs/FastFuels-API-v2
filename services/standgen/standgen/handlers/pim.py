@@ -27,7 +27,7 @@ from standgen.columns import (
 from standgen.crown_base import crown_base_height
 from standgen.modifications import (
     _has_spatial_condition,
-    add_live_fuel_moisture,
+    add_replaced_columns,
     apply_modifications,
     resolve_spatial_conditions,
 )
@@ -229,7 +229,7 @@ def expand_plots(
     # Apply modifications if present. Resolve spatial-condition geometries once
     # here (off the per-partition path) when any are present.
     modifications = inventory.get("modifications", [])
-    ddf, columns = add_live_fuel_moisture(ddf, inventory["columns"], modifications)
+    ddf, columns = add_replaced_columns(ddf, inventory["columns"], modifications)
     if modifications:
         progress("Applying modifications...", 77)
         if _has_spatial_condition(modifications):

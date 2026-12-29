@@ -42,6 +42,7 @@ from lib.config import (
     POINT_CLOUDS_COLLECTION,
     SUPPORT_EMAIL,
     USERS_COLLECTION,
+    WORKFLOWS_COLLECTION,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,7 @@ class Quotas(BaseModel):
     max_pointclouds: int = 50
     max_api_keys: int = 50
     max_applications: int = 5
+    max_workflows: int = 200
 
     # Storage: GCS artifact bytes per resource type (enforced in phase 3).
     max_grid_storage_bytes: int = 50 * GiB
@@ -163,6 +165,7 @@ TIER_PRESETS: dict[str, dict] = {
         "max_pointclouds": 0,
         "max_api_keys": 0,
         "max_applications": 0,
+        "max_workflows": 0,
         "max_grid_storage_bytes": 1 * GiB,
         "max_export_storage_bytes": 1 * GiB,
         "max_inventory_storage_bytes": GiB // 2,
@@ -268,7 +271,7 @@ class _ResourceQuota:
     ``active_field`` and ``storage_field`` are ``None`` for types without that
     limit (a domain has no in-flight job and no stored artifact).
     ``weekly_field`` / ``counter_field`` are ``None`` for types whose creation
-    never dispatches a worker job (domains, applications).
+    never dispatches a worker job (domains, applications, workflows).
     """
 
     label: str  # singular noun for user messages ("grid", "point cloud")
@@ -326,6 +329,7 @@ _RESOURCE_QUOTAS: dict[str, _ResourceQuota] = {
     APPLICATIONS_COLLECTION: _ResourceQuota(
         "application", None, "max_applications", None
     ),
+    WORKFLOWS_COLLECTION: _ResourceQuota("workflow", None, "max_workflows", None),
 }
 
 # A job is "in flight" while pending or running; both count so the limit caps
@@ -880,6 +884,7 @@ _USAGE_COLLECTIONS: dict[str, str] = {
     "pointclouds": POINT_CLOUDS_COLLECTION,
     "domains": DOMAINS_COLLECTION,
     "applications": APPLICATIONS_COLLECTION,
+    "workflows": WORKFLOWS_COLLECTION,
 }
 
 

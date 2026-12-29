@@ -284,6 +284,60 @@ def make_feature_data(
     }
 
 
+def make_workflow_data(
+    domain_id: str,
+    owner_id: str | None = None,
+    name: str = "Test Workflow",
+    description: str = "Test workflow created by fixture",
+    tags: list | None = None,
+) -> dict:
+    """Factory function to create workflow data as stored in Firestore.
+
+    The nodes are not part of it: see ``make_workflow_node_data``.
+    """
+    now = datetime.now(UTC)
+    return {
+        "id": f"test-{uuid.uuid4().hex}",
+        "domain_id": domain_id,
+        "owner_id": owner_id or DEFAULT_OWNER_ID,
+        "name": name,
+        "description": description,
+        "tags": tags or [],
+        "keep_old_results": False,
+        "status": "draft",
+        "created_on": now,
+        "modified_on": now,
+    }
+
+
+def make_workflow_node_data(
+    domain_id: str,
+    name: str = "Test Node",
+    status: str = "waiting",
+    body: dict | None = None,
+    edges: list | None = None,
+) -> dict:
+    """Factory function to create workflow node data as stored in Firestore."""
+    now = datetime.now(UTC)
+    return {
+        "id": f"test-{uuid.uuid4().hex}",
+        "name": name,
+        "group": "topography",
+        "method": "POST",
+        "path": f"/v2/domains/{domain_id}/grids/topography/3dep",
+        "body": json.dumps(body or {}),
+        "auto": True,
+        "edges": edges or [],
+        "status": status,
+        "progress": None,
+        "error": None,
+        "resource_id": None,
+        "resource_type": None,
+        "created_on": now,
+        "modified_on": now,
+    }
+
+
 def make_application_data(
     owner_id: str | None = None,
     name: str = "Test Application",

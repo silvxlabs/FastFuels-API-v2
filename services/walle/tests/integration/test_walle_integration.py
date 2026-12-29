@@ -7,12 +7,18 @@ reconcile real project data.
 """
 
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from walle import cleanup
 from walle.layouts import RESOURCE_LAYOUTS, delete_artifact, list_artifact_ids
 
-from lib.config import APPLICATIONS_COLLECTION, GRIDS_BUCKET, GRIDS_COLLECTION
+from lib.config import (
+    APPLICATIONS_COLLECTION,
+    GRIDS_BUCKET,
+    GRIDS_COLLECTION,
+    WORKFLOWS_COLLECTION,
+)
 from lib.firestore.documents import firestore_client
 from lib.gcs.blobs import exists, get_gcsfs_client
 
@@ -91,3 +97,38 @@ def test_scan_collection_projects_seeded_doc(grid_layout):
         assert record.size_bytes == 4242
     finally:
         ref.delete()
+
+
+def test_reap_workflows_removes_a_seeded_orphan_and_its_nodes():
+    now = datetime.now(UTC)
+    ref = firestore_client.collection(WORKFLOWS_COLLECTION).document(
+        f"test-{uuid.uuid4().hex}"
+    )
+    node_refs = [ref.collection("nodes").document(f"n{i}") for i in range(3)]
+    ref.set(
+        {
+            "domain_id": f"test-{uuid.uuid4().hex}",
+            "owner_id": "test-owner",
+            "status": "draft",
+            "modified_on": now - timedelta(days=5),
+        }
+    )
+    for node_ref in node_refs:
+        node_ref.set({"status": "waiting"})
+    try:
+        # Only the seeded workflow is passed on, so nothing else can be reaped.
+        records = [
+            r
+            for r in cleanup.scan_documents(WORKFLOWS_COLLECTION)
+            if r.doc_id == ref.id
+        ]
+        assert len(records) == 1
+        summary = cleanup.Summary()
+        cleanup.reap_workflows(records, set(), now, summary)
+
+        assert summary.deleted["orphan_doc"] == 1
+        assert not ref.get().exists
+        assert not any(node_ref.get().exists for node_ref in node_refs)
+    finally:
+        for doc in (*node_refs, ref):
+            doc.delete()

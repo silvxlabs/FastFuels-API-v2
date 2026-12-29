@@ -43,6 +43,15 @@ _PACKING_KEYS = (
 )
 # CF gives these attributes in packed units (but actual_range in real units).
 _PACKED_RANGE_ATTRS = ("valid_range", "valid_min", "valid_max")
+# CF gives these attributes the type of an unpacked variable.
+_SAME_TYPE_ATTRS = (
+    "_FillValue",
+    "missing_value",
+    "actual_range",
+    "flag_values",
+    "flag_masks",
+    *_PACKED_RANGE_ATTRS,
+)
 
 
 def handle_grid_geotiff(
@@ -103,6 +112,34 @@ def handle_grid_geotiff(
 def _is_packed(metadata: dict) -> bool:
     """Whether a variable's attrs (or encoding, once decoded) pack its values."""
     return metadata.get("scale_factor", 1) != 1 or metadata.get("add_offset", 0) != 0
+
+
+def _convert_unsigned(ds: xr.Dataset) -> xr.Dataset:
+    """Give undecoded `_Unsigned` integers the unsigned type they stand for.
+
+    load_zarr ignores `_Unsigned`. Packed variables are left to xarray, which
+    decodes them to floats.
+    """
+    converted = {}
+    for name, variable in ds.variables.items():
+        signed = variable.dtype
+        if (
+            variable.attrs.get("_Unsigned") != "true"
+            or not np.issubdtype(signed, np.integer)
+            or _is_packed(variable.attrs)
+        ):
+            continue
+        unsigned = np.dtype(f"u{signed.itemsize}")
+        variable = variable.astype(unsigned)
+        del variable.attrs["_Unsigned"]
+        for key in _SAME_TYPE_ATTRS:
+            value = np.asarray(variable.attrs.get(key, []))
+            stored = value.astype(signed)
+            # A value the type can't hold, e.g. -9999, would wrap to a real one.
+            if value.size and (stored == value).all():
+                variable.attrs[key] = stored.astype(unsigned)[()]
+        converted[name] = variable
+    return ds.assign(converted)
 
 
 def _store_unpacked(ds: xr.Dataset) -> None:
@@ -454,6 +491,7 @@ def _build_netcdf_dataset(
         decode_cf=False,
         chunks={"y": _CHUNK_SHAPE[0], "x": _CHUNK_SHAPE[1]},
     )
+    ds = _convert_unsigned(ds)
     _fit_missing_value(ds)
     # Decoding a nodata value turns integers into floats, which can't hold every
     # int64. Keep integer bands as stored, as load_zarr reads them.

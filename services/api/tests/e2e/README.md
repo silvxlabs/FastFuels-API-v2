@@ -6,9 +6,9 @@ This module runs each pipeline end to end: API → Cloud Tasks → worker → st
 data. Every test creates a grid, inventory, feature or point cloud through the
 deployed API and checks that it completes.
 
-The same tests also produce the static test data in GCS (`static-test-*`) that
-backend services (griddle, treevox, exporter, standgen) read in their own
-integration tests. They publish it only when asked to (see
+The tests in `test_create_fixtures.py` also produce the static test data in GCS
+(`static-test-*`) that backend services (griddle, treevox, exporter, standgen)
+read in their own integration tests. They publish it only when asked to (see
 [Publishing static fixtures](#publishing-static-fixtures)).
 
 ## Prerequisites
@@ -77,6 +77,10 @@ def test_create_blue_mtn_lookup_fbfm40(
 
 A chained test needs its upstream test in the same pytest session; selecting it
 alone (for example with `-k`) skips it.
+
+`test_lfmc.py` builds on the inventory and the surface grids from
+`test_create_fixtures.py`, checks the values that the workers write, and
+publishes nothing.
 
 ## Publishing static fixtures
 

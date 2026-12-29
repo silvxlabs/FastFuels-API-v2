@@ -95,7 +95,7 @@ STRIP_FIELDS = {"id", "domain_id", "owner_id", "created_on", "modified_on", "che
 
 def _poll_for_completion(
     client,
-    domain_id: str,
+    domain_id: str | None,
     resource_type: str,
     resource_id: str,
     timeout: int = 300,
@@ -103,13 +103,17 @@ def _poll_for_completion(
 ) -> dict:
     """Poll the API until the resource reaches a terminal status.
 
+    Pass ``domain_id=None`` for an export, whose path has no domain.
+
     Each poll GET uses a generous per-request read timeout, and transient
     transport errors (read timeouts, dropped connections) are logged and
     retried within the overall ``timeout`` budget rather than failing the test.
     This tolerates the slower cold-start responses that follow a fresh deploy
     of the service under test.
     """
-    url = f"/domains/{domain_id}/{resource_type}/{resource_id}"
+    url = f"/{resource_type}/{resource_id}"
+    if domain_id is not None:
+        url = f"/domains/{domain_id}{url}"
     start = time.time()
 
     while True:

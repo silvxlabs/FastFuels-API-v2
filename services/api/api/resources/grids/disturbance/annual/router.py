@@ -77,7 +77,7 @@ async def create_landfire_disturbance(
     LANDFIRE's current-year fuels layers (FBFM40, FBFM13, FCCS) roll out
     region by region, with disturbance already incorporated wherever they've
     landed. LDist covers all of CONUS, so in regions where the rollout
-    hasn't reached yet, you can pair LDist with the last complete  national
+    hasn't reached yet, you can pair LDist with the last complete national
     fuels release to incorporate more recent disturbances. For example,
     if your region is still on LF2024 fuels because LF2025 hasn't reached it yet,
     pair LF2024 with LDist25 for a better estimate of current conditons.

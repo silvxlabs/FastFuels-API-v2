@@ -86,40 +86,50 @@ def validate_treatment_columns(treatments: list, column_keys: set[str]) -> None:
         )
 
 
-def validate_treatment_diameters(treatments: list, columns: list[dict]) -> None:
-    """Reject inventory-wide diameter and basal-area treatments if some trees
-    have no `dbh`.
+def validate_treatment_values(treatments: list, columns: list[dict]) -> None:
+    """Reject treatments that need a value which some trees do not have.
 
-    Thinning would remove those trees, whatever their size. A treatment with
-    spatial conditions passes: the trees with no `dbh` can all be outside its
-    region, and standgen keeps those inside it. ``columns`` are the inventory
-    document's; one with no summary yet passes.
+    Without a `dbh` the job cannot thin a tree by diameter or basal area, and
+    without a rank or a crown radius a crown-spacing treatment fails and stays
+    queued. ``columns`` are the inventory document's; one with no summary yet
+    passes.
 
     Raises:
-        HTTPException(422): If such a treatment would run on trees with no `dbh`.
+        HTTPException(422): If any treatment needs a value some trees lack.
     """
-    null_count = next(
-        (
-            (c.get("summary") or {}).get("null_count") or 0
-            for c in columns
-            if c["key"] == "dbh"
-        ),
-        0,
-    )
-    if not null_count:
-        return
+    null_counts = {
+        c["key"]: (c.get("summary") or {}).get("null_count") or 0 for c in columns
+    }
     for index, treatment in enumerate(treatments):
-        if treatment.metric != "crown_spacing" and not treatment.conditions:
+        for column in sorted(treatment.complete_columns()):
+            null_count = null_counts.get(column, 0)
+            if not null_count:
+                continue
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=(
-                    f"treatments[{index}] (`{treatment.metric}`) treats the whole "
-                    f"inventory, but some trees ({null_count}) have no `dbh`. Fill "
-                    f"the missing values first, for example by creating a GDAM "
-                    f"allometry inventory from this one, or limit the treatment to "
-                    f"an area with a spatial condition, which keeps those trees."
+                    f"treatments[{index}] (`{treatment.metric}`) needs a "
+                    f"`{column}` for every tree, but some trees ({null_count}) "
+                    f"have no `{column}`. "
+                    f"{_missing_treatment_values_hint(treatment, column)}"
                 ),
             )
+
+
+def _missing_treatment_values_hint(treatment, column: str) -> str:
+    """A next step for a column that some trees have no value in."""
+    fill = "Fill the missing values first"
+    if column == "dbh":
+        fill += ", for example by creating a GDAM allometry inventory from this one"
+    if treatment.metric == "crown_spacing":
+        return (
+            f"{fill}, or set `rank_by` and `max_crown_radius_source` to columns "
+            f"that have a value for every tree."
+        )
+    return (
+        f"{fill}, or limit the treatment to an area with a spatial condition, "
+        f"which keeps those trees."
+    )
 
 
 def _missing_treatment_columns_hint(treatment, missing: list[str]) -> str:

@@ -327,10 +327,16 @@ The plan uses the recommended answers unless the maintainer changes them.
 
 ## 7. Notes from the worker build, for the API pull request
 
-- A "not equal" condition matches every tree with no value. So "remove where `live_fuel_moisture` is not 90" removes all trees of an inventory that has no such column. Other columns treat empty values the same way. State this in the API docs of the condition.
-- A condition alone also adds the column, all empty. The column check then passes, and `inventory_column` gives 100% everywhere.
+- **A rule that reads a missing column is already rejected with a 422.** PR #878 (issue #320) was merged on 2026-12-29. `validate_modification_columns` in `inventories/utils.py` checks every column against the inventory's `columns`, so slice 4 only adds the attribute. Add a test that a condition on `live_fuel_moisture` is rejected when the column is missing, and accepted after a rule that sets it.
+- #878 also replaced `add_live_fuel_moisture` in Standgen with `add_replaced_columns`. Slice 3 above describes the older version.
+- When the inventory has the column, a "not equal" condition still matches trees with no value, as it does for other columns. State this in the API docs of the condition.
 - Standgen does not enforce "above 0". The API must allow only `replace` with a value above 0.
 - The job needs `chunks.shape` and a 3D `georeference` in the canopy grid's document.
+- Old canopy grids need no special check. On 2026-12-29 the database had 25 completed 3D grids from before the tree numbering fix (2026-09-24). None has a `tree_id` band, and all have `chunks.shape`.
+- Never send `default: null`.
+- Open question: the design says "no upper limit", but a value too large for a 32-bit float, such as 1e39, breaks every voxel. Ask the maintainer if the API should reject those.
+- Packed canopy uploads no longer get 0%: PR #880 (issue #875) was merged on 2026-12-29.
+- PRs #889 and #890 (open on 2026-12-29) change `modification_models.py` and `modifications/router.py`, as slice 4 does. Expect small text conflicts.
 
 ### Critical Files for Implementation
 - `services/treevox/treevox/handlers/leaflux.py` (pattern for the new `lfmc.py` beside it)

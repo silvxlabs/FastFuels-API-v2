@@ -489,3 +489,68 @@ class TestPacked:
         assert out["cbd"].dtype == np.float32
         assert out["cbd"].rio.nodata == -9999.0
         assert out["cbd"].values[0, 0] == -9999.0
+
+
+INT64_MAX = np.iinfo(np.int64).max
+
+
+class TestIntegerCodes:
+    """Integer codes can carry a nodata value (#881)."""
+
+    @pytest.mark.parametrize(
+        "band,codes,dtype,nodata,attrs",
+        [
+            ("fbfm", [101, 141, 204], np.int16, -9999, ["_FillValue"]),
+            ("fbfm", [101, 141, 204], np.int16, -9999, ["missing_value"]),
+            ("fbfm", [101, 141, 204], np.int16, -9999, ["_FillValue", "missing_value"]),
+            ("fbfm", [101, 141, 204], np.uint8, 255, ["_FillValue"]),
+            ("fccs", [1, 1201, 1322701], np.int32, -9999, ["_FillValue"]),
+            ("tm_id", [1, 70000, 2**24 + 1], np.int32, -1, ["_FillValue"]),
+            # Griddle's plt_cn nodata. A float64 holds neither it nor 2**53 + 1.
+            (
+                "plt_cn",
+                [188784045020004, 2**53 + 1],
+                np.int64,
+                INT64_MAX,
+                ["_FillValue"],
+            ),
+        ],
+    )
+    def test_codes_and_nodata_are_stored_unchanged(
+        self, tmp_path, band, codes, dtype, nodata, attrs
+    ):
+        stored = np.resize(np.array(codes, dtype=dtype), (20, 40))
+        stored[0, 0] = nodata
+        ds = _build_2d_dataset(bands={band: stored})
+        ds[band].attrs.update({key: dtype(nodata) for key in attrs})
+        path = _write_nc(ds, tmp_path / "codes.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)
+
+        assert out[band].dtype == dtype
+        np.testing.assert_array_equal(out[band].values, stored)
+        assert out[band].rio.nodata == nodata
+        assert out.rio.crs.to_epsg() == 32611
+
+    @pytest.mark.parametrize(
+        "dtype,attrs",
+        [
+            (np.float32, {"_FillValue": np.float32(-9999)}),
+            (np.int16, {"scale_factor": 2.0}),
+            (np.int16, {"add_offset": 100.0, "_FillValue": np.int16(-9999)}),
+            # A stored grid has one nodata value; the other would read as a code.
+            (
+                np.int16,
+                {"_FillValue": np.int16(-9999), "missing_value": np.int16(-32768)},
+            ),
+        ],
+    )
+    def test_other_codes_are_rejected(self, tmp_path, dtype, attrs):
+        ds = _build_2d_dataset(bands={"fbfm": np.full((20, 40), 101, dtype=dtype)})
+        ds["fbfm"].attrs.update(attrs)
+        path = _write_nc(ds, tmp_path / "bad.nc")
+
+        with pytest.raises(ProcessingError) as exc:
+            _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        assert exc.value.code == "INVALID_BAND_DTYPE"

@@ -100,6 +100,11 @@ def handle_grid_geotiff(
     )
 
 
+def _is_packed(metadata: dict) -> bool:
+    """Whether a variable's attrs (or encoding, once decoded) pack its values."""
+    return metadata.get("scale_factor", 1) != 1 or metadata.get("add_offset", 0) != 0
+
+
 def _store_unpacked(ds: xr.Dataset) -> None:
     """Make packed variables save as their real values, with NaN nodata.
 
@@ -110,7 +115,7 @@ def _store_unpacked(ds: xr.Dataset) -> None:
     """
     for name, variable in ds.variables.items():
         encoding = variable.encoding
-        if encoding.get("scale_factor", 1) != 1 or encoding.get("add_offset", 0) != 0:
+        if _is_packed(encoding):
             for key in _PACKING_KEYS:
                 encoding.pop(key, None)
             for key in _PACKED_RANGE_ATTRS:
@@ -338,6 +343,21 @@ def handle_grid_netcdf(
         )
 
 
+def _is_plain_integer(da: xr.DataArray) -> bool:
+    """Whether an undecoded variable is integers with at most one nodata value."""
+    nodata = {
+        value
+        for key in ("_FillValue", "missing_value")
+        for value in np.ravel(da.attrs.get(key, []))
+    }
+    return (
+        np.issubdtype(da.dtype, np.integer)
+        and "_Unsigned" not in da.attrs
+        and not _is_packed(da.attrs)
+        and len(nodata) <= 1
+    )
+
+
 def _check_netcdf_band(var_name: str, da: xr.DataArray) -> None:
     """Fail unless the variable name is a band key its data and units fit.
 
@@ -362,8 +382,9 @@ def _check_netcdf_band(var_name: str, da: xr.DataArray) -> None:
         raise ProcessingError(
             code="INVALID_BAND_DTYPE",
             message=(
-                f"Variable {var_name!r} holds categorical codes but is stored as "
-                f"{da.dtype}; store it as an integer type."
+                f"Variable {var_name!r} holds categorical codes. Store it as an "
+                "integer type, with no scale_factor or add_offset and at most one "
+                "nodata value."
             ),
         )
 
@@ -398,9 +419,13 @@ def _build_netcdf_dataset(
     ds = xr.open_dataset(
         source,
         engine="h5netcdf",
-        decode_coords="all",
+        decode_cf=False,
         chunks={"y": _CHUNK_SHAPE[0], "x": _CHUNK_SHAPE[1]},
     )
+    # Decoding a nodata value turns integers into floats, which can't hold every
+    # int64. Keep integer bands as stored, as load_zarr reads them.
+    as_stored = {name: False for name, da in ds.items() if _is_plain_integer(da)}
+    ds = xr.decode_cf(ds, mask_and_scale=as_stored, decode_coords="all")
 
     dim_sets = {da.dims for da in ds.data_vars.values()}
     if not dim_sets:

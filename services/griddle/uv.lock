@@ -576,7 +576,7 @@ wheels = [
 
 [[package]]
 name = "fastfuels-core"
-version = "0.21.0"
+version = "0.23.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "dask", extra = ["dataframe"] },
@@ -592,9 +592,9 @@ dependencies = [
     { name = "shapely" },
     { name = "xarray" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a4/5d/d60baf0a621db866247e4f2ba41698650a9e069045f55af3f0e9385af984/fastfuels_core-0.21.0.tar.gz", hash = "sha256:9112a77888cc42ac1d5d6df140374f69eac9e002a979a1dc3f65c2a6fc47edf8", size = 1627360, upload-time = "2026-11-23T19:51:10.895Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8d/f7/b2666d5f1d1ac17ce76df624abda6830f80436c0cdfaaebce657b33f2de3/fastfuels_core-0.23.2.tar.gz", hash = "sha256:71bd287b8e430363a7c5614e53d54b13960daa2865ca1a7ae429e9a51c8165a7", size = 1717096, upload-time = "2026-12-01T16:44:53.049Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0f/d2/dabf45e4a660d5df7bd58819966732c0166979acad05d9ebbfecd862d6ba/fastfuels_core-0.21.0-py3-none-any.whl", hash = "sha256:bd318a8fd090a7fa1ab91a9cbb03e764abf71901d850b5f0a8945f0a1cd447cc", size = 864933, upload-time = "2026-11-23T19:51:09.49Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/33/136bda67ee0ea3469fc86912994ae91f08bf128f189861797129bc207cc8/fastfuels_core-0.23.2-py3-none-any.whl", hash = "sha256:71b644d509668c9eb36c71b1d1f2c3e45b8aa4b6ad0dccb8c32f247c175129aa", size = 905443, upload-time = "2026-12-01T16:44:51.888Z" },
 ]
 
 [[package]]
@@ -1070,7 +1070,7 @@ viz = [
 
 [package.metadata]
 requires-dist = [
-    { name = "fastfuels-core", specifier = ">=0.21.0" },
+    { name = "fastfuels-core", specifier = ">=0.22.0" },
     { name = "functions-framework", specifier = ">=3.10.0" },
     { name = "google-cloud-run", marker = "extra == 'test'", specifier = ">=0.10.0" },
     { name = "google-cloud-tasks", marker = "extra == 'test'", specifier = ">=2.16.0" },

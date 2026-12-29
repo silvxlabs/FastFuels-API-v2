@@ -634,3 +634,37 @@ class TestMissingValue:
         assert out.dtype == dtype
         np.testing.assert_array_equal(out.rio.nodata, nodata)
         np.testing.assert_array_equal(out.values, expected)
+
+    @pytest.mark.parametrize("band", ["fbfm", "elevation"])
+    @pytest.mark.parametrize(
+        "dtype,value",
+        [(np.uint8, np.int16(-9999)), (np.int16, 1e20), (np.int16, np.nan)],
+    )
+    def test_a_value_the_integer_type_cannot_hold_is_ignored(
+        self, tmp_path, band, dtype, value
+    ):
+        """No cell can hold it, so no cell is missing."""
+        stored = np.resize(np.array([1, 101, 241], dtype=dtype), (20, 40))
+        ds = _build_2d_dataset(bands={band: stored})
+        ds[band].attrs["missing_value"] = value
+        path = _write_nc(ds, tmp_path / "unfit.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)[band]
+
+        assert out.dtype == dtype
+        assert out.rio.nodata is None
+        np.testing.assert_array_equal(out.values, stored)
+
+    def test_the_other_nodata_value_still_counts(self, tmp_path):
+        stored = np.full((20, 40), 101, dtype=np.int16)
+        stored[0, 0] = -9999
+        ds = _build_2d_dataset(bands={"fbfm": stored})
+        ds["fbfm"].attrs.update(_FillValue=np.int16(-9999), missing_value=np.nan)
+        path = _write_nc(ds, tmp_path / "unfit.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)["fbfm"]
+
+        assert out.rio.nodata == -9999
+        np.testing.assert_array_equal(out.values, stored)

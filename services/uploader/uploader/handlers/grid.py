@@ -358,6 +358,24 @@ def _is_plain_integer(da: xr.DataArray) -> bool:
     )
 
 
+def _fit_missing_value(ds: xr.Dataset) -> None:
+    """Make each undecoded band's `missing_value` one that its cells can hold.
+
+    Decoding compares exactly, so a double 1e20 doesn't match float32 cells. No
+    integer cell can hold a value like NaN, so an integer band drops it.
+    """
+    for da in ds.values():
+        if "missing_value" not in da.attrs or "_Unsigned" in da.attrs:
+            continue
+        value = np.asarray(da.attrs["missing_value"])
+        with np.errstate(invalid="ignore"):
+            fitted = value.astype(da.dtype)
+        if np.issubdtype(da.dtype, np.floating):
+            da.attrs["missing_value"] = fitted[()]
+        elif not (fitted == value).any():
+            del da.attrs["missing_value"]
+
+
 def _merge_nodata(ds: xr.Dataset) -> None:
     """Make decoded variables save all their missing cells as one nodata value.
 
@@ -436,10 +454,7 @@ def _build_netcdf_dataset(
         decode_cf=False,
         chunks={"y": _CHUNK_SHAPE[0], "x": _CHUNK_SHAPE[1]},
     )
-    # Decoding compares exactly, so a double 1e20 doesn't match float32 cells.
-    for da in ds.values():
-        if "missing_value" in da.attrs and np.issubdtype(da.dtype, np.floating):
-            da.attrs["missing_value"] = da.dtype.type(da.attrs["missing_value"])
+    _fit_missing_value(ds)
     # Decoding a nodata value turns integers into floats, which can't hold every
     # int64. Keep integer bands as stored, as load_zarr reads them.
     as_stored = {name: False for name, da in ds.items() if _is_plain_integer(da)}

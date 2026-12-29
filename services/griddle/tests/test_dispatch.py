@@ -111,6 +111,39 @@ class TestHandleLandfire:
         assert "LANDFIRE" in call_args[0]
         assert "annual_disturbance" in call_args[0]
 
+    @patch("griddle.dispatch.landfire.fetch_fdist")
+    def test_routes_fdist_to_handler(self, mock_fetch):
+        """handle_landfire routes fdist product to fetch_fdist."""
+        mock_gdf = MagicMock(spec=gpd.GeoDataFrame)
+        mock_result = MagicMock()
+        mock_fetch.return_value = mock_result
+        progress = MagicMock()
+
+        source = {"product": "fdist", "version": "2024"}
+
+        result = handle_landfire(mock_gdf, source, progress)
+
+        mock_fetch.assert_called_once_with(
+            mock_gdf,
+            progress,
+            "2024",
+            extent_buffer_cells=0,
+            alignment={"target": "domain"},
+            target_grid_doc=None,
+        )
+        assert result == mock_result
+
+    @patch("griddle.dispatch.landfire.fetch_fdist")
+    def test_fdist_default_version(self, mock_fetch):
+        """handle_landfire uses 2025 as default version for fdist."""
+        mock_gdf = MagicMock(spec=gpd.GeoDataFrame)
+        mock_fetch.return_value = MagicMock()
+        progress = MagicMock()
+
+        handle_landfire(mock_gdf, {"product": "fdist"}, progress)
+
+        assert mock_fetch.call_args[0][2] == "2025"
+
     @patch("griddle.dispatch.landfire.fetch_fbfm13")
     def test_routes_fbfm13_to_handler(self, mock_fetch):
         """handle_landfire routes fbfm13 product to fetch_fbfm13."""

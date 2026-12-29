@@ -220,6 +220,17 @@ def handle_landfire(
                 alignment=alignment,
                 target_grid_doc=target_grid_doc,
             )
+        case "fdist":
+            version = source.get("version", LANDFIRE_VERSIONS["fdist"]["default"])
+            progress(f"Fetching LANDFIRE {product} v{version}...", 10)
+            return landfire.fetch_fdist(
+                domain_gdf,
+                progress,
+                version,
+                extent_buffer_cells=extent_buffer_cells,
+                alignment=alignment,
+                target_grid_doc=target_grid_doc,
+            )
         case "fbfm13":
             version = source.get("version", LANDFIRE_VERSIONS["fbfm13"]["default"])
             progress(f"Fetching LANDFIRE {product} v{version}...", 10)
@@ -279,7 +290,7 @@ def handle_landfire(
                 message=f"Unknown LANDFIRE product: {product}",
                 suggestion=(
                     "Supported products: fbfm13, fbfm40, fccs, topography, "
-                    "annual_disturbance"
+                    "annual_disturbance, fdist"
                 ),
             )
 

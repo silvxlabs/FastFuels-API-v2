@@ -500,6 +500,53 @@ def fetch_annual_disturbance(
     return _to_dataset({"annual_disturbance": data})
 
 
+def fetch_fdist(
+    roi: gpd.GeoDataFrame,
+    progress: Callable[[str, int | None], None],
+    version: str = LANDFIRE_VERSIONS["fdist"]["default"],
+    extent_buffer_cells: int = 0,
+    alignment: dict | None = None,
+    target_grid_doc: dict | None = None,
+) -> xr.Dataset:
+    """Fetch LANDFIRE Fuel Disturbance (FDist) codes.
+
+    Always fetched on demand via LFPS.
+
+    Args:
+        roi: GeoDataFrame defining the region of interest
+        progress: Progress callback (submit/wait/download reports through it).
+        version: LANDFIRE version year (default from LANDFIRE_VERSIONS)
+        extent_buffer_cells: Result-grid cells of buffer around the ROI
+        alignment: Alignment specification dict. Defaults to
+            ``{"target": "domain"}`` when omitted.
+        target_grid_doc: Loaded grid document used when
+            ``alignment["target"] == "grid"``.
+
+    Returns:
+        Dataset with a single "fdist" variable (raw VALUE codes)
+    """
+    alignment = alignment or {"target": "domain"}
+    with landfire_lfps.fetch_lfps(
+        roi,
+        "fdist",
+        version,
+        alignment,
+        target_grid_doc,
+        extent_buffer_cells,
+        progress,
+    ) as url:
+        data = _fetch_landfire_raster(
+            roi,
+            url,
+            extent_buffer_cells,
+            alignment,
+            target_grid_doc,
+            is_categorical=True,
+        )
+
+    return _to_dataset({"fdist": data})
+
+
 FBFM_NON_BURNABLE = set(range(91, 100))
 FCCS_BARE_GROUND = {0}
 

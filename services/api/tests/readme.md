@@ -19,14 +19,22 @@ tests/
     │   ├── test_router.py          # Endpoint integration tests
     │   ├── test_schema.py          # Pydantic model unit tests
     │   └── test_validate.py        # Validation function unit tests
-    └── grids/
-        ├── test_router.py          # CRUD endpoint tests (/grids, /grids/{id})
-        ├── fbfm40/
-        │   ├── test_router.py      # FBFM40 endpoint tests
-        │   └── test_schema.py      # FBFM40 schema unit tests
-        └── topography/
-            ├── test_router.py      # Topography endpoint tests
-            └── test_schema.py      # Topography schema unit tests
+    ├── grids/
+    │   ├── test_router.py          # CRUD endpoint tests (/grids, /grids/{id})
+    │   ├── fbfm40/
+    │   │   ├── test_router.py      # FBFM40 endpoint tests
+    │   │   └── test_schema.py      # FBFM40 schema unit tests
+    │   └── topography/
+    │       ├── test_router.py      # Topography endpoint tests
+    │       └── test_schema.py      # Topography schema unit tests
+    └── workflows/
+        ├── conftest.py             # workflow_env fixture + node/edge helpers
+        ├── data.py                 # The default QUIC-Fire workflow
+        ├── test_router.py          # Workflow endpoint tests
+        ├── test_nodes_router.py    # Node endpoint tests
+        ├── test_schema.py          # Pydantic model unit tests
+        ├── test_storage_integration.py  # Firestore storage tests
+        └── test_validate.py        # Graph check unit tests
 ```
 
 **Important:** Test directory structure mirrors code structure. Product-specific endpoints (FBFM40, Topography, etc.) have their own test subdirectories matching `api/resources/grids/{product}/`.

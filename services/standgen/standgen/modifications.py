@@ -85,26 +85,46 @@ def convert_value(attribute: str, value, unit: str | None):
 def add_live_fuel_moisture(
     ddf: dd.DataFrame, columns: list[dict], modifications: list[dict]
 ) -> tuple[dd.DataFrame, list[dict]]:
-    """Add the optional ``live_fuel_moisture`` column if a modification names it.
+    """Add the optional ``live_fuel_moisture`` column if a modification sets it.
 
     Call before ``apply_modifications``, which needs the column in every
-    partition. The data and the ``columns`` metadata are checked apart, because
-    an upload stores an empty column that its metadata does not list. Returns
-    both inputs unchanged when no condition or action names the column.
+    partition. ``columns`` decides if the inventory has the column, not the
+    data: an upload stores an empty column that ``columns`` does not list.
+    Returns both inputs unchanged when no action names the column.
+
+    Raises:
+        ProcessingError: A condition tests the column before the inventory has
+            it. An empty value is "not equal" to every number, so such a rule
+            could remove every tree.
     """
     key = LIVE_FUEL_MOISTURE_COLUMN["key"]
-    named = any(
-        rule.get("attribute") == key
-        for mod in modifications
-        for rule in (*mod.get("conditions", []), *mod.get("actions", []))
-    )
-    if not named:
+    if any(col["key"] == key for col in columns):
         return ddf, columns
+
+    is_set = False
+    for mod in modifications:
+        is_tested = any(c.get("attribute") == key for c in mod.get("conditions", []))
+        if is_tested and not is_set:
+            raise ProcessingError(
+                code="MISSING_REQUIRED_COLUMNS",
+                message=(
+                    f"A modification has a condition on '{key}', but the "
+                    "inventory has no such column."
+                ),
+                suggestion=(
+                    f"Set '{key}' with an earlier modification, or upload an "
+                    "inventory that has the column."
+                ),
+            )
+        is_set = is_set or any(
+            a.get("attribute") == key for a in mod.get("actions", [])
+        )
+    if not is_set:
+        return ddf, columns
+
     if key not in ddf.columns:
         ddf = ddf.assign(**{key: np.nan})
-    if all(col["key"] != key for col in columns):
-        columns = [*columns, LIVE_FUEL_MOISTURE_COLUMN]
-    return ddf, columns
+    return ddf, [*columns, LIVE_FUEL_MOISTURE_COLUMN]
 
 
 def apply_modifications(df: pd.DataFrame, modifications: list[dict]) -> pd.DataFrame:

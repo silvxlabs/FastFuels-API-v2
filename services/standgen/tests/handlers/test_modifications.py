@@ -17,6 +17,8 @@ from shapely.geometry import box
 from standgen import storage
 from standgen.handlers.modifications import apply_in_place_modifications
 
+from lib.errors import ProcessingError
+
 from .conftest import BASE_INVENTORY_COLUMNS
 
 
@@ -284,3 +286,23 @@ class TestLiveFuelMoisture:
         df, columns = self._run(tmp_path, base_inventory, sample_ddf, domain_gdf)
         assert list(df.columns) == list(sample_ddf.columns)
         assert [c["key"] for c in columns] == [c["key"] for c in BASE_INVENTORY_COLUMNS]
+
+    @pytest.mark.parametrize("padded", [False, True], ids=["absent", "padded"])
+    def test_condition_on_the_missing_column_writes_nothing(
+        self, tmp_path, base_inventory, sample_ddf, domain_gdf, padded
+    ):
+        """The job fails before the write, so the trees are kept."""
+        if padded:
+            sample_ddf = sample_ddf.assign(live_fuel_moisture=np.nan)
+        base_inventory["pending_modifications"] = [
+            {
+                "conditions": [
+                    {"attribute": "live_fuel_moisture", "operator": "ne", "value": 90}
+                ],
+                "actions": [{"modifier": "remove"}],
+            }
+        ]
+        with pytest.raises(ProcessingError) as exc:
+            self._run(tmp_path, base_inventory, sample_ddf, domain_gdf)
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+        assert not (tmp_path / "out").exists()

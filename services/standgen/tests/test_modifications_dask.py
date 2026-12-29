@@ -17,6 +17,8 @@ import pandas as pd
 import pytest
 from standgen.modifications import add_live_fuel_moisture, apply_modifications
 
+from lib.errors import ProcessingError
+
 
 @pytest.fixture
 def sample_ddf():
@@ -597,18 +599,55 @@ class TestAddLiveFuelMoisture:
             assert list(part.columns) == [*sample_ddf.columns, "live_fuel_moisture"]
             assert part["live_fuel_moisture"].dtype == np.float64
 
+    @pytest.mark.parametrize("padded", [False, True], ids=["absent", "padded"])
     @pytest.mark.parametrize(
-        "operator, value", [("lt", 80), ("gt", 80), ("eq", 80), ("eq", [80, 90])]
+        "operator, value", [("ne", 90), ("ne", [80, 90]), ("lt", 80), ("eq", 80)]
     )
-    def test_condition_on_the_missing_column_matches_no_tree(
-        self, sample_ddf, operator, value
+    def test_condition_on_the_missing_column_fails(
+        self, sample_ddf, operator, value, padded
     ):
+        """An empty value is "not 90", so the rule would remove every tree.
+        `padded`: an upload stores an empty column that it does not list."""
+        if padded:
+            sample_ddf = sample_ddf.assign(live_fuel_moisture=np.nan)
         rules = [self._remove_where(operator, value)]
+        with pytest.raises(ProcessingError) as exc:
+            add_live_fuel_moisture(sample_ddf, self.COLUMNS, rules)
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+        assert "live_fuel_moisture" in exc.value.message
+
+    def test_condition_before_the_rule_that_sets_the_column_fails(self, sample_ddf):
+        rules = [self._remove_where("ne", 90), self.REPLACE]
+        with pytest.raises(ProcessingError) as exc:
+            add_live_fuel_moisture(sample_ddf, self.COLUMNS, rules)
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+
+    def test_condition_and_action_in_one_rule_fails(self, sample_ddf):
+        """A rule tests its conditions before its actions set the column."""
+        rule = {**self._remove_where("ne", 90), "actions": self.REPLACE["actions"]}
+        with pytest.raises(ProcessingError) as exc:
+            add_live_fuel_moisture(sample_ddf, self.COLUMNS, [rule])
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+
+    def test_condition_after_the_rule_that_sets_the_column(self, sample_ddf):
+        rules = [self.REPLACE, self._remove_where("eq", 90)]
         ddf, columns = add_live_fuel_moisture(sample_ddf, self.COLUMNS, rules)
         result = ddf.map_partitions(apply_modifications, rules).compute()
 
-        assert len(result) == len(sample_ddf)
+        dbh = sample_ddf["dbh"].compute()
+        assert 0 < len(result) == (dbh <= 40.0).sum()
         assert columns == [*self.COLUMNS, self.COLUMN]
+
+    def test_condition_on_a_listed_column(self, sample_ddf):
+        ddf = sample_ddf.assign(live_fuel_moisture=sample_ddf["dbh"])
+        listed = [*self.COLUMNS, self.COLUMN]
+        rules = [self._remove_where("lt", 40)]
+        ddf, columns = add_live_fuel_moisture(ddf, listed, rules)
+        result = ddf.map_partitions(apply_modifications, rules).compute()
+
+        assert 0 < len(result) < len(sample_ddf)
+        assert (result["live_fuel_moisture"] >= 40).all()
+        assert columns is listed
 
     def test_existing_values_are_kept(self, sample_ddf):
         ddf = sample_ddf.assign(live_fuel_moisture=120.0)

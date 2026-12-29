@@ -87,11 +87,13 @@ def validate_treatment_columns(treatments: list, column_keys: set[str]) -> None:
 
 
 def validate_treatment_diameters(treatments: list, columns: list[dict]) -> None:
-    """Reject diameter and basal-area treatments if some trees have no `dbh`.
+    """Reject inventory-wide diameter and basal-area treatments if some trees
+    have no `dbh`.
 
-    Thinning compares each tree's `dbh`, so it would remove those trees whatever
-    their size. ``columns`` are the inventory document's; one with no summary
-    yet passes.
+    Thinning would remove those trees, whatever their size. A treatment with
+    spatial conditions passes: the trees with no `dbh` can all be outside its
+    region, and standgen keeps those inside it. ``columns`` are the inventory
+    document's; one with no summary yet passes.
 
     Raises:
         HTTPException(422): If such a treatment would run on trees with no `dbh`.
@@ -107,14 +109,15 @@ def validate_treatment_diameters(treatments: list, columns: list[dict]) -> None:
     if not null_count:
         return
     for index, treatment in enumerate(treatments):
-        if treatment.metric != "crown_spacing":
+        if treatment.metric != "crown_spacing" and not treatment.conditions:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=(
-                    f"treatments[{index}] (`{treatment.metric}`) needs a `dbh` for "
-                    f"every tree, but some trees ({null_count}) have no `dbh`. "
-                    f"Fill the missing values first, for example by creating a "
-                    f"GDAM allometry inventory from this one."
+                    f"treatments[{index}] (`{treatment.metric}`) treats the whole "
+                    f"inventory, but some trees ({null_count}) have no `dbh`. Fill "
+                    f"the missing values first, for example by creating a GDAM "
+                    f"allometry inventory from this one, or limit the treatment to "
+                    f"an area with a spatial condition, which keeps those trees."
                 ),
             )
 

@@ -44,8 +44,10 @@ def _basal(conditions=None):
     )
 
 
-def _diameter():
-    return InventoryDiameterTreatment(method="from_below", value=30.0)
+def _diameter(conditions=None):
+    return InventoryDiameterTreatment(
+        method="from_below", value=30.0, conditions=conditions or []
+    )
 
 
 class TestValidateInventoryWideTreatmentArea:
@@ -151,7 +153,8 @@ class TestValidateTreatmentColumns:
 
 
 class TestValidateTreatmentDiameters:
-    """Thinning by diameter or basal area drops a tree with no `dbh`."""
+    """Thinning a whole inventory by diameter or basal area drops a tree with
+    no `dbh`."""
 
     @staticmethod
     def _columns(null_count):
@@ -170,6 +173,13 @@ class TestValidateTreatmentDiameters:
         assert exc.value.status_code == 422
         assert "treatments[1]" in exc.value.detail
         assert "(3) have no `dbh`" in exc.value.detail
+
+    @pytest.mark.parametrize("make", [_diameter, _basal])
+    def test_treatment_of_an_area_ok(self, make):
+        """The trees with no `dbh` can all be outside it, and standgen keeps
+        those inside it."""
+        treatment = make(conditions=[GEOMETRY_CONDITION])
+        validate_treatment_diameters([treatment], self._columns(3))
 
     @pytest.mark.parametrize("null_count", [0, None])
     def test_complete_or_unknown_ok(self, null_count):

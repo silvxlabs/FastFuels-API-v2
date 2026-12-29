@@ -473,30 +473,43 @@ class TestApplyModificationsInPlace:
         )
         assert response.status_code == 422
 
-    @pytest.mark.parametrize("value", ["122", ["122"]], ids=["text", "text_in_list"])
-    def test_text_condition_value_returns_422(
-        self, client, domain_for_testing, source_inventory, firestore_client, value
+    @pytest.mark.parametrize(
+        "condition, message",
+        [
+            (
+                {"attribute": "fia_species_code", "operator": "ne", "value": "122"},
+                "valid number",
+            ),
+            (
+                {"attribute": "fia_species_code", "operator": "ne", "value": ["122"]},
+                "valid number",
+            ),
+            ({"expression": 'dbh != "20"'}, "must be numbers"),
+        ],
+        ids=["text", "text_in_list", "text_in_expression"],
+    )
+    def test_text_in_a_condition_returns_422(
+        self,
+        client,
+        domain_for_testing,
+        source_inventory,
+        firestore_client,
+        condition,
+        message,
     ):
-        """A text value is rejected and nothing is queued: `ne "122"` matches
-        every tree, so the rule would remove them all (#882)."""
+        """Text is rejected and nothing is queued: a number is never equal to
+        text, so the rule would remove every tree (#882)."""
         response = client.post(
             self.route(domain_for_testing["id"], source_inventory["id"]),
             json={
                 "modifications": [
-                    {
-                        "conditions": {
-                            "attribute": "fia_species_code",
-                            "operator": "ne",
-                            "value": value,
-                        },
-                        "actions": {"modifier": "remove"},
-                    }
+                    {"conditions": condition, "actions": {"modifier": "remove"}}
                 ]
             },
         )
         assert response.status_code == 422
         messages = [error["msg"] for error in response.json()["detail"]]
-        assert "Input should be a valid number" in messages
+        assert any(message in m for m in messages), messages
 
         doc = (
             firestore_client.collection(INVENTORIES_COLLECTION)

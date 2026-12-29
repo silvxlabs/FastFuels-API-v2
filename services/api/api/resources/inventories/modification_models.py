@@ -188,8 +188,8 @@ class InventoryExpressionCondition(BaseModel):
     @field_validator("expression")
     @classmethod
     def validate_expression_ast(cls, v):
-        """Validate expression only uses allowed names, no function calls,
-        and no attribute access."""
+        """Validate expression only uses allowed names and numbers, no function
+        calls, and no attribute access."""
         try:
             tree = ast.parse(v, mode="eval")
         except SyntaxError:
@@ -206,6 +206,11 @@ class InventoryExpressionCondition(BaseModel):
                 raise ValueError("Function calls are not allowed in expressions")
             if isinstance(node, ast.Attribute):
                 raise ValueError("Attribute access is not allowed in expressions")
+            # bool is a subclass of int, so compare the exact type.
+            if isinstance(node, ast.Constant) and type(node.value) not in (int, float):
+                raise ValueError(
+                    f"Expression values must be numbers, got {node.value!r}"
+                )
 
         return v
 

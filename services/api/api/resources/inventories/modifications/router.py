@@ -94,7 +94,8 @@ async def apply_modifications(
 
     **Expression conditions** use a boolean expression:
     - `expression`: e.g., `"dbh < 5 and height < 2"`
-    - Only `dbh`, `height`, `crown_base_height` are allowed in expressions
+    - Only `dbh`, `height`, `crown_base_height` and numbers are allowed in
+      expressions
     - Expressions always use native units (`dbh` in cm, `height` and
       `crown_base_height` in m)
 

@@ -188,6 +188,30 @@ class TestInventoryExpressionCondition:
         with pytest.raises(ValidationError, match="Attribute access"):
             InventoryExpressionCondition(expression="dbh.__class__")
 
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            'dbh != "20"',
+            'dbh != ["20"]',
+            'dbh not in [20, "30"]',
+            'dbh > 5 and height < "2"',
+            '"a" != "b"',
+            "dbh != True",
+            "dbh != None",
+        ],
+    )
+    def test_value_that_is_not_a_number_rejected(self, expression):
+        """A number is never equal to text, so `!=` would match every tree (#882)."""
+        with pytest.raises(ValidationError, match="must be numbers"):
+            InventoryExpressionCondition(expression=expression)
+
+    @pytest.mark.parametrize(
+        "expression", ["dbh != -20", "dbh in [5, 10.5]", "dbh > 1e1", "2 < dbh < 5"]
+    )
+    def test_number_values_accepted(self, expression):
+        cond = InventoryExpressionCondition(expression=expression)
+        assert cond.expression == expression
+
 
 class TestInventoryModificationAction:
     def test_basic_action(self):
@@ -740,4 +764,15 @@ class TestTextConditionValue:
             }
         ]
         with pytest.raises(ValidationError, match="valid number"):
+            REQUEST_BUILDERS[request_name](mods)
+
+    @pytest.mark.parametrize("request_name", REQUEST_BUILDERS)
+    def test_requests_reject_text_in_an_expression(self, request_name):
+        mods = [
+            {
+                "conditions": {"expression": 'dbh != "20"'},
+                "actions": {"modifier": "remove"},
+            }
+        ]
+        with pytest.raises(ValidationError, match="must be numbers"):
             REQUEST_BUILDERS[request_name](mods)

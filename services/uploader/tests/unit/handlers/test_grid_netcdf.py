@@ -13,6 +13,7 @@ import xarray as xr
 from uploader.handlers.grid import _build_netcdf_dataset
 
 from lib.errors import ProcessingError
+from lib.zarr_utils import load_zarr, save_zarr
 
 # Blue Mountain domain bounds (EPSG:32611) — same as the geotiff unit tests.
 DOMAIN_CRS = "EPSG:32611"
@@ -348,3 +349,143 @@ class TestBandKeys:
         path = _write_nc(ds, tmp_path / "elev.nc")
 
         _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+
+
+def _store_and_load(ds: xr.Dataset, tmp_path) -> xr.Dataset:
+    """Write a built Dataset as the handler does and read it as the services do."""
+    path = str(tmp_path / "grid.zarr")
+    chunk_shape = (ds.sizes["z"], 512, 512) if "z" in ds.sizes else (512, 512)
+    save_zarr(path, ds, chunk_shape=chunk_shape)
+    return load_zarr(path)
+
+
+class TestPacked:
+    """Packed variables hold (real - add_offset) / scale_factor as integers (#875)."""
+
+    BAND = "bulk_density.foliage.live"
+
+    def _write_packed(self, tmp_path, stored: np.ndarray, attrs: dict) -> str:
+        ds = _build_3d_dataset(band_name=self.BAND, shape=stored.shape)
+        ds[self.BAND] = ds[self.BAND].copy(data=stored)
+        ds[self.BAND].attrs.update(attrs)
+        return _write_nc(ds, tmp_path / "packed.nc")
+
+    @pytest.mark.parametrize(
+        "values,scale,offset,fill",
+        [
+            ([0.0, 0.5, 1.234], 0.001, 0.0, -32768),
+            ([0.0, 0.5, 1.234], 0.001, 5.0, -32768),
+            ([0.0, 0.5, 1.234], 0.001, 5.0, 0),  # 0 is nodata and a real value
+            ([0.0, 2.0, 4.0], 1.0, 5.0, -32768),
+        ],
+    )
+    def test_real_values_are_stored(self, tmp_path, values, scale, offset, fill):
+        real = np.resize(values, (3, 20, 40)).astype(np.float32)
+        stored = np.round((real - offset) / scale).astype(np.int16)
+        stored[0, 0, 0] = fill
+        attrs = {
+            "scale_factor": scale,
+            "add_offset": offset,
+            "_FillValue": np.int16(fill),
+            "missing_value": np.int16(fill),
+        }
+        path = self._write_packed(tmp_path, stored, attrs)
+
+        ds = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(ds, tmp_path)
+
+        band = out[self.BAND]
+        real[0, 0, 0] = np.nan
+        np.testing.assert_array_equal(band.values, real)
+        # A reader that decodes by default (LeafLux) must not scale again.
+        np.testing.assert_array_equal(xr.decode_cf(out)[self.BAND].values, real)
+        assert np.isnan(band.rio.nodata)
+        assert band.dtype == np.float32
+        assert band.attrs["units"] == "kg/m**3"
+        assert out.rio.crs.to_epsg() == 32611
+
+    def test_packed_unsigned_bytes(self, tmp_path):
+        """Classic netCDF has no uint8, so files store int8 with _Unsigned."""
+        real = np.resize([0.0, 0.5, 1.25], (3, 20, 40))
+        stored = np.round(real / 0.005).astype(np.uint8).view(np.int8)
+        path = self._write_packed(
+            tmp_path, stored, {"scale_factor": 0.005, "_Unsigned": "true"}
+        )
+
+        ds = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(ds, tmp_path)
+
+        np.testing.assert_allclose(out[self.BAND].values, real, atol=1e-6)
+
+    def test_packed_valid_range_is_dropped(self, tmp_path):
+        """valid_* are in packed units, so GDAL would mask the real values.
+
+        CF defines actual_range in real units, so it stays correct.
+        """
+        stored = np.full((3, 20, 40), 500, dtype=np.int16)
+        attrs = {
+            "scale_factor": 0.001,
+            "valid_range": np.array([100, 30000], dtype=np.int16),
+            "valid_min": np.int16(100),
+            "valid_max": np.int16(30000),
+            "actual_range": np.array([0.5, 0.5]),
+        }
+        path = self._write_packed(tmp_path, stored, attrs)
+
+        ds = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(ds, tmp_path)
+
+        kept = out[self.BAND].attrs.keys()
+        assert not {"valid_range", "valid_min", "valid_max"} & kept
+        assert "actual_range" in kept
+
+    def test_unpacked_valid_range_is_kept(self, tmp_path):
+        ds = _build_3d_dataset(band_name=self.BAND)
+        ds[self.BAND].attrs["valid_range"] = np.array([0, 1], dtype=np.float32)
+        path = _write_nc(ds, tmp_path / "plain.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)
+
+        assert list(out[self.BAND].attrs["valid_range"]) == [0, 1]
+
+    def test_packed_coordinates_are_unpacked(self, tmp_path):
+        """x, y and z can be packed too; packed again, they move the grid."""
+        ds = _build_3d_dataset()
+        expected = {c: ds[c].values for c in ("x", "y", "z")}
+        for c, scale, offset in (("x", 10.0, 720400.0), ("y", 10.0, 5190000.0)):
+            stored = np.round((ds[c].values - offset) / scale).astype(np.int16)
+            attrs = {"scale_factor": scale, "add_offset": offset}
+            ds = ds.assign_coords({c: (c, stored, attrs)})
+        z = np.round(ds["z"].values / 0.5).astype(np.int16)
+        z_attrs = {"scale_factor": 0.5, "positive": "up"}
+        ds = ds.assign_coords(z=("z", z, z_attrs))
+        path = _write_nc(ds, tmp_path / "packed_coords.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)
+
+        for c, values in expected.items():
+            np.testing.assert_array_equal(out[c].values, values)
+            assert out[c].dtype == np.float64  # float32 is 0.5 m at UTM northings
+        assert tuple(out.rio.transform())[:6] == (20, 0, 720400, 0, -20, 5190400)
+
+    def test_unpacked_bands_keep_dtype_and_nodata(self, tmp_path):
+        ds = _build_2d_dataset(
+            bands={
+                "fbfm": np.full((20, 40), 101, dtype=np.int16),
+                "cbd": np.full((20, 40), 0.5, dtype=np.float32),
+            }
+        )
+        ds["cbd"][0, 0] = -9999.0
+        ds["cbd"].attrs["_FillValue"] = np.float32(-9999.0)
+        path = _write_nc(ds, tmp_path / "plain.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)
+
+        assert out["fbfm"].dtype == np.int16
+        assert (out["fbfm"] == 101).all()
+        assert out["cbd"].dtype == np.float32
+        assert out["cbd"].rio.nodata == -9999.0
+        assert out["cbd"].values[0, 0] == -9999.0

@@ -81,6 +81,12 @@ class TestMissingColumnRejected:
         action = {"attribute": "dbh", "modifier": modifier, "value": 2}
         assert "`dbh`" in _rejection([_rule(HEIGHT_UNDER_5, action)])
 
+    def test_suggests_a_replace_only_where_it_is_possible(self):
+        """`replace` can set `dbh`, but nothing can set `tree_id`."""
+        by_id = {"attribute": "tree_id", "operator": "eq", "value": 1}
+        assert "`replace`" in _rejection([_rule(DBH_OVER_30, REMOVE)], {"x"})
+        assert "`replace`" not in _rejection([_rule(by_id, REMOVE)], {"x"})
+
     def test_names_the_failing_rule(self):
         rules = [_rule(HEIGHT_UNDER_5, REMOVE), _rule(DBH_OVER_30, REMOVE)]
         assert "modifications[1]" in _rejection(rules)

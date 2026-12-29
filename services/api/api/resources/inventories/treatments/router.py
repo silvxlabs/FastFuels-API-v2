@@ -35,6 +35,7 @@ from api.resources.inventories.utils import (
     validate_feature_conditions,
     validate_inventory_wide_treatment_area,
     validate_treatment_columns,
+    validate_treatment_diameters,
 )
 from api.resources.modifications import stringify_modification_coordinates
 from api.schema import JobStatus
@@ -127,11 +128,12 @@ async def apply_treatments(
     ## Requirements
 
     The inventory must have every column a treatment reads. Diameter and
-    basal-area treatments read `dbh`. A crown-spacing treatment reads its
-    `rank_by` column and either its radius column or the columns of its radius
-    allometry (`fia_species_code`, `dbh`, `height`, and, for `purves`,
-    `crown_base_height`). A CHM-derived inventory with crown segmentation can be
-    thinned with `rank_by: height` and the `crown_radius` column.
+    basal-area treatments read `dbh`, and every tree must have a value in it. A
+    crown-spacing treatment reads its `rank_by` column and either its radius
+    column or the columns of its radius allometry (`fia_species_code`, `dbh`,
+    `height`, and, for `purves`, `crown_base_height`). A CHM-derived inventory
+    with crown segmentation can be thinned with `rank_by: height` and the
+    `crown_radius` column.
 
     ## Response
 
@@ -152,7 +154,8 @@ async def apply_treatments(
       caller, or is not in this domain.
     - **422 Unprocessable Content**: The inventory is not in `completed` status
       (and is not a retryable failed treatment); the inventory lacks a column a
-      treatment reads (e.g. `dbh` on a CHM-derived inventory); an
+      treatment reads (e.g. `dbh` on a CHM-derived inventory), or some trees
+      have no `dbh` for a diameter or basal-area treatment; an
       inventory-wide basal-area or crown-spacing treatment over a very large
       domain; or a referenced `feature_id` is missing, cross-domain, or not
       completed.
@@ -199,6 +202,7 @@ async def apply_treatments(
             body.treatments,
             {column["key"] for column in inventory_data.get("columns", [])},
         )
+        validate_treatment_diameters(body.treatments, inventory_data.get("columns", []))
 
         pending = inventory_data.get("pending_treatments") or []
         inventory_status = inventory_data.get("status")

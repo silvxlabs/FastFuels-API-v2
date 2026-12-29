@@ -1,7 +1,8 @@
 """
 Unit tests for the request-time treatment checks: the inventory-wide area limit
-(``validate_inventory_wide_treatment_area``) and the per-treatment column check
-(``validate_treatment_columns``).
+(``validate_inventory_wide_treatment_area``), the per-treatment column check
+(``validate_treatment_columns``) and the check for trees with no diameter
+(``validate_treatment_diameters``).
 """
 
 import pytest
@@ -18,6 +19,7 @@ from api.resources.inventories.treatment_models import (
 from api.resources.inventories.utils import (
     validate_inventory_wide_treatment_area,
     validate_treatment_columns,
+    validate_treatment_diameters,
 )
 from fastapi import HTTPException
 
@@ -146,3 +148,34 @@ class TestValidateTreatmentColumns:
                 SEGMENTED_CHM_COLUMNS,
             )
         assert "treatments[1]" in exc.value.detail
+
+
+class TestValidateTreatmentDiameters:
+    """Thinning by diameter or basal area drops a tree with no `dbh`."""
+
+    @staticmethod
+    def _columns(null_count):
+        summary = None if null_count is None else {"null_count": null_count}
+        return [
+            {"key": "height", "summary": {"null_count": 7}},
+            {"key": "dbh", "summary": summary},
+        ]
+
+    @pytest.mark.parametrize("treatment", [_diameter(), _basal()])
+    def test_some_trees_without_a_diameter_rejected(self, treatment):
+        with pytest.raises(HTTPException) as exc:
+            validate_treatment_diameters(
+                [_crown_spacing(), treatment], self._columns(3)
+            )
+        assert exc.value.status_code == 422
+        assert "treatments[1]" in exc.value.detail
+        assert "(3) have no `dbh`" in exc.value.detail
+
+    @pytest.mark.parametrize("null_count", [0, None])
+    def test_complete_or_unknown_ok(self, null_count):
+        """An inventory that is not completed has no summaries yet."""
+        validate_treatment_diameters([_diameter()], self._columns(null_count))
+
+    def test_crown_spacing_ok(self):
+        """The job itself stops on a tree it cannot size, and removes nothing."""
+        validate_treatment_diameters([_crown_spacing()], self._columns(3))

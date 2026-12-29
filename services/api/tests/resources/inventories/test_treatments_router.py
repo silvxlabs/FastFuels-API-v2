@@ -527,6 +527,29 @@ class TestApplyTreatmentsInPlace:
         assert response.status_code == 422
         assert "`dbh`" in response.json()["detail"]
 
+    def test_trees_without_dbh_return_422(
+        self, client, firestore_client, domain_for_testing, source_inventory
+    ):
+        """The treatment would remove them, whatever their size (#320)."""
+        ref = firestore_client.collection(INVENTORIES_COLLECTION).document(
+            source_inventory["id"]
+        )
+        columns = [
+            {**c, "summary": {"type": c["type"], "count": 7, "null_count": 3}}
+            if c["key"] == "dbh"
+            else c
+            for c in source_inventory["columns"]
+        ]
+        ref.update({"columns": columns})
+
+        response = client.post(
+            self.route(domain_for_testing["id"], source_inventory["id"]),
+            json=MINIMAL_TREATMENTS_BODY,
+        )
+        assert response.status_code == 422
+        assert "(3) have no `dbh`" in response.json()["detail"]
+        assert not ref.get().to_dict().get("pending_treatments")
+
     def test_crown_spacing_on_segmented_chm_inventory(
         self, client, domain_for_testing, segmented_chm_inventory, firestore_client
     ):

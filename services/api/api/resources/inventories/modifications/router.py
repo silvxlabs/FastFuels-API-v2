@@ -34,7 +34,7 @@ from api.resources.inventories.utils import (
     validate_feature_conditions,
     validate_modification_columns,
 )
-from api.resources.modifications import stringify_modification_coordinates
+from api.resources.modifications import Modifier, stringify_modification_coordinates
 from api.schema import JobStatus
 from api.tasks import create_http_task_async
 from lib.config import INVENTORIES_COLLECTION, STANDGEN_QUEUE, STANDGEN_SERVICE
@@ -140,7 +140,8 @@ async def apply_modifications(
     made from a CHM has no `dbh`. A rule that tests a missing column, or changes
     it with `multiply`, `divide`, `add` or `subtract`, is rejected with 422. A
     `replace` action can set a missing column: the trees it does not select
-    stay empty, and the rules after it can use the column.
+    stay empty, and the rules after it can use the column. A condition never
+    matches a tree with no value, also with `ne`.
 
     ## Response
 
@@ -198,13 +199,6 @@ async def apply_modifications(
                 detail=f"Document not found: inventories/{inventory_id}",
             )
 
-        # Reject here, not in the job: a rule that fails there stays queued and
-        # fails every later edit too.
-        validate_modification_columns(
-            body.modifications,
-            {column["key"] for column in inventory_data.get("columns", [])},
-        )
-
         pending = inventory_data.get("pending_modifications") or []
         inventory_status = inventory_data.get("status")
         retryable_failed = inventory_status == JobStatus.failed.value and pending
@@ -216,6 +210,17 @@ async def apply_modifications(
                     f"expected 'completed'."
                 ),
             )
+
+        # Reject here, not in the job: a rule that fails there stays queued and
+        # fails every later edit too. Rules already queued run before the new ones.
+        columns = {column["key"] for column in inventory_data.get("columns", [])}
+        queued_columns = {
+            action["attribute"]
+            for modification in pending
+            for action in modification["actions"]
+            if action["modifier"] == Modifier.replace
+        }
+        validate_modification_columns(body.modifications, columns | queued_columns)
 
         # Queue only the delta; standgen merges pending_modifications into the
         # cumulative `modifications` ledger atomically with status=completed, so

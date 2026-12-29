@@ -78,8 +78,9 @@ class InventoryModificationCondition(BaseModel):
         ...,
         description=(
             "The comparison operator that tests the attribute against `value` "
-            "(e.g. `le` selects trees where attribute ≤ value). Conditions only "
-            "select trees; they do not change data."
+            "(e.g. `le` selects trees where attribute ≤ value). A tree with no "
+            "value for the attribute never matches, also with `ne`. Conditions "
+            "only select trees; they do not change data."
         ),
     )
     value: int | float | str | list[int | float | str] = Field(
@@ -174,7 +175,8 @@ class InventoryExpressionCondition(BaseModel):
     """Boolean expression condition evaluated against tree attributes.
 
     Expressions use native units (cm, m). No unit field
-    is provided — convert values in the expression yourself.
+    is provided — convert values in the expression yourself. A tree with no
+    value for an attribute that the expression uses never matches.
 
     Example: "dbh < 5 and height < 2"
     """
@@ -229,7 +231,11 @@ class InventoryModificationAction(BaseModel):
         ),
     )
     value: int | float | str = Field(
-        ..., description="The value to use with the modifier"
+        ...,
+        description=(
+            "The value to use with the modifier. Must be a number, and a whole "
+            "number for `fia_species_code`."
+        ),
     )
     unit: str | None = Field(
         default=None,
@@ -245,6 +251,18 @@ class InventoryModificationAction(BaseModel):
                 "tree_id cannot be modified; it only selects trees in conditions"
             )
         return v
+
+    @model_validator(mode="after")
+    def validate_value_is_a_number(self):
+        """Every attribute is a number, and a species code is a whole number."""
+        if isinstance(self.value, str):
+            raise ValueError(f"value must be a number, got {self.value!r}")
+        if (
+            self.attribute == InventoryAttribute.fia_species_code
+            and not float(self.value).is_integer()
+        ):
+            raise ValueError(f"fia_species_code needs a whole number, got {self.value}")
+        return self
 
     @model_validator(mode="after")
     def validate_divide_by_zero(self):

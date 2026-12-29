@@ -377,6 +377,46 @@ class TestApplyModificationsInPlace:
         )
         assert response.status_code == 200, response.json()
 
+    def test_retry_can_read_a_column_that_a_queued_rule_sets(
+        self, client, firestore_client, domain_for_testing, chm_inventory
+    ):
+        """The queued rules of a failed edit run before the new ones."""
+        ref = firestore_client.collection(INVENTORIES_COLLECTION).document(
+            chm_inventory["id"]
+        )
+        set_height, set_dbh = (
+            {
+                "conditions": [],
+                "actions": [{"attribute": a, "modifier": "replace", "value": 20.0}],
+            }
+            for a in ("height", "dbh")
+        )
+        route = self.route(domain_for_testing["id"], chm_inventory["id"])
+
+        ref.update({"status": "failed", "pending_modifications": [set_height]})
+        response = client.post(route, json=MINIMAL_MODIFICATIONS_BODY)
+        assert response.status_code == 422
+        assert "`dbh`" in response.json()["detail"]
+
+        ref.update({"pending_modifications": [set_dbh]})
+        response = client.post(route, json=MINIMAL_MODIFICATIONS_BODY)
+        assert response.status_code == 200, response.json()
+
+    def test_busy_inventory_reports_its_status(
+        self, client, firestore_client, domain_for_testing, chm_inventory
+    ):
+        """The status is the reason, not the column that is missing until the
+        running job ends."""
+        firestore_client.collection(INVENTORIES_COLLECTION).document(
+            chm_inventory["id"]
+        ).update({"status": "running"})
+        response = client.post(
+            self.route(domain_for_testing["id"], chm_inventory["id"]),
+            json=MINIMAL_MODIFICATIONS_BODY,
+        )
+        assert response.status_code == 422
+        assert "status is 'running'" in response.json()["detail"]
+
     def test_retry_post_on_failed_inventory_with_pending_appends(
         self, client, firestore_client, domain_for_testing, cleanup_inventories
     ):

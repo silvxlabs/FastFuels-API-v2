@@ -87,7 +87,7 @@ async def apply_modifications(
       `fia_species_code`, `tree_id`
     - `operator`: `eq`, `ne`, `gt`, `lt`, `ge`, `le`
       (`fia_species_code` and `tree_id` only support `eq`/`ne`)
-    - `value`: number, string, or list for `eq`/`ne`
+    - `value`: number, or a list of numbers for `eq`/`ne`
     - `unit`: (optional) pint-compatible unit string (e.g., `"in"`, `"ft"`)
 
     To select individual trees, test `tree_id` against a list of IDs: with
@@ -97,7 +97,8 @@ async def apply_modifications(
 
     **Expression conditions** use a boolean expression:
     - `expression`: e.g., `"dbh < 5 and height < 2"`
-    - Only `dbh`, `height`, `crown_base_height` are allowed in expressions
+    - Only `dbh`, `height`, `crown_base_height` and numbers are allowed in
+      expressions
     - Expressions always use native units (`dbh` in cm, `height` and
       `crown_base_height` in m)
 

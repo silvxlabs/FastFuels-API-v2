@@ -590,6 +590,53 @@ class TestApplyModificationsInPlace:
         )
         assert response.status_code == 422
 
+    @pytest.mark.parametrize(
+        "condition, message",
+        [
+            (
+                {"attribute": "fia_species_code", "operator": "ne", "value": "122"},
+                "valid number",
+            ),
+            (
+                {"attribute": "fia_species_code", "operator": "ne", "value": ["122"]},
+                "valid number",
+            ),
+            ({"expression": 'dbh != "20"'}, "must be numbers"),
+        ],
+        ids=["text", "text_in_list", "text_in_expression"],
+    )
+    def test_text_in_a_condition_returns_422(
+        self,
+        client,
+        domain_for_testing,
+        source_inventory,
+        firestore_client,
+        condition,
+        message,
+    ):
+        """Text is rejected and nothing is queued: a number is never equal to
+        text, so the rule would remove every tree (#882)."""
+        response = client.post(
+            self.route(domain_for_testing["id"], source_inventory["id"]),
+            json={
+                "modifications": [
+                    {"conditions": condition, "actions": {"modifier": "remove"}}
+                ]
+            },
+        )
+        assert response.status_code == 422
+        messages = [error["msg"] for error in response.json()["detail"]]
+        assert any(message in m for m in messages), messages
+
+        doc = (
+            firestore_client.collection(INVENTORIES_COLLECTION)
+            .document(source_inventory["id"])
+            .get()
+            .to_dict()
+        )
+        assert doc["status"] == "completed"
+        assert "pending_modifications" not in doc
+
     def test_incompatible_unit_returns_422(
         self, client, domain_for_testing, source_inventory
     ):

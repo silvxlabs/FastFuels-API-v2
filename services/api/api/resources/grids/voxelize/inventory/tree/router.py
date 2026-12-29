@@ -157,7 +157,10 @@ async def create_tree_inventory_grid(
       Required shape: `{"live": {"method": "uniform", "value": <percent>}}`
       and/or `{"dead": {"method": "uniform", "value": <percent>}}`.
       Applied only when matching `fuel_moisture.*` bands are requested. Live
-      defaults to 100%; dead defaults to 10%.
+      defaults to 100%; dead defaults to 10%. `live` is deprecated, but still
+      works. To set live fuel moisture, use
+      `POST /grids/fuel-condition/canopy/lfmc` on the completed grid. You can
+      then change the moisture without voxelizing the trees again.
     - **name**, **description**, **tags**: (optional) Standard metadata.
 
     ## Response

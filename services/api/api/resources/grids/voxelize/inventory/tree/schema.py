@@ -461,7 +461,16 @@ class MoistureModel(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    live: UniformMoistureValue | None = None
+    # Not Field(deprecated=True), which also warns on each read of the field.
+    live: UniformMoistureValue | None = Field(
+        default=None,
+        description=(
+            "Deprecated, but still works. To set live fuel moisture, use "
+            "`POST /grids/fuel-condition/canopy/lfmc` on the completed grid. You "
+            "can then change the moisture without voxelizing the trees again."
+        ),
+        json_schema_extra={"deprecated": True},
+    )
     dead: UniformMoistureValue | None = None
 
 

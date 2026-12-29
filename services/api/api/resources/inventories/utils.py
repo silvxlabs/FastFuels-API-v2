@@ -102,6 +102,31 @@ def _missing_treatment_columns_hint(treatment, missing: list[str]) -> str:
     return ""
 
 
+def validate_modification_columns(modifications: list, column_keys: set[str]) -> None:
+    """Reject modifications that read a column the inventory does not have.
+
+    Conditions and arithmetic actions read their column. A `replace` action sets
+    its column instead, so the rules after it can read that column.
+
+    Raises:
+        HTTPException(422): If any modification reads a missing column.
+    """
+    available = set(column_keys)
+    for index, modification in enumerate(modifications):
+        missing = sorted(modification.required_columns() - available)
+        if missing:
+            missing_names = ", ".join(f"`{c}`" for c in missing)
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"modifications[{index}] reads {missing_names}, which this "
+                    f"inventory does not have. An earlier rule can set a missing "
+                    f"column with a `replace` action."
+                ),
+            )
+        available |= modification.replaced_columns()
+
+
 async def validate_feature_conditions(
     items: list,
     owner_id: str,

@@ -446,3 +446,34 @@ class InventoryModification(BaseModel):
         if has_remove and len(self.actions) > 1:
             raise ValueError("RemoveAction must be the sole action if present")
         return self
+
+    def replaced_columns(self) -> set[str]:
+        """Inventory columns this rule sets with `replace`."""
+        return {
+            action.attribute
+            for action in self.actions
+            if action.modifier == Modifier.replace
+        }
+
+    def required_columns(self) -> set[str]:
+        """Inventory columns this rule reads: those its conditions test and
+        those its arithmetic actions change. Spatial conditions read only the
+        position, which every inventory has."""
+        required = set()
+        for condition in self.conditions:
+            if isinstance(condition, InventoryModificationCondition):
+                required.add(condition.attribute)
+            elif isinstance(condition, InventoryExpressionCondition):
+                tree = ast.parse(condition.expression, mode="eval")
+                required |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+
+        # Actions run in order, so one can read a column an earlier one set.
+        replaced = set()
+        for action in self.actions:
+            if isinstance(action, RemoveAction):
+                continue
+            if action.modifier == Modifier.replace:
+                replaced.add(action.attribute)
+            elif action.attribute not in replaced:
+                required.add(action.attribute)
+        return required

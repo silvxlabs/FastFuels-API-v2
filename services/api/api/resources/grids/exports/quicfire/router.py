@@ -60,6 +60,10 @@ async def create_quicfire_export(
     Omit both canopy roles for a surface-only export. Every `.dat` file then
     has one layer (`nz = 1`) holding the surface fuel.
 
+    To use a live fuel moisture grid from
+    `POST /grids/fuel-condition/canopy/lfmc` as `canopy_moisture`, take
+    `canopy_bulk_density` from the canopy grid that it was made from.
+
     Returns an Export resource with status `pending`. Poll
     `GET /exports/{export_id}` until status is `completed` to retrieve the
     signed download URL.

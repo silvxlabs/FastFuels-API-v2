@@ -19,6 +19,7 @@ from api.resources.grids.exports.quicfire.validators import (
     _ROLE_CONTRACT,
     _build_fire_grid,
     _check_3d_role_vertical,
+    _check_lfmc_canopy,
     _check_role_alignment,
     _check_role_contract,
     _iter_roles,
@@ -545,6 +546,78 @@ class TestCheck3dRoleVertical:
                 fire_grid,
             )
         assert exc.value.status_code == 422
+
+
+class TestCheckLfmcCanopy:
+    """Live fuel moisture must come from the canopy grid it is exported with."""
+
+    @staticmethod
+    def _check(density: dict, moisture_source: dict | None):
+        """Check a moisture grid `moist` against the density grid `canopy`."""
+        request = _minimal_request()
+        request.canopy_moisture = FieldSource(
+            grid_id="moist", band="fuel_moisture.live"
+        )
+        moisture = _canopy_doc()
+        if moisture_source is not None:
+            moisture["source"] = moisture_source
+        _check_lfmc_canopy(request, {"canopy": density, "moist": moisture})
+
+    @staticmethod
+    def _lfmc_source(**overrides) -> dict:
+        return {
+            "operation": "lfmc",
+            "source_canopy_grid_id": "canopy",
+            "source_canopy_grid_checksum": "abc",
+        } | overrides
+
+    def test_same_canopy_grid_passes(self):
+        self._check(_canopy_doc() | {"checksum": "abc"}, self._lfmc_source())
+
+    def test_duplicate_of_the_canopy_grid_passes(self):
+        """A duplicate has another ID and the same checksum."""
+        self._check(
+            _canopy_doc() | {"checksum": "abc"},
+            self._lfmc_source(source_canopy_grid_id="original"),
+        )
+
+    def test_other_canopy_grid_rejected(self):
+        with pytest.raises(HTTPException) as exc:
+            self._check(
+                _canopy_doc() | {"checksum": "xyz"},
+                self._lfmc_source(source_canopy_grid_id="other"),
+            )
+        assert exc.value.status_code == 422
+        assert "grid moist was made from canopy grid other" in exc.value.detail
+        assert "'canopy_bulk_density' uses grid canopy" in exc.value.detail
+        assert "make a live fuel moisture grid from grid canopy" in exc.value.detail
+
+    def test_canopy_grid_that_changed_rejected(self):
+        with pytest.raises(HTTPException):
+            self._check(_canopy_doc() | {"checksum": "xyz"}, self._lfmc_source())
+
+    def test_ids_compared_when_no_checksum_was_recorded(self):
+        """Grids from before checksums have none."""
+        source = self._lfmc_source()
+        del source["source_canopy_grid_checksum"]
+        self._check(_canopy_doc(), source)
+        with pytest.raises(HTTPException):
+            self._check(_canopy_doc(), source | {"source_canopy_grid_id": "other"})
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            None,
+            {"name": "upload"},
+            {"operation": "voxelize", "source_inventory_id": "inventory"},
+        ],
+        ids=["no_source", "upload", "voxelize"],
+    )
+    def test_other_moisture_grids_are_not_checked(self, source):
+        self._check(_canopy_doc() | {"checksum": "xyz"}, source)
+
+    def test_surface_only_request_passes(self):
+        _check_lfmc_canopy(_surface_only_request(), {"surface": _surface_doc()})
 
 
 class TestMakeSource:

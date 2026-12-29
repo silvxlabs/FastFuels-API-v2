@@ -70,8 +70,46 @@ def canopy_grid(firestore_client, domain_for_testing):
         ],
         georeference=GEOREF_3D,
     )
+    data["checksum"] = "canopy-checksum"
     yield _seed_grid(firestore_client, data)
     firestore_client.collection(GRIDS_COLLECTION).document(data["id"]).delete()
+
+
+@pytest.fixture
+def lfmc_grid(firestore_client, domain_for_testing, canopy_grid):
+    """Create live fuel moisture grids, by default made from `canopy_grid`."""
+    created = []
+
+    def _make(**source_overrides):
+        data = make_grid_data(
+            domain_id=domain_for_testing["id"],
+            name="QUIC-Fire test live fuel moisture grid",
+            status="completed",
+            source={
+                "operation": "lfmc",
+                "input": "grid",
+                "entity": "canopy",
+                "source_canopy_grid_id": canopy_grid["id"],
+                "source_canopy_grid_checksum": canopy_grid["checksum"],
+                "lfmc": {"method": "uniform", "value": 90},
+            }
+            | source_overrides,
+            bands=[
+                {
+                    "key": "fuel_moisture.live",
+                    "type": "continuous",
+                    "unit": "%",
+                    "index": 0,
+                },
+            ],
+            georeference=GEOREF_3D,
+        )
+        created.append(data["id"])
+        return _seed_grid(firestore_client, data)
+
+    yield _make
+    for grid_id in created:
+        firestore_client.collection(GRIDS_COLLECTION).document(grid_id).delete()
 
 
 @pytest.fixture(scope="session")
@@ -338,6 +376,26 @@ class TestCreateQuicfireExport:
 
         _cleanup_export(firestore_client, data["id"])
 
+    def test_with_live_fuel_moisture_grid(
+        self,
+        client,
+        firestore_client,
+        domain_for_testing,
+        canopy_grid,
+        lfmc_grid,
+        surface_grid,
+        surface_moisture_grid,
+    ):
+        """Bulk density from the canopy grid, moisture from a grid made from it."""
+        body = _minimal_body(
+            canopy_grid["id"], surface_grid["id"], surface_moisture_grid["id"]
+        )
+        body["canopy_moisture"]["grid_id"] = lfmc_grid()["id"]
+        response = client.post(_route(domain_for_testing["id"]), json=body)
+        assert response.status_code == 201, response.text
+        assert response.json()["source"]["canopy_moisture"] == body["canopy_moisture"]
+        _cleanup_export(firestore_client, response.json()["id"])
+
     def test_explicit_domain_alignment(
         self,
         client,
@@ -549,6 +607,29 @@ class TestQuicfireExportValidation:
         detail = response.json()["detail"]
         assert "resolution mismatch" in detail.lower()
         assert '"alignment": {"dx": 30.0, "dy": 30.0}' in detail
+
+    def test_live_fuel_moisture_of_other_canopy_returns_422(
+        self,
+        client,
+        domain_for_testing,
+        canopy_grid,
+        lfmc_grid,
+        surface_grid,
+        surface_moisture_grid,
+    ):
+        other = lfmc_grid(
+            source_canopy_grid_id="test-other-canopy",
+            source_canopy_grid_checksum="other-checksum",
+        )
+        body = _minimal_body(
+            canopy_grid["id"], surface_grid["id"], surface_moisture_grid["id"]
+        )
+        body["canopy_moisture"]["grid_id"] = other["id"]
+        response = client.post(_route(domain_for_testing["id"]), json=body)
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert "test-other-canopy" in detail
+        assert canopy_grid["id"] in detail
 
     def test_dz_mismatch_returns_422(
         self,

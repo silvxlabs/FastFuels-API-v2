@@ -9,6 +9,8 @@ helpers, each unit-testable without Firestore or the async runtime:
 * `_load_all_grids` — Firestore lookup for every grid the request touches
   (roles + the alignment target when `target="grid"`).
 * `_check_role_contract` — per role: band membership, unit, dimensionality.
+* `_check_lfmc_canopy` — a live fuel moisture grid was made from the canopy
+  grid that gives the bulk density.
 * `_build_fire_grid` — derives the fire grid's georeference: the horizontal
   lattice and `dz` from the alignment (domain target) or the reference grid +
   canopy (grid target); `nz` / `z_origin` always from the canopy.
@@ -116,6 +118,38 @@ def _check_role_contract(grid_data: dict, src: FieldSource, role_name: str) -> N
     validate_grid_has_band(grid_data, src.grid_id, src.band)
     validate_band_unit(grid_data, src.grid_id, src.band, unit)
     validate_grid_dimensionality(grid_data, src.grid_id, rank)
+
+
+def _check_lfmc_canopy(
+    request: QuicfireExportRequest, grid_cache: dict[str, dict]
+) -> None:
+    """A live fuel moisture grid must come from the canopy grid that gives the
+    bulk density. Moisture from any other source is not checked.
+
+    A duplicate keeps its original's checksum, so it counts as the same grid.
+    """
+    if request.canopy_bulk_density is None or request.canopy_moisture is None:
+        return
+    canopy_id = request.canopy_bulk_density.grid_id
+    moisture_id = request.canopy_moisture.grid_id
+    source = grid_cache[moisture_id].get("source") or {}
+    if source.get("operation") != "lfmc":
+        return
+
+    source_id = source["source_canopy_grid_id"]
+    source_checksum = source.get("source_canopy_grid_checksum")
+    if source_checksum is None:
+        matches = source_id == canopy_id
+    else:
+        matches = source_checksum == grid_cache[canopy_id].get("checksum")
+    if not matches:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"'canopy_moisture' grid {moisture_id} was made from canopy grid "
+            f"{source_id}, but 'canopy_bulk_density' uses grid {canopy_id}. Use the "
+            f"same canopy grid for both, or make a live fuel moisture grid from "
+            f"grid {canopy_id}.",
+        )
 
 
 def _build_fire_grid(
@@ -252,6 +286,7 @@ async def validate_quicfire_request(
 
     for role_name, src in roles:
         _check_role_contract(grid_cache[src.grid_id], src, role_name)
+    _check_lfmc_canopy(request, grid_cache)
 
     canopy_geo = (
         None

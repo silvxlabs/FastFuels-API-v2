@@ -9,7 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from api.resources.workflows.examples import EXAMPLE_NODE
 
-from lib.config import WORKFLOWS_COLLECTION
+from lib.config import DOMAINS_COLLECTION, WORKFLOWS_COLLECTION
+from tests.fixtures import make_domain_data
 from tests.resources.workflows.conftest import edge, node
 from tests.resources.workflows.data import for_domain
 from tests.resources.workflows.test_router import assert_no_resources
@@ -307,6 +308,48 @@ class TestMissingNodes:
         )
         assert response.status_code == 404
         assert ids["A"] in read_nodes(client, url)
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH", "DELETE"])
+class TestNodeAccess:
+    """Each request is valid except for who sends it, or through which domain."""
+
+    @staticmethod
+    def assert_refused(sender, domain_id, method, chain):
+        """``sender`` gets a 404 through ``domain_id``, and nothing changes."""
+        client, url, ids = chain
+        before = client.get(url).json()
+        nodes = f"/domains/{domain_id}/workflows/{before['id']}/nodes"
+        if method == "POST":
+            response = sender.post(nodes, json=node(domain_id))
+        else:
+            response = sender.request(
+                method,
+                f"{nodes}/{ids['A']}",
+                json={"name": "Changed"} if method == "PATCH" else None,
+            )
+        assert response.status_code == 404
+        after = client.get(url).json()
+        assert after["modified_on"] == before["modified_on"]
+        assert {n["id"]: n for n in after["nodes"]} == {
+            n["id"]: n for n in before["nodes"]
+        }
+
+    def test_another_owner_returns_404(self, client, chain, workflow_env, method):
+        _, domain_id, _ = workflow_env
+        self.assert_refused(client, domain_id, method, chain)
+
+    def test_another_owner_with_their_own_domain_returns_404(
+        self, client, domain_for_testing, chain, method
+    ):
+        self.assert_refused(client, domain_for_testing["id"], method, chain)
+
+    def test_another_domain_of_the_owner_returns_404(
+        self, chain, isolated_owner, method
+    ):
+        owner_client, owner_id, seed = isolated_owner
+        other = seed(DOMAINS_COLLECTION, make_domain_data(owner_id=owner_id))["id"]
+        self.assert_refused(owner_client, other, method, chain)
 
 
 def test_node_calls_create_no_resources(chain, workflow_env, firestore_client):

@@ -221,7 +221,8 @@ def apply_single_treatment(
         return thinner.apply(df, dia_column_name=DIA_COLUMN).reset_index(drop=True)
 
     # Spatially scoped: thin only the in-region subset, keep the rest untouched.
-    mask = build_condition_mask(df, conditions)
+    # A tree with no dbh stays in the rest: the thinners would drop it.
+    mask = build_condition_mask(df, conditions) & df[DIA_COLUMN].notna()
     subset = df[mask]
     rest = df[~mask]
 

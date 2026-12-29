@@ -373,6 +373,55 @@ class TestApplyTreatmentsDaskPaths:
         assert sorted(lazy["dbh"].tolist()) == [1.0, 10.0, 30.0]
 
 
+class TestTreesWithoutDbhInAnArea:
+    """A treatment of an area leaves the trees with no dbh alone, inside it and
+    outside it, and thins the others."""
+
+    AREA = [_within(box(0.5, 0.5, 3.5, 3.5))]
+
+    @pytest.fixture
+    def df(self, sample_df):
+        """In the area: dbh 2, 10, none and none. Outside: 1, 30 and none."""
+        extra = sample_df.iloc[[0, 1, 4]].assign(dbh=np.nan)
+        return pd.concat([sample_df.drop(index=2), extra], ignore_index=True)
+
+    @pytest.mark.parametrize(
+        "treatment, kept",
+        [
+            ({"metric": "diameter", "method": "from_below", "value": 5.0}, [1, 10, 30]),
+            ({"metric": "diameter", "method": "from_above", "value": 5.0}, [1, 2, 30]),
+            # 9 m² at 8.9 m²/ha is a target of 0.0080 m². The tree of dbh 10 has
+            # 0.0079 m², so the one of dbh 2 (0.0003 m²) does not fit too.
+            (
+                {"metric": "basal_area", "method": "from_below", "value": 8.9},
+                [1, 10, 30],
+            ),
+            (
+                {"metric": "basal_area", "method": "proportional", "value": 1000.0},
+                [1, 2, 10, 30],
+            ),
+        ],
+    )
+    def test_they_are_kept(self, df, domain_gdf, treatment, kept):
+        treatment = {**treatment, "conditions": self.AREA}
+        eager = apply_single_treatment(df, treatment, domain_gdf)
+        lazy = apply_treatments(_ddf(df), [treatment], domain_gdf, seed=0).compute()
+        for result in (eager, lazy):
+            assert result["dbh"].isna().sum() == 3
+            assert sorted(result["dbh"].dropna()) == kept
+
+    def test_area_with_only_such_trees_is_noop(self, df, domain_gdf):
+        df.loc[df["x"] < 3.5, "dbh"] = np.nan
+        treatment = {
+            "metric": "diameter",
+            "method": "from_below",
+            "value": 5.0,
+            "conditions": self.AREA,
+        }
+        result = apply_single_treatment(df, treatment, domain_gdf)
+        assert len(result) == len(df)
+
+
 class TestAreaLimit:
     def test_inventory_wide_basal_area_over_limit_raises(
         self, sample_df, big_domain_gdf

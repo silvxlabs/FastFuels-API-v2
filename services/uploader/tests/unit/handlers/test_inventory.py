@@ -695,6 +695,59 @@ class TestCrownRadius:
         assert "crown_radius" not in [c["key"] for c in updates["columns"]]
 
 
+class TestLiveFuelMoisture:
+    def _run(self, tmp_path, monkeypatch, values, col_map=None, key=None):
+        data = {
+            "x": SAMPLE_X,
+            "y": SAMPLE_Y,
+            "height": SAMPLE_HEIGHT,
+            key or "live_fuel_moisture": values,
+        }
+        return TestHandleInventoryTreeIds()._run(tmp_path, monkeypatch, data, col_map)
+
+    def test_mapped_values_preserved(self, tmp_path, monkeypatch):
+        """There is no upper limit, so 250 % is kept."""
+        df, updates = self._run(
+            tmp_path,
+            monkeypatch,
+            [87.654321, 250.0, 90.0],
+            {"live_fuel_moisture": "LFMC_pct"},
+            key="LFMC_pct",
+        )
+        assert list(df["live_fuel_moisture"]) == [87.654321, 250.0]
+        assert df["live_fuel_moisture"].dtype == np.float64
+        [col] = [c for c in updates["columns"] if c["key"] == "live_fuel_moisture"]
+        assert col["type"] == "continuous"
+        assert col["unit"] == "%"
+        assert col["summary"]["count"] == 2
+
+    def test_nulls_allowed(self, tmp_path, monkeypatch):
+        df, updates = self._run(tmp_path, monkeypatch, [None, 95.0, 90.0])
+        assert np.isnan(df["live_fuel_moisture"].iloc[0])
+        assert df["live_fuel_moisture"].iloc[1] == 95.0
+        [col] = [c for c in updates["columns"] if c["key"] == "live_fuel_moisture"]
+        assert col["summary"]["null_count"] == 1
+
+    @pytest.mark.parametrize("bad", [0.0, -1.0, np.inf])
+    def test_out_of_range_rejected(self, bad):
+        df = pd.DataFrame(
+            {"x": SAMPLE_X, "y": SAMPLE_Y, "height": SAMPLE_HEIGHT}
+        ).assign(live_fuel_moisture=[90.0, bad, 100.0])
+        with pytest.raises(ProcessingError) as exc_info:
+            _validate(df)
+        assert exc_info.value.code == "SCHEMA_VALIDATION_ERROR"
+        assert "live_fuel_moisture" in exc_info.value.suggestion
+
+    def test_absent_column_padded_but_not_recorded(self, tmp_path, monkeypatch):
+        df, updates = TestHandleInventoryTreeIds()._run(
+            tmp_path,
+            monkeypatch,
+            {"x": SAMPLE_X, "y": SAMPLE_Y, "height": SAMPLE_HEIGHT},
+        )
+        assert df["live_fuel_moisture"].isna().all()
+        assert "live_fuel_moisture" not in [c["key"] for c in updates["columns"]]
+
+
 class TestCrownBaseHeight:
     def _df(self, cbh):
         return pd.DataFrame(

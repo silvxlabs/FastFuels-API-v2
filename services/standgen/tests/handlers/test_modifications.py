@@ -14,7 +14,10 @@ import numpy as np
 import pandas as pd
 import pytest
 from shapely.geometry import box
+from standgen import storage
 from standgen.handlers.modifications import apply_in_place_modifications
+
+from lib.errors import ProcessingError
 
 from .conftest import BASE_INVENTORY_COLUMNS
 
@@ -208,3 +211,98 @@ class TestApplyInPlaceModifications:
         result_df = mock_save.call_args[0][1].compute()
         assert (result_df["dbh"] >= 3.0).all()
         assert len(result_df) < len(sample_ddf.compute())
+
+
+class TestLiveFuelMoisture:
+    """An edit fills `live_fuel_moisture` in an inventory that lacks it."""
+
+    RULE = {
+        "conditions": [{"attribute": "dbh", "operator": "gt", "value": 25.0}],
+        "actions": [
+            {"attribute": "live_fuel_moisture", "modifier": "replace", "value": 90}
+        ],
+    }
+
+    def _run(self, tmp_path, inventory, ddf, domain_gdf):
+        """Run the handler with the real write-and-summarize graph on disk."""
+
+        def save(inventory_id, ddf, columns, inventory_type, domain_gdf):
+            stats, forestry = storage._build_delayed_graph(
+                ddf, str(tmp_path / "out"), columns, inventory_type, domain_gdf, 5
+            )
+            return "path", stats, forestry
+
+        with (
+            patch(
+                "standgen.handlers.modifications.load_inventory_parquet",
+                return_value=ddf,
+            ),
+            patch(
+                "standgen.handlers.modifications.save_parquet_replace_with_summary",
+                save,
+            ),
+        ):
+            result = apply_in_place_modifications(inventory, domain_gdf, MagicMock())
+        return pd.read_parquet(tmp_path / "out"), result["columns"]
+
+    @pytest.mark.parametrize("padded", [False, True], ids=["absent", "padded"])
+    def test_edit_adds_the_column(
+        self, tmp_path, base_inventory, sample_ddf, domain_gdf, padded
+    ):
+        """`padded`: an upload stores an empty column that its document does
+        not list."""
+        if padded:
+            sample_ddf = sample_ddf.assign(live_fuel_moisture=np.nan)
+        base_inventory["pending_modifications"] = [self.RULE]
+        df, columns = self._run(tmp_path, base_inventory, sample_ddf, domain_gdf)
+
+        matched = df["dbh"] > 25.0
+        assert 0 < matched.sum() < len(df)
+        assert (df.loc[matched, "live_fuel_moisture"] == 90).all()
+        assert df.loc[~matched, "live_fuel_moisture"].isna().all()
+
+        assert [c["key"] for c in columns] == [
+            *(c["key"] for c in BASE_INVENTORY_COLUMNS),
+            "live_fuel_moisture",
+        ]
+        assert columns[-1] == {
+            "key": "live_fuel_moisture",
+            "type": "continuous",
+            "unit": "%",
+            "summary": {
+                "type": "continuous",
+                "count": matched.sum(),
+                "null_count": (~matched).sum(),
+                "min": 90.0,
+                "max": 90.0,
+                "mean": 90.0,
+                "std": 0.0,
+            },
+        }
+
+    def test_other_edits_do_not_add_the_column(
+        self, tmp_path, base_inventory, sample_ddf, domain_gdf
+    ):
+        df, columns = self._run(tmp_path, base_inventory, sample_ddf, domain_gdf)
+        assert list(df.columns) == list(sample_ddf.columns)
+        assert [c["key"] for c in columns] == [c["key"] for c in BASE_INVENTORY_COLUMNS]
+
+    @pytest.mark.parametrize("padded", [False, True], ids=["absent", "padded"])
+    def test_condition_on_the_missing_column_writes_nothing(
+        self, tmp_path, base_inventory, sample_ddf, domain_gdf, padded
+    ):
+        """The job fails before the write, so the trees are kept."""
+        if padded:
+            sample_ddf = sample_ddf.assign(live_fuel_moisture=np.nan)
+        base_inventory["pending_modifications"] = [
+            {
+                "conditions": [
+                    {"attribute": "live_fuel_moisture", "operator": "ne", "value": 90}
+                ],
+                "actions": [{"modifier": "remove"}],
+            }
+        ]
+        with pytest.raises(ProcessingError) as exc:
+            self._run(tmp_path, base_inventory, sample_ddf, domain_gdf)
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+        assert not (tmp_path / "out").exists()

@@ -1,16 +1,20 @@
 """Tests for standgen PIM handler."""
 
+import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pytest
 import rioxarray  # noqa: F401 — registers .rio accessor
 import xarray as xr
 from fastfuels_core.allometry.crown_ratio import estimate_crown_base_height
+from shapely.geometry import box
 from standgen.handlers import pim
 from standgen.handlers.pim import (
     filter_and_convert_tree_table,
     raster_to_plots_gdf,
 )
+
+from .conftest import BASE_INVENTORY_COLUMNS
 
 
 @pytest.fixture
@@ -323,3 +327,59 @@ class TestCrownBaseHeightModel:
                 crown_base_model="toney_reeves_2009",
             )
         assert captured["model"] == "toney_reeves_2009"
+
+
+def test_creation_rule_adds_live_fuel_moisture(
+    monkeypatch, sample_dataset, sample_tree_table
+):
+    """A creation rule can fill the column, which TreeMap does not provide."""
+    saved = {}
+
+    def fake_save(inventory_id, ddf, columns, *args):
+        saved.update(df=ddf.compute(), columns=columns)
+        return "gs://test", {"live_fuel_moisture": {"count": 1}}, None
+
+    monkeypatch.setattr(pim, "load_tree_table", lambda *a: sample_tree_table)
+    monkeypatch.setattr(pim, "save_parquet_with_summary", fake_save)
+    result = pim.expand_plots(
+        {
+            "id": "inv-1",
+            "type": "tree",
+            "columns": BASE_INVENTORY_COLUMNS,
+            "modifications": [
+                {
+                    "conditions": [
+                        {
+                            "attribute": "fia_species_code",
+                            "operator": "eq",
+                            "value": 202,
+                        }
+                    ],
+                    "actions": [
+                        {
+                            "attribute": "live_fuel_moisture",
+                            "modifier": "replace",
+                            "value": 110,
+                        }
+                    ],
+                }
+            ],
+        },
+        raster_to_plots_gdf(sample_dataset, "tm_id"),
+        "2022",
+        gpd.GeoDataFrame(
+            geometry=[box(499985, 4499985, 500075, 4500045)], crs="EPSG:32610"
+        ),
+        lambda *a, **k: None,
+        seed=1,
+        point_process="inhomogeneous_poisson",
+    )
+
+    df = saved["df"]
+    matched = df["fia_species_code"] == 202
+    assert 0 < matched.sum() < len(df)
+    assert (df.loc[matched, "live_fuel_moisture"] == 110).all()
+    assert df.loc[~matched, "live_fuel_moisture"].isna().all()
+    column = {"key": "live_fuel_moisture", "type": "continuous", "unit": "%"}
+    assert saved["columns"] == [*BASE_INVENTORY_COLUMNS, column]
+    assert result["columns"][-1] == {**column, "summary": {"count": 1}}

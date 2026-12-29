@@ -587,6 +587,58 @@ class TestHandleChmCrownSegmentation:
         assert exc_info.value.code == "INVALID_SEGMENTATION_PARAMS"
 
 
+class TestHandleChmLiveFuelMoisture:
+    @patch("standgen.handlers.chm.count_inventory_rows", return_value=2)
+    @patch("standgen.handlers.chm.get_document")
+    @patch("standgen.handlers.chm.load_grid")
+    @patch("standgen.handlers.chm.save_parquet_with_summary")
+    @patch("standgen.handlers.chm.fixed_window_filter")
+    def test_creation_rule_adds_the_column(
+        self,
+        mock_filter,
+        mock_save,
+        mock_load,
+        mock_get,
+        _mock_count,
+        mock_inventory_lmf,
+        mock_domain_gdf,
+        mock_trees_ddf,
+    ):
+        """A creation rule can fill the column, which a CHM does not provide."""
+        TestHandleChm()._setup_mock_grid(mock_get, mock_load)
+        mock_filter.return_value = mock_trees_ddf
+        stats = {"live_fuel_moisture": {"count": 1}}
+        mock_save.return_value = ("gs://test", stats, None)
+        mock_inventory_lmf["modifications"] = [
+            {
+                "conditions": [
+                    {"attribute": "height", "operator": "gt", "value": 20.0}
+                ],
+                "actions": [
+                    {
+                        "attribute": "live_fuel_moisture",
+                        "modifier": "replace",
+                        "value": 110,
+                    }
+                ],
+            }
+        ]
+        result = handle_chm(
+            mock_inventory_lmf,
+            mock_inventory_lmf["source"],
+            mock_domain_gdf,
+            MagicMock(),
+        )
+
+        _, ddf, columns, *_ = mock_save.call_args[0]
+        df = ddf.compute()
+        np.testing.assert_array_equal(df["height"], [15.0, 25.0])
+        np.testing.assert_array_equal(df["live_fuel_moisture"], [np.nan, 110.0])
+        column = {"key": "live_fuel_moisture", "type": "continuous", "unit": "%"}
+        assert columns == [*CHM_INVENTORY_COLUMNS, column]
+        assert result["columns"][-1] == {**column, "summary": {"count": 1}}
+
+
 class TestCountLabels:
     @pytest.mark.parametrize("chunks", [None, 1, 3, 8])
     def test_matches_bincount(self, chunks):

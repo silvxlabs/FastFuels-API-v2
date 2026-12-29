@@ -9,13 +9,18 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from treevox.errors import ProcessingError
-from treevox.handlers import duet, leaflux, voxelize
+from treevox.handlers import duet, leaflux, lfmc, voxelize
 
 # Every handler returns an object carrying `gcs_path`, `georeference`, and
-# `chunk_shape`; main.py needs nothing else. Voxelize's and leaflux's
+# `chunk_shape`; main.py needs nothing else. Voxelize's, leaflux's and lfmc's
 # georeferences are 3D and DUET's is 2D, since DUET reads a canopy and writes a
 # surface.
-HandlerResult = voxelize.VoxelizationResult | duet.DuetResult | leaflux.LeafluxResult
+HandlerResult = (
+    voxelize.VoxelizationResult
+    | duet.DuetResult
+    | leaflux.LeafluxResult
+    | lfmc.LfmcResult
+)
 
 
 def dispatch_handler(
@@ -33,6 +38,8 @@ def dispatch_handler(
             return duet.duet_grid(grid, domain_gdf, progress)
         case ("irradiance", "grid", "solar"):
             return leaflux.run_leaflux(grid, domain_gdf, progress)
+        case ("lfmc", "grid", "canopy"):
+            return lfmc.compute_lfmc(grid, domain_gdf, progress)
         case _:
             raise ProcessingError(
                 code="UNKNOWN_SOURCE",
@@ -40,7 +47,8 @@ def dispatch_handler(
                 suggestion=(
                     "Supported sources today: "
                     "(operation='voxelize', input='inventory', entity='tree'), "
-                    "(operation='duet', input='grid', entity='tree'), and "
-                    "(operation='irradiance', input='grid', entity='solar')."
+                    "(operation='duet', input='grid', entity='tree'), "
+                    "(operation='irradiance', input='grid', entity='solar'), and "
+                    "(operation='lfmc', input='grid', entity='canopy')."
                 ),
             )

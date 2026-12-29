@@ -94,6 +94,7 @@ def _trees(n: int, seed: int, with_id: bool = True) -> pd.DataFrame:
                 2
             ),
             "plot_id": rng.integers(1, 5000, n),
+            "live_fuel_moisture": masked(rng.uniform(40, 250, n).round(1), 0.1),
         }
     )
     return df if with_id else df.drop(columns="tree_id")

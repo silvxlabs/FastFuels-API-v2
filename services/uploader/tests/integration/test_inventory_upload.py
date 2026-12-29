@@ -291,6 +291,50 @@ class TestCsvUpload:
             delete_document(INVENTORIES_COLLECTION, inventory_id)
             delete_document(DOMAINS_COLLECTION, domain_id)
 
+    def test_csv_with_live_fuel_moisture_preserves_values(self):
+        """A mapped live_fuel_moisture column is recorded and stored, nulls kept."""
+        inventory_id = f"test-{uuid4().hex}"
+        domain_id = f"test-{uuid4().hex}"
+
+        domain_doc = _load_domain_doc(domain_id)
+        set_document(DOMAINS_COLLECTION, domain_id, domain_doc)
+
+        object_name = _upload_csv(
+            inventory_id,
+            SAMPLE_X,
+            SAMPLE_Y,
+            SAMPLE_HEIGHT,
+            extra={"LFMC_pct": [87.5, None, 250.0]},
+        )
+        inv_doc = _make_inventory_doc(
+            inventory_id, domain_id, "csv", col_map={"live_fuel_moisture": "LFMC_pct"}
+        )
+        inv_doc["source"]["object_name"] = object_name
+        set_document(INVENTORIES_COLLECTION, inventory_id, inv_doc)
+
+        try:
+            handle_inventory(inventory_id, UPLOADS_BUCKET, object_name, inv_doc)
+            _, snap = get_document(INVENTORIES_COLLECTION, inventory_id)
+            result = snap.to_dict()
+            assert result["status"] == "completed"
+            [column] = [
+                c for c in result["columns"] if c["key"] == "live_fuel_moisture"
+            ]
+            assert column["type"] == "continuous"
+            assert column["unit"] == "%"
+            assert column["summary"]["null_count"] == 1
+
+            stored = _read_inventory(inventory_id)["live_fuel_moisture"].tolist()
+            assert stored[0] == 87.5
+            assert pd.isna(stored[1])
+            assert stored[2] == 250.0
+        finally:
+            gcs_path = f"gs://{INVENTORIES_BUCKET}/{inventory_id}"
+            if exists(gcs_path):
+                delete_directory(gcs_path)
+            delete_document(INVENTORIES_COLLECTION, inventory_id)
+            delete_document(DOMAINS_COLLECTION, domain_id)
+
     def test_csv_with_column_mapping_completes(self):
         """CSV with custom column names and a mapping produces status=completed."""
         inventory_id = f"test-{uuid4().hex}"

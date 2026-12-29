@@ -52,7 +52,7 @@ def validate_source_size(grid_data: dict, grid_id: str) -> None:
 
     Raises:
         HTTPException(422): If the grid's horizontal cells are larger than 2 m,
-            or it has more than 600,000 of them.
+            or it has more than 400,000 of them.
     """
     georeference = grid_data["georeference"]
     a, b, _, d, e, _ = georeference["transform"]
@@ -127,7 +127,7 @@ async def create_duet_grid(
 
     - **source_grid_id**: (required) A completed 3D tree grid carrying the
       `bulk_density.foliage.live`, `spcd`, and `fuel_moisture.live` bands,
-      with at most 600,000 horizontal cells (2.4 km² at 2 m, 0.6 km² at 1 m).
+      with at most 400,000 horizontal cells (1.6 km² at 2 m, 0.4 km² at 1 m).
       Its horizontal cells must be 2 m or smaller.
       Create one with `POST /grids/voxelize/inventory/tree`, requesting those
       three bands — `spcd` in particular is not voxelized by default.

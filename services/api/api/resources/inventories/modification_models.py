@@ -58,6 +58,9 @@ EQUALITY_ONLY_ATTRIBUTES = {
 # tree_id range: 1 … the int32 maximum (the voxel `tree_id` band uses 0 as nodata).
 MAX_TREE_ID = 2_147_483_647
 
+# Species codes are stored as 64-bit integers.
+MAX_SPECIES_CODE = 2**63 - 1
+
 
 class InventoryModificationCondition(BaseModel):
     """Condition that checks a tree attribute against a value.
@@ -254,14 +257,17 @@ class InventoryModificationAction(BaseModel):
 
     @model_validator(mode="after")
     def validate_value_is_a_number(self):
-        """Every attribute is a number, and a species code is a whole number."""
+        """Every attribute is a number, and a species code is a whole number
+        that fits its column."""
         if isinstance(self.value, str):
             raise ValueError(f"value must be a number, got {self.value!r}")
-        if (
-            self.attribute == InventoryAttribute.fia_species_code
-            and not float(self.value).is_integer()
-        ):
-            raise ValueError(f"fia_species_code needs a whole number, got {self.value}")
+        if self.attribute == InventoryAttribute.fia_species_code:
+            if isinstance(self.value, float) and not self.value.is_integer():
+                raise ValueError(
+                    f"fia_species_code needs a whole number, got {self.value}"
+                )
+            if abs(self.value) > MAX_SPECIES_CODE:
+                raise ValueError("fia_species_code is too large to store")
         return self
 
     @model_validator(mode="after")

@@ -220,6 +220,14 @@ class TestInventoryModificationAction:
                 attribute="fia_species_code", modifier="replace", value=122.5
             )
 
+    @pytest.mark.parametrize("value", [2**63, 1e19, -1e19, 10**400])
+    def test_species_code_too_large_to_store_rejected(self, value):
+        """The column stores 64-bit integers."""
+        with pytest.raises(ValidationError, match="too large"):
+            InventoryModificationAction(
+                attribute="fia_species_code", modifier="replace", value=value
+            )
+
     @pytest.mark.parametrize("value", [122, 122.0])
     def test_whole_species_code_accepted(self, value):
         action = InventoryModificationAction(

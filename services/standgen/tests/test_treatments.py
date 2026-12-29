@@ -298,6 +298,30 @@ class TestApplySingleTreatmentBasalArea:
         assert len(result) == len(sample_df)
 
 
+class TestBasalAreaWithoutRemovalsKeepsColumns:
+    """A stand already at or below its target loses no trees and gains no columns
+    (#893)."""
+
+    @pytest.mark.parametrize("method", ["from_below", "from_above", "proportional"])
+    @pytest.mark.parametrize(
+        "conditions",
+        [[], [_within(box(0.5, 0.5, 3.5, 3.5))]],
+        ids=["whole_inventory", "area"],
+    )
+    def test_columns_are_unchanged(self, sample_df, domain_gdf, conditions, method):
+        treatment = {
+            "metric": "basal_area",
+            "method": method,
+            "value": 1000.0,  # m²/ha, far above the stand and the area
+            "conditions": conditions,
+        }
+        result = apply_treatments(
+            _ddf(sample_df), [treatment], domain_gdf, seed=0
+        ).compute()
+        assert len(result) == len(sample_df)
+        assert list(result.columns) == list(sample_df.columns)
+
+
 class TestApplyTreatments:
     def test_empty_treatments_noop(self, sample_df, domain_gdf):
         result = apply_treatments(_ddf(sample_df), [], domain_gdf, seed=0)

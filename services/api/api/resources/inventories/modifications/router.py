@@ -84,7 +84,7 @@ async def apply_modifications(
 
     **Attribute conditions** compare a single tree attribute against a value:
     - `attribute`: one of `dbh` (cm), `height` (m), `crown_base_height` (m),
-      `fia_species_code`, `tree_id`
+      `live_fuel_moisture` (%, takes no `unit`), `fia_species_code`, `tree_id`
     - `operator`: `eq`, `ne`, `gt`, `lt`, `ge`, `le`
       (`fia_species_code` and `tree_id` only support `eq`/`ne`)
     - `value`: number, string, or list for `eq`/`ne`
@@ -132,13 +132,15 @@ async def apply_modifications(
 
     - `{"modifier": "remove"}` — remove matching trees (must be sole action)
     - `{"attribute": "...", "modifier": "multiply|divide|add|subtract|replace", "value": ...}`
-      (`fia_species_code` only supports `replace`)
+      (`fia_species_code` and `live_fuel_moisture` only support `replace`, and
+      `live_fuel_moisture` must be above 0)
     - `unit` on actions converts the value before applying
 
     ## Missing columns
 
     Some inventories do not have every attribute. For example, an inventory
-    made from a CHM has no `dbh`. A rule that tests a missing column, or changes
+    made from a CHM has no `dbh`, and an inventory has `live_fuel_moisture` only
+    if you upload or set it. A rule that tests a missing column, or changes
     it with `multiply`, `divide`, `add` or `subtract`, is rejected with 422. A
     `replace` action can set a missing column: the trees it does not select
     stay empty, and the rules after it can use the column. A condition never

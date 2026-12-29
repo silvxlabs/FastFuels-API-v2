@@ -93,9 +93,10 @@ async def create_chm_inventory(
       Requires a CHM cell size of 2 m or finer. Default parameters are
       provisional.
     - **modifications**: (optional) Modifications to apply after stem extraction.
-      The extracted trees have no `dbh`, `crown_base_height` or
-      `fia_species_code`. A rule that reads one of them is rejected with 422,
-      unless an earlier rule sets it with a `replace` action.
+      The extracted trees have no `dbh`, `crown_base_height`,
+      `fia_species_code` or `live_fuel_moisture`. A rule that reads one of them
+      is rejected with 422, unless an earlier rule sets it with a `replace`
+      action.
     - **treatments**: (optional) Treatments to apply after modifications. CHM
       extraction produces no diameter or species, so only a `crown_spacing`
       treatment with `rank_by: height` and

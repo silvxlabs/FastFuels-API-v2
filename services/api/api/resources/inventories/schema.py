@@ -153,6 +153,11 @@ CHM_INVENTORY_COLUMNS = [
 # inventory by crown segmentation; uploads may carry it too.
 CROWN_RADIUS_COLUMN = Column(key="crown_radius", type=ColumnType.continuous, unit="m")
 
+# Per-tree live fuel moisture (%). Only the user fills it, by upload or by an edit.
+LIVE_FUEL_MOISTURE_COLUMN = Column(
+    key="live_fuel_moisture", type=ColumnType.continuous, unit="%"
+)
+
 
 class FIASpeciesGroupShare(BaseModel):
     """Basal area share for a single FIA species group."""

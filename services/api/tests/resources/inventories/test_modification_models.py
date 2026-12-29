@@ -8,6 +8,7 @@ InventoryModificationAction, RemoveAction, and InventoryModification.
 import pytest
 from api.resources.inventories.modification_models import (
     ATTRIBUTE_UNITS,
+    MAX_LIVE_FUEL_MOISTURE,
     InventoryAttribute,
     InventoryExpressionCondition,
     InventoryFeatureSpatialCondition,
@@ -33,6 +34,7 @@ class TestInventoryAttribute:
         assert InventoryAttribute.crown_base_height == "crown_base_height"
         assert "crown_ratio" not in set(InventoryAttribute)
         assert InventoryAttribute.fia_species_code == "fia_species_code"
+        assert InventoryAttribute.live_fuel_moisture == "live_fuel_moisture"
 
     def test_attribute_units_keys_match(self):
         for attr in InventoryAttribute:
@@ -757,3 +759,65 @@ class TestSpeciesCodeActions:
         )
         assert action.modifier == "replace"
         assert action.value == 202
+
+
+class TestLiveFuelMoisture:
+    """Edits set `live_fuel_moisture` to a value above 0, and nothing else (#870)."""
+
+    @pytest.mark.parametrize("request_name", REQUEST_BUILDERS)
+    @pytest.mark.parametrize("value", [90, 87.5, 250, MAX_LIVE_FUEL_MOISTURE])
+    def test_replace_accepted(self, request_name, value):
+        action = {
+            "attribute": "live_fuel_moisture",
+            "modifier": "replace",
+            "value": value,
+        }
+        request = REQUEST_BUILDERS[request_name]([{"actions": action}])
+        assert request.modifications[0].actions[0].value == value
+
+    @pytest.mark.parametrize("request_name", REQUEST_BUILDERS)
+    @pytest.mark.parametrize("modifier", ["add", "subtract", "multiply", "divide"])
+    def test_other_modifiers_rejected(self, request_name, modifier):
+        action = {"attribute": "live_fuel_moisture", "modifier": modifier, "value": 2}
+        with pytest.raises(ValidationError, match="supports only 'replace'"):
+            REQUEST_BUILDERS[request_name]([{"actions": action}])
+
+    @pytest.mark.parametrize(
+        "value",
+        [0, -5, 1e39, 10**400, float("inf"), float("nan")],
+        ids=["zero", "negative", "over_float32", "huge_integer", "infinity", "nan"],
+    )
+    def test_value_out_of_range_rejected(self, value):
+        """Grids store moisture as 32-bit floats, where 1e39 is infinity."""
+        with pytest.raises(ValidationError, match="live_fuel_moisture must be above 0"):
+            InventoryModificationAction(
+                attribute="live_fuel_moisture", modifier="replace", value=value
+            )
+
+    def test_text_rejected(self):
+        with pytest.raises(ValidationError, match="must be a number"):
+            InventoryModificationAction(
+                attribute="live_fuel_moisture", modifier="replace", value="90"
+            )
+
+    def test_unit_rejected(self):
+        """The value is always in percent."""
+        with pytest.raises(ValidationError, match="not supported"):
+            InventoryModificationAction(
+                attribute="live_fuel_moisture", modifier="replace", value=90, unit="%"
+            )
+        with pytest.raises(ValidationError, match="not supported"):
+            InventoryModificationCondition(
+                attribute="live_fuel_moisture", operator="lt", value=90, unit="%"
+            )
+
+    @pytest.mark.parametrize("operator", ["eq", "ne", "gt", "lt", "ge", "le"])
+    def test_condition_accepted(self, operator):
+        condition = InventoryModificationCondition(
+            attribute="live_fuel_moisture", operator=operator, value=90
+        )
+        assert condition.value == 90
+
+    def test_not_allowed_in_expressions(self):
+        with pytest.raises(ValidationError, match="disallowed name"):
+            InventoryExpressionCondition(expression="live_fuel_moisture < 90")

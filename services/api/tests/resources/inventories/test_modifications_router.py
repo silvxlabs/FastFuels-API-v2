@@ -700,6 +700,78 @@ class TestApplyModificationsInPlace:
         )
         assert doc["pending_modifications"][-1]["actions"] == [{**action, "unit": None}]
 
+    def test_live_fuel_moisture_needs_a_value_first(
+        self, client, domain_for_testing, source_inventory, firestore_client
+    ):
+        """A rule can test the column only after another rule sets it (#870)."""
+        route = self.route(domain_for_testing["id"], source_inventory["id"])
+        doc_ref = firestore_client.collection(INVENTORIES_COLLECTION).document(
+            source_inventory["id"]
+        )
+        set_dry = {
+            "conditions": {
+                "attribute": "fia_species_code",
+                "operator": "eq",
+                "value": 122,
+            },
+            "actions": {
+                "attribute": "live_fuel_moisture",
+                "modifier": "replace",
+                "value": 80,
+            },
+        }
+        remove_dry = {
+            "conditions": {
+                "attribute": "live_fuel_moisture",
+                "operator": "lt",
+                "value": 90,
+            },
+            "actions": {"modifier": "remove"},
+        }
+
+        response = client.post(route, json={"modifications": [remove_dry, set_dry]})
+        assert response.status_code == 422
+        assert "`live_fuel_moisture`" in response.json()["detail"]
+        doc = doc_ref.get().to_dict()
+        assert doc["status"] == "completed"
+        assert not doc.get("pending_modifications")
+
+        response = client.post(route, json={"modifications": [set_dry, remove_dry]})
+        assert response.status_code == 200, response.json()
+        assert len(doc_ref.get().to_dict()["pending_modifications"]) == 2
+
+    @pytest.mark.parametrize(
+        "action",
+        [
+            {"modifier": "replace", "value": 0},
+            {"modifier": "replace", "value": 1e39},
+            {"modifier": "multiply", "value": 0.9},
+        ],
+        ids=["zero", "over_float32", "multiply"],
+    )
+    def test_invalid_live_fuel_moisture_returns_422_and_queues_nothing(
+        self, client, domain_for_testing, source_inventory, firestore_client, action
+    ):
+        response = client.post(
+            self.route(domain_for_testing["id"], source_inventory["id"]),
+            json={
+                "modifications": [
+                    {"actions": {"attribute": "live_fuel_moisture", **action}}
+                ]
+            },
+        )
+        assert response.status_code == 422
+        assert "live_fuel_moisture" in response.text
+
+        doc = (
+            firestore_client.collection(INVENTORIES_COLLECTION)
+            .document(source_inventory["id"])
+            .get()
+            .to_dict()
+        )
+        assert doc["status"] == "completed"
+        assert not doc.get("pending_modifications")
+
 
 # Feature-based spatial conditions (issue #276 — end-to-end through the
 # in-place modifications endpoint).

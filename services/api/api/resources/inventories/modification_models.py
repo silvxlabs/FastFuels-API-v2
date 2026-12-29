@@ -4,7 +4,8 @@ api/v2/resources/inventories/modifications.py
 Modification schemas for tree inventories.
 
 Provides condition/action models for filtering and modifying tree attributes
-(dbh, height, crown_base_height, fia_species_code; tree_id in conditions only).
+(dbh, height, crown_base_height, fia_species_code, live_fuel_moisture; tree_id in
+conditions only).
 Supports optional unit conversion via pint for conditions and actions.
 """
 
@@ -35,6 +36,7 @@ class InventoryAttribute(StrEnum):
     crown_base_height = "crown_base_height"
     fia_species_code = "fia_species_code"
     tree_id = "tree_id"
+    live_fuel_moisture = "live_fuel_moisture"
 
 
 # Native units for each attribute (used for pint dimensional compatibility checks)
@@ -44,6 +46,7 @@ ATTRIBUTE_UNITS = {
     "crown_base_height": "m",
     "fia_species_code": None,
     "tree_id": None,
+    "live_fuel_moisture": None,
 }
 
 # Attributes allowed in expressions (excludes categorical fia_species_code, tree_id)
@@ -60,6 +63,9 @@ MAX_TREE_ID = 2_147_483_647
 
 # Species codes are stored as 64-bit integers.
 MAX_SPECIES_CODE = 2**63 - 1
+
+# Grids store moisture as 32-bit floats. A larger value becomes infinity.
+MAX_LIVE_FUEL_MOISTURE = 3.4028234663852886e38
 
 
 class InventoryModificationCondition(BaseModel):
@@ -223,8 +229,9 @@ class InventoryModificationAction(BaseModel):
     attribute: InventoryAttribute = Field(
         ...,
         description=(
-            "The tree attribute to change. `fia_species_code` supports only "
-            "`replace`. `tree_id` cannot be changed."
+            "The tree attribute to change. `fia_species_code` and "
+            "`live_fuel_moisture` support only `replace`. `tree_id` cannot be "
+            "changed."
         ),
     )
     modifier: Modifier = Field(
@@ -239,8 +246,9 @@ class InventoryModificationAction(BaseModel):
     value: int | float | str = Field(
         ...,
         description=(
-            "The value to use with the modifier. Must be a number, and a whole "
-            "number for `fia_species_code`."
+            "The value to use with the modifier. Must be a number: a whole "
+            "number for `fia_species_code`, and a percent above 0 for "
+            "`live_fuel_moisture`."
         ),
     )
     unit: str | None = Field(
@@ -285,6 +293,23 @@ class InventoryModificationAction(BaseModel):
                 )
             if abs(self.value) > MAX_SPECIES_CODE:
                 raise ValueError("fia_species_code is too large to store")
+        return self
+
+    @model_validator(mode="after")
+    def validate_live_fuel_moisture(self):
+        """live_fuel_moisture can only be set, to a value that is above 0 and
+        that a grid can store."""
+        if self.attribute != InventoryAttribute.live_fuel_moisture:
+            return self
+        if self.modifier != Modifier.replace:
+            raise ValueError(
+                f"live_fuel_moisture supports only 'replace', got '{self.modifier}'"
+            )
+        if not 0 < self.value <= MAX_LIVE_FUEL_MOISTURE:
+            raise ValueError(
+                "live_fuel_moisture must be above 0 and at most "
+                f"{MAX_LIVE_FUEL_MOISTURE}"
+            )
         return self
 
     @model_validator(mode="after")

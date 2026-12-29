@@ -708,3 +708,22 @@ class TestCrownRatioNotAnAttribute:
         message = str(exc.value)
         assert "crown_ratio" in message
         assert "crown_base_height" in message
+
+
+class TestSpeciesCodeActions:
+    """A species code is a label, so `replace` is the only change allowed (#883)."""
+
+    @pytest.mark.parametrize("request_name", REQUEST_BUILDERS)
+    @pytest.mark.parametrize("modifier", ["add", "subtract", "multiply", "divide"])
+    def test_requests_reject_math(self, request_name, modifier):
+        """The error says what to do instead."""
+        action = {"attribute": "fia_species_code", "modifier": modifier, "value": 2}
+        with pytest.raises(ValidationError, match="Use 'replace' to set a new code"):
+            REQUEST_BUILDERS[request_name]([{"actions": action}])
+
+    def test_replace_accepted(self):
+        action = InventoryModificationAction(
+            attribute="fia_species_code", modifier="replace", value=202
+        )
+        assert action.modifier == "replace"
+        assert action.value == 202

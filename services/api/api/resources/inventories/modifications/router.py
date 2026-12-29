@@ -129,6 +129,7 @@ async def apply_modifications(
 
     - `{"modifier": "remove"}` — remove matching trees (must be sole action)
     - `{"attribute": "...", "modifier": "multiply|divide|add|subtract|replace", "value": ...}`
+      (`fia_species_code` only supports `replace`)
     - `unit` on actions converts the value before applying
 
     ## Response

@@ -534,6 +534,55 @@ class TestApplyModificationsInPlace:
         )
         assert response.status_code == 422
 
+    @pytest.mark.parametrize("modifier", ["add", "subtract", "multiply", "divide"])
+    def test_math_on_species_code_returns_422_and_queues_nothing(
+        self, client, domain_for_testing, source_inventory, firestore_client, modifier
+    ):
+        """A queued rule that cannot run would fail every later edit (#883)."""
+        response = client.post(
+            self.route(domain_for_testing["id"], source_inventory["id"]),
+            json={
+                "modifications": [
+                    {
+                        "actions": {
+                            "attribute": "fia_species_code",
+                            "modifier": modifier,
+                            "value": 2,
+                        },
+                    }
+                ]
+            },
+        )
+        assert response.status_code == 422
+        assert "Use 'replace' to set a new code" in response.text
+
+        doc = (
+            firestore_client.collection(INVENTORIES_COLLECTION)
+            .document(source_inventory["id"])
+            .get()
+            .to_dict()
+        )
+        assert doc["status"] == "completed"
+        assert not doc.get("pending_modifications")
+
+    def test_replace_species_code_is_queued(
+        self, client, domain_for_testing, source_inventory, firestore_client
+    ):
+        action = {"attribute": "fia_species_code", "modifier": "replace", "value": 202}
+        response = client.post(
+            self.route(domain_for_testing["id"], source_inventory["id"]),
+            json={"modifications": [{"actions": action}]},
+        )
+        assert response.status_code == 200, response.json()
+
+        doc = (
+            firestore_client.collection(INVENTORIES_COLLECTION)
+            .document(source_inventory["id"])
+            .get()
+            .to_dict()
+        )
+        assert doc["pending_modifications"][-1]["actions"] == [{**action, "unit": None}]
+
 
 # Feature-based spatial conditions (issue #276 — end-to-end through the
 # in-place modifications endpoint).

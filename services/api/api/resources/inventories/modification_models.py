@@ -217,7 +217,10 @@ class InventoryModificationAction(BaseModel):
 
     attribute: InventoryAttribute = Field(
         ...,
-        description="The tree attribute to change. `tree_id` cannot be changed.",
+        description=(
+            "The tree attribute to change. `fia_species_code` supports only "
+            "`replace`. `tree_id` cannot be changed."
+        ),
     )
     modifier: Modifier = Field(
         ...,
@@ -235,6 +238,20 @@ class InventoryModificationAction(BaseModel):
         default=None,
         description="Optional pint-compatible unit for the value.",
     )
+
+    @field_validator("modifier")
+    @classmethod
+    def validate_species_modifier(cls, v, info):
+        """fia_species_code is a label, so it only supports replace."""
+        if (
+            info.data.get("attribute") == InventoryAttribute.fia_species_code
+            and v != Modifier.replace
+        ):
+            raise ValueError(
+                f"fia_species_code is a label, so '{v}' has no meaning. "
+                f"Use 'replace' to set a new code"
+            )
+        return v
 
     @field_validator("attribute")
     @classmethod

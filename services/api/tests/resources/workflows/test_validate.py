@@ -89,7 +89,8 @@ class TestCheckPath:
         ],
     )
     def test_accepts_calls_that_make_one_result(self, path, braces):
-        assert self.check(BASE + path) == braces
+        parameters = self.check(BASE + path)
+        assert {name for name, value in parameters.items() if "{" in value} == braces
 
     def test_rejects_another_domain(self):
         detail = self.reject("/v2/domains/0000/inventories/tree/chm")
@@ -183,12 +184,11 @@ class TestCheckBody:
 
 class TestCheckEdgeFields:
     def check(self, body, fields, braces=frozenset()):
-        check_edge_fields(NODE, braces, body, [edge(f) for f in fields])
+        parameters = {name: f"{{{name}}}" for name in braces}
+        check_edge_fields(NODE, parameters, body, [edge(f) for f in fields])
 
     def reject(self, body, fields, braces=frozenset()):
-        detail = rejected(
-            check_edge_fields, NODE, braces, body, [edge(f) for f in fields]
-        )
+        detail = rejected(self.check, body, fields, braces)
         assert detail.startswith(NODE)
         return detail
 
@@ -358,6 +358,36 @@ class TestResolveLabels:
 )
 def test_node_label(name, position, label):
     assert node_label({"id": "a1", "name": name}, position) == label
+
+
+class TestCheckNode:
+    def node(self, inventory_id, *fields):
+        return {
+            "path": f"{BASE}/inventories/{inventory_id}/exports/csv",
+            "body": {},
+            "edges": [edge(field) for field in fields],
+        }
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [("inventory_id", "5d0c"), ("format", "csv"), ("domain_id", DOMAIN_ID)],
+    )
+    def test_rejects_an_edge_where_the_path_has_a_value(self, field, value):
+        """The edge would fill nothing, and look as if it did."""
+        detail = rejected(
+            check_node, NODE, self.node("5d0c", field), DOMAIN_ID, app.routes
+        )
+        assert detail.startswith(NODE)
+        assert f"'{field}'" in detail
+        assert f"'{value}'" in detail
+        assert "path" in detail
+
+    def test_accepts_a_real_id_without_an_edge(self):
+        check_node(NODE, self.node("5d0c"), DOMAIN_ID, app.routes)
+
+    def test_accepts_an_edge_that_fills_a_brace(self):
+        node = self.node("{inventory_id}", "inventory_id")
+        check_node(NODE, node, DOMAIN_ID, app.routes)
 
 
 @pytest.mark.parametrize(

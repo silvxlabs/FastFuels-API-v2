@@ -72,10 +72,11 @@ def _match_route(
 
 def check_path(
     node: str, path: str, domain_id: str, routes: Iterable[BaseRoute]
-) -> set[str]:
+) -> dict[str, str]:
     """Check that ``path`` is a call that can be a node of this domain.
 
-    Returns the names that the path holds in braces, which edges fill.
+    Returns the path parameters. Edges fill the ones whose value is their own
+    name in braces.
     """
     if not _PATH_CHARACTERS.issuperset(path):
         _reject(
@@ -98,7 +99,6 @@ def check_path(
             f"this workflow belongs to domain {domain_id!r}."
         )
 
-    braces = set()
     for name, value in parameters.items():
         if "{" not in value and "}" not in value:
             continue
@@ -108,8 +108,7 @@ def check_path(
                 "can mark only the ID of a result that does not exist yet, with "
                 "the name that the endpoint uses, such as {grid_id}."
             )
-        braces.add(name)
-    return braces
+    return parameters
 
 
 def _depth(value: Any) -> int:
@@ -158,20 +157,27 @@ def _is_position(part: str) -> bool:
 
 
 def check_edge_fields(
-    node: str, braces: Collection[str], body: dict, edges: list[dict]
+    node: str, parameters: dict[str, str], body: dict, edges: list[dict]
 ) -> None:
     """Check that each edge has a free place to fill.
 
     Fills a copy of the body in field order, so edges that build a list together
-    are accepted in any order. An edge that names a brace fills the path instead.
+    are accepted in any order. An edge that names a path parameter fills the path
+    instead, so the path must hold that name in braces.
     """
     fields = [edge["field"] for edge in edges]
     for field in fields:
         if fields.count(field) > 1:
             _reject(f"{node}: two edges fill the field {field!r}.")
+        if field in parameters and "{" not in parameters[field]:
+            _reject(
+                f"{node}: an edge fills {field!r}, but the path already has the "
+                f"value {parameters[field]!r} there. Remove the edge, or put the "
+                "name in braces in the path."
+            )
 
     filled = deepcopy(body)
-    for field in sorted(set(fields) - set(braces), key=_field_order):
+    for field in sorted(set(fields) - parameters.keys(), key=_field_order):
         _fill(node, filled, field)
 
 
@@ -229,9 +235,9 @@ def check_node(
     node: str, data: dict, domain_id: str, routes: Iterable[BaseRoute]
 ) -> None:
     """Check the path, the body and the edge fields of one node."""
-    braces = check_path(node, data["path"], domain_id, routes)
+    parameters = check_path(node, data["path"], domain_id, routes)
     check_body(node, data["body"])
-    check_edge_fields(node, braces, data["body"], data["edges"])
+    check_edge_fields(node, parameters, data["body"], data["edges"])
 
 
 def check_sources(node: str, edges: list[dict], node_ids: Collection[str]) -> None:

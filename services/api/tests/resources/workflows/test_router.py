@@ -138,6 +138,17 @@ class TestCreateWorkflow:
         assert response.status_code == 422
         assert "source_grid_id" in response.json()["detail"]
 
+    def test_rejects_an_edge_where_the_path_has_an_id(self, workflow_env):
+        _, domain_id, create = workflow_env
+        path = f"/v2/domains/{domain_id}/grids/5d0c/duplicate"
+        nodes = [
+            node(domain_id, temp_id="a"),
+            node(domain_id, path=path, edges=[edge("a", "grid_id")]),
+        ]
+        response = create({"nodes": nodes})
+        assert response.status_code == 422
+        assert "'grid_id'" in response.json()["detail"]
+
     def test_rejects_a_body_with_nan(self, workflow_env):
         client, domain_id, _ = workflow_env
         response = client.post(

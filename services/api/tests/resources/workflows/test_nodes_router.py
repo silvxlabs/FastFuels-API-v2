@@ -145,6 +145,30 @@ class TestUpdateNode:
         assert response.status_code == 422
         assert "source_grid_id" in response.json()["detail"]
 
+    def test_real_id_in_the_path_needs_the_edge_removed(self, workflow_env):
+        """A new path alone would leave an edge that fills nothing."""
+        client, domain_id, create = workflow_env
+        grids = f"/v2/domains/{domain_id}/grids"
+        copy = node(
+            domain_id,
+            path=f"{grids}/{{grid_id}}/duplicate",
+            edges=[edge("a", "grid_id")],
+        )
+        workflow = create({"nodes": [node(domain_id, temp_id="a"), copy]}).json()
+        url = f"/domains/{domain_id}/workflows/{workflow['id']}"
+        node_id = workflow["nodes"][1]["id"]
+        before = read_nodes(client, url)
+
+        change = {"path": f"{grids}/5d0c/duplicate"}
+        response = client.patch(f"{url}/nodes/{node_id}", json=change)
+        assert response.status_code == 422
+        assert "'grid_id'" in response.json()["detail"]
+        assert read_nodes(client, url) == before
+
+        response = client.patch(f"{url}/nodes/{node_id}", json={**change, "edges": []})
+        assert response.status_code == 200, response.text
+        assert response.json()["path"] == change["path"]
+
     def test_rejects_an_unknown_source(self, chain):
         client, url, ids = chain
         response = client.patch(

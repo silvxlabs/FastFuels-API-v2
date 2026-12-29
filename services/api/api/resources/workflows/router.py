@@ -305,9 +305,9 @@ async def create_workflow(
     - **404 Not Found**: The domain does not exist or you do not have access.
     - **422 Unprocessable Entity**: The message names the node with the
       problem. For example, a path points to another domain, an edge names a
-      node that does not exist, two edges fill one field, or the nodes form a
-      loop. The bodies are not checked against their endpoints, so you can save
-      an incomplete workflow.
+      node that does not exist, an edge fills a place that already has a value,
+      two edges fill one field, or the nodes form a loop. The bodies are not
+      checked against their endpoints, so you can save an incomplete workflow.
     """
     if request.state.is_guest:
         raise HTTPException(
@@ -510,8 +510,8 @@ async def create_workflow_node(
 
     - **404 Not Found**: The workflow does not exist or you do not have access.
     - **422 Unprocessable Entity**: The path cannot be a node, an edge names a
-      node that is not in this workflow, an edge does not fit the body, or the
-      workflow already has 50 nodes.
+      node that is not in this workflow, an edge does not fit the path or the
+      body, or the workflow already has 50 nodes.
     """
     ref, _ = await get_document_async(
         WORKFLOWS_COLLECTION,
@@ -574,7 +574,8 @@ async def update_workflow_node(
     - **edges**: The new edges. They replace all the edges of the node.
 
     If you change the order of a list in the body, send the edges that point
-    into that list in the same request.
+    into that list in the same request. If you replace a name in braces in the
+    path with a real ID, send the edges without the one that filled it.
 
     To change many nodes, send the requests one after another. Requests for the
     same workflow that arrive together wait for each other.
@@ -588,8 +589,8 @@ async def update_workflow_node(
     - **404 Not Found**: The workflow or the node does not exist, or you do not
       have access.
     - **422 Unprocessable Entity**: The path cannot be a node, an edge names a
-      node that is not in this workflow, an edge does not fit the body, or the
-      nodes would form a loop.
+      node that is not in this workflow, an edge does not fit the path or the
+      body, or the nodes would form a loop.
     """
     ref, _ = await get_document_async(
         WORKFLOWS_COLLECTION,

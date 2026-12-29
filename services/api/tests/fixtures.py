@@ -207,6 +207,7 @@ def make_inventory_data(
         "modifications": [],
         "columns": columns
         or [
+            {"key": "tree_id", "type": "categorical", "unit": None},
             {"key": "x", "type": "continuous", "unit": "m"},
             {"key": "y", "type": "continuous", "unit": "m"},
             {"key": "fia_species_code", "type": "categorical", "unit": None},
@@ -281,6 +282,60 @@ def make_feature_data(
         "tags": tags or [],
         "georeference": georeference
         or {"crs": "EPSG:4326", "bounds": [-120.0, 40.0, -119.0, 41.0]},
+    }
+
+
+def make_workflow_data(
+    domain_id: str,
+    owner_id: str | None = None,
+    name: str = "Test Workflow",
+    description: str = "Test workflow created by fixture",
+    tags: list | None = None,
+) -> dict:
+    """Factory function to create workflow data as stored in Firestore.
+
+    The nodes are not part of it: see ``make_workflow_node_data``.
+    """
+    now = datetime.now(UTC)
+    return {
+        "id": f"test-{uuid.uuid4().hex}",
+        "domain_id": domain_id,
+        "owner_id": owner_id or DEFAULT_OWNER_ID,
+        "name": name,
+        "description": description,
+        "tags": tags or [],
+        "keep_old_results": False,
+        "status": "draft",
+        "created_on": now,
+        "modified_on": now,
+    }
+
+
+def make_workflow_node_data(
+    domain_id: str,
+    name: str = "Test Node",
+    status: str = "waiting",
+    body: dict | None = None,
+    edges: list | None = None,
+) -> dict:
+    """Factory function to create workflow node data as stored in Firestore."""
+    now = datetime.now(UTC)
+    return {
+        "id": f"test-{uuid.uuid4().hex}",
+        "name": name,
+        "group": "topography",
+        "method": "POST",
+        "path": f"/v2/domains/{domain_id}/grids/topography/3dep",
+        "body": json.dumps(body or {}),
+        "auto": True,
+        "edges": edges or [],
+        "status": status,
+        "progress": None,
+        "error": None,
+        "resource_id": None,
+        "resource_type": None,
+        "created_on": now,
+        "modified_on": now,
     }
 
 

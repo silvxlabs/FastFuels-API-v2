@@ -895,6 +895,9 @@ class TestCrownGeometrySource:
         inventory = make_inventory_data(
             domain_id=domain_for_testing["id"], status="completed"
         )
+        inventory["columns"] = [
+            c for c in inventory["columns"] if c["key"] != "tree_id"
+        ]
         doc_ref = firestore_client.collection(INVENTORIES_COLLECTION).document(
             inventory["id"]
         )

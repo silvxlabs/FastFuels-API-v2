@@ -30,7 +30,7 @@ from lib.firestore import DocumentNotFoundError, get_document
 from standgen.columns import generate_tree_ids
 from standgen.modifications import (
     _has_spatial_condition,
-    add_live_fuel_moisture,
+    add_replaced_columns,
     apply_modifications,
     resolve_spatial_conditions,
 )
@@ -192,7 +192,7 @@ def handle_chm(
     # Apply modifications (lazily) before the single write. Resolve spatial-condition
     # geometries once here, off the per-partition path, when any are present.
     modifications = inventory.get("modifications", [])
-    ddf, columns = add_live_fuel_moisture(ddf, inventory["columns"], modifications)
+    ddf, columns = add_replaced_columns(ddf, inventory["columns"], modifications)
     if modifications:
         progress("Applying modifications...", 80)
         if _has_spatial_condition(modifications):

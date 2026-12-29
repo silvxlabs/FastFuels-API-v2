@@ -17,6 +17,12 @@ dry-run switch:
 | Guest resources | a doc owned by an anonymous (guest) uid, a fixed window after creation | doc + artifact (guest domains: doc only) |
 | Stale test resources | a `test-` doc past a short retention window | doc + artifact (test domains: doc only) |
 
+Workflows get a pass of their own at the end of the run. They have no artifact
+and never expire, so only the orphan and stale-test categories apply to them.
+A workflow's nodes are a Firestore subcollection, which Firestore does not
+delete with the workflow, so walle deletes the node docs first and then the
+workflow doc.
+
 Deletion order is GCS-first, then the Firestore doc, so a crash between the two
 leaves the doc behind and the next run re-reaps it — both idempotent. Reads
 (re-checks, owner lookups) are batched through `get_all`, and all deletes are

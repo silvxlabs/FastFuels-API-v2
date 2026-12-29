@@ -213,8 +213,8 @@ class TestApplyInPlaceModifications:
         assert len(result_df) < len(sample_ddf.compute())
 
 
-class TestLiveFuelMoisture:
-    """An edit fills `live_fuel_moisture` in an inventory that lacks it."""
+class TestMissingColumns:
+    """An edit can fill a column that the inventory lacks."""
 
     RULE = {
         "conditions": [{"attribute": "dbh", "operator": "gt", "value": 25.0}],
@@ -249,8 +249,8 @@ class TestLiveFuelMoisture:
     def test_edit_adds_the_column(
         self, tmp_path, base_inventory, sample_ddf, domain_gdf, padded
     ):
-        """`padded`: an upload stores an empty column that its document does
-        not list."""
+        """`padded`: uploads made before #320 store empty columns that their
+        document does not list."""
         if padded:
             sample_ddf = sample_ddf.assign(live_fuel_moisture=np.nan)
         base_inventory["pending_modifications"] = [self.RULE]
@@ -279,6 +279,31 @@ class TestLiveFuelMoisture:
                 "std": 0.0,
             },
         }
+
+    def test_edit_adds_a_typed_code_column(
+        self, tmp_path, base_inventory, sample_ddf, domain_gdf
+    ):
+        """The stored species codes are integers, not floats."""
+        kept = ("x", "y", "height")
+        base_inventory["columns"] = [
+            c for c in BASE_INVENTORY_COLUMNS if c["key"] in kept
+        ]
+        base_inventory["pending_modifications"] = [
+            {
+                "conditions": [],
+                "actions": [
+                    {"attribute": "fia_species_code", "modifier": "replace", "value": 9}
+                ],
+            }
+        ]
+        df, columns = self._run(
+            tmp_path, base_inventory, sample_ddf[list(kept)], domain_gdf
+        )
+        assert df["fia_species_code"].dtype == "Int64"
+        assert (df["fia_species_code"] == 9).all()
+        assert [c["key"] for c in columns] == list(df.columns)
+        assert columns[-1]["type"] == "categorical"
+        assert columns[-1]["summary"]["unique_count"] == 1
 
     def test_other_edits_do_not_add_the_column(
         self, tmp_path, base_inventory, sample_ddf, domain_gdf

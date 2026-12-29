@@ -251,6 +251,36 @@ class TestInventoryModificationAction:
         )
         assert action.value == 2.0
 
+    @pytest.mark.parametrize("attribute", ["dbh", "height", "fia_species_code"])
+    @pytest.mark.parametrize("value", ["122", "PSME"])
+    def test_text_value_rejected(self, attribute, value):
+        """Every attribute is a number, so the job could not store the text."""
+        with pytest.raises(ValidationError, match="must be a number"):
+            InventoryModificationAction(
+                attribute=attribute, modifier="replace", value=value
+            )
+
+    def test_fractional_species_code_rejected(self):
+        with pytest.raises(ValidationError, match="whole number"):
+            InventoryModificationAction(
+                attribute="fia_species_code", modifier="replace", value=122.5
+            )
+
+    @pytest.mark.parametrize("value", [2**63, 1e19, -1e19, 10**400])
+    def test_species_code_too_large_to_store_rejected(self, value):
+        """The column stores 64-bit integers."""
+        with pytest.raises(ValidationError, match="too large"):
+            InventoryModificationAction(
+                attribute="fia_species_code", modifier="replace", value=value
+            )
+
+    @pytest.mark.parametrize("value", [122, 122.0])
+    def test_whole_species_code_accepted(self, value):
+        action = InventoryModificationAction(
+            attribute="fia_species_code", modifier="replace", value=value
+        )
+        assert action.value == 122
+
 
 class TestRemoveAction:
     def test_default_modifier(self):
@@ -776,3 +806,22 @@ class TestTextConditionValue:
         ]
         with pytest.raises(ValidationError, match="must be numbers"):
             REQUEST_BUILDERS[request_name](mods)
+
+
+class TestSpeciesCodeActions:
+    """A species code is a label, so `replace` is the only change allowed (#883)."""
+
+    @pytest.mark.parametrize("request_name", REQUEST_BUILDERS)
+    @pytest.mark.parametrize("modifier", ["add", "subtract", "multiply", "divide"])
+    def test_requests_reject_math(self, request_name, modifier):
+        """The error says what to do instead."""
+        action = {"attribute": "fia_species_code", "modifier": modifier, "value": 2}
+        with pytest.raises(ValidationError, match="Use 'replace' to set a new code"):
+            REQUEST_BUILDERS[request_name]([{"actions": action}])
+
+    def test_replace_accepted(self):
+        action = InventoryModificationAction(
+            attribute="fia_species_code", modifier="replace", value=202
+        )
+        assert action.modifier == "replace"
+        assert action.value == 202

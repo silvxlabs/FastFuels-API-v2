@@ -453,8 +453,9 @@ class TestHandleChmCrownSegmentation:
             "type": "tree",
         }
 
-    def _run(self, chm, inventory, domain_gdf):
-        """Run the handler on `chm`; return the frame it would write."""
+    def _run(self, chm, inventory, domain_gdf, with_result=False):
+        """Run the handler on `chm`; return the frame it would write, and with
+        `with_result` also what the handler returns."""
         saved = {}
 
         def fake_save(inventory_id, ddf, columns, *args, **kwargs):
@@ -472,8 +473,21 @@ class TestHandleChmCrownSegmentation:
             patch("standgen.handlers.chm.save_parquet_with_summary", fake_save),
             patch("standgen.handlers.chm.count_inventory_rows", return_value=None),
         ):
-            handle_chm(inventory, inventory["source"], domain_gdf, MagicMock())
-        return saved["df"]
+            result = handle_chm(inventory, inventory["source"], domain_gdf, MagicMock())
+        return (saved["df"], result) if with_result else saved["df"]
+
+    def test_create_time_replace_adds_a_missing_column(self, mock_domain_gdf):
+        """The written frame and the returned columns both have it (#320)."""
+        inventory = self._inventory(None)
+        inventory["modifications"] = [
+            {
+                "conditions": [],
+                "actions": [{"attribute": "dbh", "modifier": "replace", "value": 30.0}],
+            }
+        ]
+        df, result = self._run(_cone_chm(), inventory, mock_domain_gdf, True)
+        assert df["dbh"].tolist() == [30.0]
+        assert [c["key"] for c in result["columns"]] == ["x", "y", "height", "dbh"]
 
     def test_without_segmentation_has_no_crown_radius(self, mock_domain_gdf):
         with patch("standgen.handlers.chm.dalponte2016") as mock_segment:

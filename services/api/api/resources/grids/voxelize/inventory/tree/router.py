@@ -208,9 +208,8 @@ async def create_tree_inventory_grid(
     # + height only) or an upload that omitted or left gaps in the optional
     # morphology columns — so tailor the guidance to which columns are missing
     # rather than assuming a source. Reject early rather than dispatching a job
-    # that fails. A radius column must be listed (uploads store an all-null
-    # column for unmapped optional columns), but a null radius is allowed: it
-    # falls back to allometry.
+    # that fails. A radius column must be listed, but a null radius is allowed:
+    # it falls back to allometry.
     required_columns = set(VOXELIZE_REQUIRED_COLUMNS)
     foliage = getattr(body.biomass_source, "columns", {}).get(BiomassComponent.foliage)
     if foliage is not None:

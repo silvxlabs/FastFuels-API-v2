@@ -71,7 +71,7 @@ class JobResourceUsage(BaseModel):
 
 
 class CountUsage(BaseModel):
-    """Usage for a count-only resource type (domains, applications, API keys)."""
+    """Usage for a count-only resource type, such as domains or workflows."""
 
     total: UsageCount = Field(
         ..., description="Total resources of this type vs. the count limit."
@@ -105,5 +105,6 @@ class Usage(BaseModel):
     pointclouds: JobResourceUsage
     domains: CountUsage
     applications: CountUsage
+    workflows: CountUsage
     api_keys: CountUsage
     lifecycle: UsageLifecycle

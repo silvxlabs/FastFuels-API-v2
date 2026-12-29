@@ -33,6 +33,16 @@ from uploader.main import update_resource
 
 _CHUNK_SHAPE = (512, 512)
 _ALLOWED_NETCDF_DIMS = {("y", "x"), ("z", "y", "x")}
+# Encoding keys that make save_zarr pack a variable again.
+_PACKING_KEYS = (
+    "scale_factor",
+    "add_offset",
+    "dtype",
+    "_FillValue",
+    "missing_value",
+)
+# CF gives these attributes in packed units (but actual_range in real units).
+_PACKED_RANGE_ATTRS = ("valid_range", "valid_min", "valid_max")
 
 
 def handle_grid_geotiff(
@@ -88,6 +98,46 @@ def handle_grid_geotiff(
             "progress": {"message": "Complete", "percent": 100},
         },
     )
+
+
+def _store_unpacked(ds: xr.Dataset) -> None:
+    """Make packed variables save as their real values, with NaN nodata.
+
+    xarray decodes a packed variable on open but keeps its packing in
+    `encoding`. The packed nodata can equal a real value, so it goes too.
+    Bands save as float32; coordinates keep their decoded dtype, because
+    float32 is too coarse for UTM.
+    """
+    for name, variable in ds.variables.items():
+        encoding = variable.encoding
+        if encoding.get("scale_factor", 1) != 1 or encoding.get("add_offset", 0) != 0:
+            for key in _PACKING_KEYS:
+                encoding.pop(key, None)
+            for key in _PACKED_RANGE_ATTRS:
+                variable.attrs.pop(key, None)
+            if name in ds.data_vars:
+                encoding["dtype"] = "float32"
+
+
+def _decode_band(band: xr.DataArray, index: int) -> None:
+    """Apply a GeoTIFF band's scale and offset, as xarray does for a netCDF.
+
+    `masked=True` doesn't scale; it leaves the packing in `attrs`. When bands
+    differ, rioxarray gives every band a tuple of `scales` or `offsets`, plus
+    any `scale_factor` or `add_offset` tag of band 1, which is overwritten here.
+    """
+    attrs = band.attrs
+    if "scales" in attrs:
+        attrs["scale_factor"] = attrs.pop("scales")[index]
+    if "offsets" in attrs:
+        attrs["add_offset"] = attrs.pop("offsets")[index]
+    scale = attrs.get("scale_factor", 1)
+    offset = attrs.get("add_offset", 0)
+    if scale != 1 or offset != 0:
+        band.data = band.data.astype("float64") * scale + offset
+        attrs.pop("scale_factor", None)
+        attrs.pop("add_offset", None)
+        band.encoding.update(scale_factor=scale, add_offset=offset)
 
 
 def _build_dataset(
@@ -186,11 +236,14 @@ def _build_dataset(
     data_vars = {}
     for i, band_spec in enumerate(bands_spec):
         band_da = da.sel(band=i + 1).drop_vars("band")
+        _decode_band(band_da, i)
         if band_spec.get("unit"):
             band_da.attrs["units"] = band_spec["unit"]
         data_vars[band_spec["key"]] = band_da
 
-    return xr.Dataset(data_vars)
+    ds = xr.Dataset(data_vars)
+    _store_unpacked(ds)
+    return ds
 
 
 def handle_grid_netcdf(
@@ -457,6 +510,8 @@ def _build_netcdf_dataset(
             code="NO_OVERLAP",
             message="The uploaded netCDF does not overlap the domain extent.",
         )
+
+    _store_unpacked(ds)
 
     # Don't stamp grid_mapping into var.attrs. decode_coords="all" above put
     # it in var.encoding already; xarray's CF encoder migrates it to the

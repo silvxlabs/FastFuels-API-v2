@@ -369,6 +369,12 @@ def test_diameter_treatment_on_chm_inventory_fails(module_chm_grid):
             "source_chm_grid_id": module_chm_grid,
             "algorithm": {"name": "lmf"},
         },
+        "columns": [
+            {"key": "tree_id", "type": "categorical", "unit": None},
+            {"key": "x", "type": "continuous", "unit": "m"},
+            {"key": "y", "type": "continuous", "unit": "m"},
+            {"key": "height", "type": "continuous", "unit": "m"},
+        ],
         "treatments": [{"metric": "diameter", "method": "from_below", "value": 10.0}],
     }
     set_document(INVENTORIES_COLLECTION, inv_id, inv_data)

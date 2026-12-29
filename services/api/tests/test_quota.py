@@ -43,6 +43,7 @@ from lib.config import (
     DOMAINS_COLLECTION,
     GRIDS_COLLECTION,
     USERS_COLLECTION,
+    WORKFLOWS_COLLECTION,
 )
 
 
@@ -61,6 +62,9 @@ class TestQuotasDefaults:
         assert q.max_api_keys == 50
         assert q.max_grid_storage_bytes == 50 * 2**30
         assert q.max_feature_storage_bytes == 1 * 2**30
+
+    def test_workflow_default(self):
+        assert Quotas().max_workflows == 200
 
     def test_weekly_dispatch_defaults(self):
         q = Quotas()
@@ -117,6 +121,9 @@ class TestTierPresets:
         assert q.max_applications == 0
         assert q.max_weekly_grid_dispatches == 10
         assert q.resource_ttl_days == 1
+
+    def test_guests_get_no_workflows(self):
+        assert Quotas(**TIER_PRESETS["guest"]).max_workflows == 0
 
 
 def _fake_firestore(*, exists: bool, data: dict | None = None) -> MagicMock:
@@ -346,6 +353,12 @@ class TestResourceQuotas:
         assert spec.active_field is None
         assert spec.storage_field is None
         assert spec.count_field == "max_domains"
+
+    def test_workflows_are_count_only(self):
+        spec = _RESOURCE_QUOTAS[WORKFLOWS_COLLECTION]
+        assert spec.active_field is None
+        assert spec.storage_field is None
+        assert spec.count_field == "max_workflows"
 
 
 class TestRaiseQuotaExceeded:

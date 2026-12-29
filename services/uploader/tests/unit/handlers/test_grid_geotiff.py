@@ -8,11 +8,13 @@ No GCP I/O — the handler accepts any path that rioxarray/GDAL can open.
 import numpy as np
 import pytest
 import rasterio
+import xarray as xr
 from rasterio.crs import CRS
 from rasterio.transform import from_bounds
 from uploader.handlers.grid import _build_dataset
 
 from lib.errors import ProcessingError
+from lib.zarr_utils import load_zarr, save_zarr
 
 # Blue Mountain domain bounds (EPSG:32611)
 DOMAIN_CRS = "EPSG:32611"
@@ -240,3 +242,161 @@ class TestBuildDataset:
         assert ds.rio.transform() is not None
         assert ds.rio.height > 0
         assert ds.rio.width > 0
+
+
+class TestPacked:
+    """Packed bands hold (real - offset) / scale as integers (#875)."""
+
+    def _build_and_load(
+        self, tmp_path, stored, scales, offsets, nodata, bands_spec, band_1_tags=None
+    ):
+        """Write a GeoTIFF, store it as the handler does, read it as services do."""
+        count, height, width = stored.shape
+        tif = str(tmp_path / "packed.tif")
+        with rasterio.open(
+            tif,
+            "w",
+            driver="GTiff",
+            width=width,
+            height=height,
+            count=count,
+            crs=CRS.from_epsg(32611),
+            transform=from_bounds(*_DEFAULT_BOUNDS, width, height),
+            dtype=stored.dtype,
+            nodata=nodata,
+        ) as dst:
+            dst.write(stored)
+            dst.scales = scales
+            dst.offsets = offsets
+            dst.update_tags(1, **(band_1_tags or {}))
+
+        ds = _build_dataset(tif, bands_spec, DOMAIN_CRS, DOMAIN_GDF)
+        zarr_path = str(tmp_path / "grid.zarr")
+        save_zarr(zarr_path, ds, chunk_shape=(512, 512))
+        return load_zarr(zarr_path)
+
+    @pytest.mark.parametrize(
+        "values,scale,offset,nodata",
+        [
+            ([0.0, 0.5, 1.234], 0.001, 0.0, -32768),
+            ([0.0, 0.5, 1.234], 0.001, 5.0, -32768),
+            ([0.0, 0.5, 1.234], 0.001, 5.0, 0),  # 0 is nodata and a real value
+            ([0.0, 2.0, 4.0], 1.0, 5.0, -32768),
+        ],
+    )
+    def test_real_values_are_stored(self, tmp_path, values, scale, offset, nodata):
+        real = np.resize(values, (1, 20, 40)).astype(np.float32)
+        stored = np.round((real - offset) / scale).astype(np.int16)
+        stored[0, 0, 0] = nodata
+
+        out = self._build_and_load(
+            tmp_path,
+            stored,
+            scales=(scale,),
+            offsets=(offset,),
+            nodata=nodata,
+            bands_spec=[{"key": "fuel_load.1hr", "unit": "kg/m**2"}],
+        )
+
+        band = out["fuel_load.1hr"]
+        real[0, 0, 0] = np.nan
+        np.testing.assert_array_equal(band.values, real[0])
+        # A reader that decodes by default (LeafLux) must not scale again.
+        decoded = xr.decode_cf(out)["fuel_load.1hr"]
+        np.testing.assert_array_equal(decoded.values, real[0])
+        assert np.isnan(band.rio.nodata)
+        assert band.dtype == np.float32
+        assert band.attrs["units"] == "kg/m**2"
+        assert out.rio.crs.to_epsg() == 32611
+
+    def test_each_band_uses_its_own_scale_and_offset(self, tmp_path):
+        """An unpacked band in the same file keeps its integer codes."""
+        real = np.resize([0.0, 0.5, 1.25], (20, 40))
+        codes = np.full((20, 40), 101)
+        stored = np.stack([codes, real / 0.001, (real - 5) / 0.01])
+
+        out = self._build_and_load(
+            tmp_path,
+            np.round(stored).astype(np.int16),
+            scales=(1.0, 0.001, 0.01),
+            offsets=(0.0, 0.0, 5.0),
+            nodata=-32768,
+            bands_spec=[
+                {"key": "fbfm", "unit": None},
+                {"key": "fuel_load.1hr", "unit": "kg/m**2"},
+                {"key": "fuel_load.10hr", "unit": "kg/m**2"},
+            ],
+        )
+
+        assert out["fbfm"].dtype == np.int16
+        assert (out["fbfm"] == 101).all()
+        assert out["fbfm"].rio.nodata == -32768
+        for key in ("fuel_load.1hr", "fuel_load.10hr"):
+            np.testing.assert_allclose(out[key].values, real, atol=1e-6)
+        for band in out.data_vars.values():
+            assert not {"scales", "offsets"} & band.attrs.keys()
+
+    @pytest.mark.parametrize(
+        "scales,offsets",
+        [
+            ((0.001, 0.01), (5.0, 5.0)),
+            ((0.001, 0.001), (0.0, 5.0)),
+        ],
+    )
+    def test_only_scales_or_only_offsets_differ(self, tmp_path, scales, offsets):
+        real = np.resize([0.0, 0.5, 1.25], (20, 40))
+        stored = np.stack([(real - o) / s for s, o in zip(scales, offsets)])
+
+        out = self._build_and_load(
+            tmp_path,
+            np.round(stored).astype(np.int16),
+            scales=scales,
+            offsets=offsets,
+            nodata=-32768,
+            bands_spec=[
+                {"key": "fuel_load.1hr", "unit": "kg/m**2"},
+                {"key": "fuel_load.10hr", "unit": "kg/m**2"},
+            ],
+        )
+
+        for band in out.data_vars.values():
+            np.testing.assert_allclose(band.values, real, atol=1e-6)
+
+    def test_band_1_scale_tags_do_not_reach_an_unpacked_band(self, tmp_path):
+        """GDAL writes these tags when it converts a packed netCDF.
+
+        rioxarray copies band 1's tags to every band.
+        """
+        out = self._build_and_load(
+            tmp_path,
+            np.stack([np.full((20, 40), 500), np.full((20, 40), 101)]).astype(np.int16),
+            scales=(0.001, 1.0),
+            offsets=(5.0, 0.0),
+            nodata=-32768,
+            bands_spec=[
+                {"key": "fuel_load.1hr", "unit": "kg/m**2"},
+                {"key": "fbfm", "unit": None},
+            ],
+            band_1_tags={"scale_factor": "0.001", "add_offset": "5"},
+        )
+
+        decoded = xr.decode_cf(out)
+        assert (decoded["fbfm"] == 101).all()
+        np.testing.assert_allclose(decoded["fuel_load.1hr"].values, 5.5)
+
+    def test_unpacked_band_keeps_dtype_and_nodata(self, tmp_path):
+        stored = np.full((1, 20, 40), 101, dtype=np.int16)
+        stored[0, 0, 0] = -9999
+
+        out = self._build_and_load(
+            tmp_path,
+            stored,
+            scales=(1.0,),
+            offsets=(0.0,),
+            nodata=-9999,
+            bands_spec=[{"key": "fbfm", "unit": None}],
+        )
+
+        assert out["fbfm"].dtype == np.int16
+        assert out["fbfm"].rio.nodata == -9999
+        np.testing.assert_array_equal(out["fbfm"].values, stored[0])

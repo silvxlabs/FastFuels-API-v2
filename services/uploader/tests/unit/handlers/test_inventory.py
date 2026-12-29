@@ -292,11 +292,10 @@ class TestValidate:
         assert exc_info.value.code == "SCHEMA_VALIDATION_ERROR"
 
     def test_missing_optional_columns_left_out(self):
-        """Missing optional columns pass validation and are not kept; the
-        Parquet write pads them with nulls."""
+        """Missing optional columns pass validation and are not added."""
         df = self._make_df()
         result = _validate(df)
-        assert "fia_species_code" not in result.columns
+        assert list(result.columns) == ["tree_id", "x", "y", "height"]
 
     def test_optional_columns_preserved_when_present(self):
         """Optional columns with valid values pass validation."""
@@ -424,19 +423,31 @@ class TestWriteParquet:
         tree_id = pa.array(np.arange(1, n + 1), pa.int32())
         return pa.table({"tree_id": tree_id} | columns)
 
-    def test_schema_is_canonical_and_padded(self, tmp_path):
-        """Every v2 column is written in canonical order; absent ones are null,
-        and no synthetic index column leaks in (#335)."""
-        table = self._table(x=SAMPLE_X, y=SAMPLE_Y, height=SAMPLE_HEIGHT)
+    def test_writes_only_the_table_columns_in_canonical_order(self, tmp_path):
+        """A column the upload lacks is absent, not all null (#320), and no
+        synthetic index column leaks in (#335)."""
+        table = self._table(
+            height=SAMPLE_HEIGHT, dbh=[1.0, 2.0, 3.0], y=SAMPLE_Y, x=SAMPLE_X
+        )
         _write_parquet(table, SAMPLE_BOUNDS, str(tmp_path))
 
-        metadata = pq.read_metadata(tmp_path / "_metadata")
-        assert metadata.schema.to_arrow_schema().names == list(
-            inventory._COLUMN_METADATA
+        expected = ["tree_id", "x", "y", "dbh", "height"]
+        for name in ("_metadata", "_common_metadata", "part.0.parquet"):
+            assert pq.read_schema(tmp_path / name).names == expected
+        assert list(pd.read_parquet(tmp_path).columns) == expected
+
+    def test_codes_with_nulls_are_read_back_as_integers(self, tmp_path):
+        table = self._table(
+            x=SAMPLE_X,
+            y=SAMPLE_Y,
+            height=SAMPLE_HEIGHT,
+            fia_species_code=pa.array([122, None, 15], pa.int64()),
         )
-        result = pd.read_parquet(tmp_path)
-        assert result["dbh"].isna().all()
-        assert result["fia_species_code"].dtype == "Int64"
+        _write_parquet(table, SAMPLE_BOUNDS, str(tmp_path))
+
+        species = pd.read_parquet(tmp_path).sort_values("tree_id")["fia_species_code"]
+        assert species.dtype == "Int64"
+        assert species.tolist() == [122, pd.NA, 15]
 
     def test_round_trip_preserves_data(self, tmp_path):
         table = self._table(x=SAMPLE_X, y=SAMPLE_Y, height=SAMPLE_HEIGHT)
@@ -687,12 +698,67 @@ class TestCrownRadius:
             _validate(df)
         assert exc_info.value.code == "SCHEMA_VALIDATION_ERROR"
 
-    def test_absent_column_not_recorded(self, tmp_path, monkeypatch):
-        df = pd.DataFrame({"x": SAMPLE_X, "y": SAMPLE_Y, "height": SAMPLE_HEIGHT})
-        _, updates = TestHandleInventoryTreeIds()._run(
-            tmp_path, monkeypatch, df.to_dict("list")
+    def test_absent_column_not_stored_or_recorded(self, tmp_path, monkeypatch):
+        """The Parquet and the document list the same columns (#320)."""
+        data = {"x": SAMPLE_X, "y": SAMPLE_Y, "height": SAMPLE_HEIGHT}
+        df, updates = TestHandleInventoryTreeIds()._run(tmp_path, monkeypatch, data)
+        assert list(df.columns) == ["tree_id", "x", "y", "height"]
+        assert [c["key"] for c in updates["columns"]] == list(df.columns)
+
+
+class TestLiveFuelMoisture:
+    def _run(self, tmp_path, monkeypatch, values, col_map=None, key=None):
+        data = {
+            "x": SAMPLE_X,
+            "y": SAMPLE_Y,
+            "height": SAMPLE_HEIGHT,
+            key or "live_fuel_moisture": values,
+        }
+        return TestHandleInventoryTreeIds()._run(tmp_path, monkeypatch, data, col_map)
+
+    def test_mapped_values_preserved(self, tmp_path, monkeypatch):
+        """There is no upper limit, so 250 % is kept."""
+        df, updates = self._run(
+            tmp_path,
+            monkeypatch,
+            [87.654321, 250.0, 90.0],
+            {"live_fuel_moisture": "LFMC_pct"},
+            key="LFMC_pct",
         )
-        assert "crown_radius" not in [c["key"] for c in updates["columns"]]
+        assert list(df["live_fuel_moisture"]) == [87.654321, 250.0]
+        assert df["live_fuel_moisture"].dtype == np.float64
+        [col] = [c for c in updates["columns"] if c["key"] == "live_fuel_moisture"]
+        assert col["type"] == "continuous"
+        assert col["unit"] == "%"
+        assert col["summary"]["count"] == 2
+
+    def test_nulls_allowed(self, tmp_path, monkeypatch):
+        df, updates = self._run(tmp_path, monkeypatch, [None, 95.0, 90.0])
+        assert np.isnan(df["live_fuel_moisture"].iloc[0])
+        assert df["live_fuel_moisture"].iloc[1] == 95.0
+        [col] = [c for c in updates["columns"] if c["key"] == "live_fuel_moisture"]
+        assert col["summary"]["null_count"] == 1
+
+    @pytest.mark.parametrize("bad", [0.0, -1.0, np.inf])
+    def test_out_of_range_rejected(self, bad):
+        df = pd.DataFrame(
+            {"x": SAMPLE_X, "y": SAMPLE_Y, "height": SAMPLE_HEIGHT}
+        ).assign(live_fuel_moisture=[90.0, bad, 100.0])
+        with pytest.raises(ProcessingError) as exc_info:
+            _validate(df)
+        assert exc_info.value.code == "SCHEMA_VALIDATION_ERROR"
+        assert "live_fuel_moisture" in exc_info.value.suggestion
+
+    def test_absent_live_fuel_moisture_not_stored_or_recorded(
+        self, tmp_path, monkeypatch
+    ):
+        df, updates = TestHandleInventoryTreeIds()._run(
+            tmp_path,
+            monkeypatch,
+            {"x": SAMPLE_X, "y": SAMPLE_Y, "height": SAMPLE_HEIGHT},
+        )
+        assert "live_fuel_moisture" not in df.columns
+        assert "live_fuel_moisture" not in [c["key"] for c in updates["columns"]]
 
 
 class TestCrownBaseHeight:
@@ -756,7 +822,7 @@ class TestCrownBaseHeight:
             "crown_ratio": [0.5, 0.4, 0.3],
         }
         df, updates = TestHandleInventoryTreeIds()._run(tmp_path, monkeypatch, data)
-        assert df["crown_base_height"].isna().all()
+        assert "crown_base_height" not in df.columns
         keys = [c["key"] for c in updates["columns"]]
         assert "crown_ratio" in keys
         assert "crown_base_height" not in keys

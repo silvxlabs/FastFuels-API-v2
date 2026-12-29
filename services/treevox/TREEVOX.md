@@ -9,6 +9,7 @@ Mirrors griddle/standgen: a thin `dispatch.py` routes on the source triple, dele
 - `main.py` — Cloud Function entry (HTTP trigger, retry/error arms). Thin.
 - `dispatch.py` — routes on the source `(operation, input, entity)` triple to a handler.
 - `handlers/voxelize.py` — the tree-inventory voxelization job (`voxelize_inventory`) and its private stages, plus the `VoxelizationResult`/`GridLayout`/`BatchStats` dataclasses.
+- `handlers/lfmc.py` — live fuel moisture of a finished canopy grid (`compute_lfmc`, #870): one lazy dask graph on the canopy grid's chunks, no worker pool.
 - `voxelize.py` — pure compute (GridSpec, chunk binning, cache, voxelize_chunk). Worker-safe imports only.
 - `storage.py` — xarray-backed zarr I/O (init_store, read/write union, masked_merge). Not imported by workers.
 - `_worker.py` — spawned worker entry. Strict imports: numpy, pandas, treevox.voxelize only.

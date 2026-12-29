@@ -15,6 +15,9 @@ idempotent GCS-then-doc routine:
 6. Expired test keys — an API key owned by a test owner, once it has expired
    (doc only).
 
+Workflows have no artifact and never expire, so they get a pass of their own,
+which applies categories 2 and 5 only and removes their node docs too.
+
 Docs are deleted synchronously by the API, so orphaned blobs (category 1) are
 the common case; 2 and 3 are the durable backstop and the retention policy; 4
 reaps no-account trial data; 5 sweeps the ephemeral integration-test junk that
@@ -39,6 +42,7 @@ from lib.config import (
     DOMAINS_COLLECTION,
     KEYS_COLLECTION,
     USERS_COLLECTION,
+    WORKFLOWS_COLLECTION,
 )
 from lib.firestore.documents import firestore_client
 from walle.config import (
@@ -262,16 +266,19 @@ def anonymous_owners(owner_ids) -> set[str]:
 
 
 def scan_collection(layout: ResourceLayout) -> list[Record]:
+    """Stream one projected pass over a resource type into light records."""
+    return scan_documents(layout.collection)
+
+
+def scan_documents(collection: str) -> list[Record]:
     """Stream one projected pass over a collection into light records."""
-    stream = (
-        firestore_client.collection(layout.collection).select(_SCAN_FIELDS).stream()
-    )
+    stream = firestore_client.collection(collection).select(_SCAN_FIELDS).stream()
     records = []
     for snap in stream:
         d = snap.to_dict() or {}
         records.append(
             Record(
-                collection=layout.collection,
+                collection=collection,
                 doc_id=snap.id,
                 domain_id=d.get("domain_id"),
                 owner_id=d.get("owner_id"),
@@ -564,6 +571,59 @@ def _bulk_delete_docs(refs: list) -> None:
     bulk_writer.close()
 
 
+def _workflow_node_refs(workflow_id: str) -> list:
+    """References to the node docs of one workflow."""
+    workflow = firestore_client.collection(WORKFLOWS_COLLECTION).document(workflow_id)
+    return list(workflow.collection("nodes").list_documents())
+
+
+def reap_workflows(
+    records: list[Record], domain_ids: set[str], now: datetime, summary: Summary
+) -> None:
+    """Reap orphaned and stale test workflows, with their node docs.
+
+    The API deletes a workflow with its domain, but its domain lookup is cached
+    for a few minutes, so a workflow can still be created in a domain that is
+    already gone. Workflows have no GCS artifact and never expire.
+    """
+    orphan_docs = confirm_orphan_docs(find_orphan_docs(records, domain_ids, now))
+    orphan_ids = {r.doc_id for r in orphan_docs}
+    stale_test = [
+        r for r in find_stale_test(records, now) if r.doc_id not in orphan_ids
+    ]
+    logger.info(
+        "workflows: %d docs | orphan_docs=%d test=%d",
+        len(records),
+        len(orphan_docs),
+        len(stale_test),
+    )
+
+    node_deletes: list = []
+    workflow_deletes: list = []
+    for category, dry_run, batch in (
+        ("orphan_doc", ORPHAN_DOCS_DRY_RUN, orphan_docs),
+        ("test_stale", TEST_PURGE_DRY_RUN, stale_test),
+    ):
+        for rec in batch:
+            if not dry_run:
+                node_deletes.extend(_workflow_node_refs(rec.doc_id))
+            _reap_doc(
+                "workflows",
+                rec,
+                None,
+                now,
+                category=category,
+                dry_run=dry_run,
+                summary=summary,
+                gcs_deletes=[],
+                doc_deletes=workflow_deletes,
+            )
+
+    # Nodes first: nodes under a missing workflow would never be found again.
+    _bulk_delete_docs(node_deletes)
+    _bulk_delete_docs(workflow_deletes)
+
+
 def run() -> dict:
     """Run one reconciliation pass over every resource type. Returns a summary."""
     now = datetime.now(UTC)
@@ -701,6 +761,8 @@ def run() -> dict:
     # docs, so a crash between leaves the docs behind for the next run to re-reap.
     delete_artifacts(gcs_deletes)
     _bulk_delete_docs(doc_deletes)
+
+    reap_workflows(scan_documents(WORKFLOWS_COLLECTION), domain_ids, now, summary)
 
     logger.info("walle done: %s", summary.as_dict())
     return summary.as_dict()

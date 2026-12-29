@@ -2,6 +2,7 @@
 api/v2/resources/domains/router.py
 """
 
+import asyncio
 import uuid
 from datetime import datetime
 from typing import Annotated
@@ -44,12 +45,14 @@ from api.resources.domains.validate import (
     validate_crs,
     validate_domain,
 )
+from api.resources.workflows.storage import delete_workflow_documents
 from lib.config import (
     DOMAINS_COLLECTION,
     FEATURES_COLLECTION,
     GRIDS_COLLECTION,
     INVENTORIES_COLLECTION,
     POINT_CLOUDS_COLLECTION,
+    WORKFLOWS_COLLECTION,
 )
 from lib.domain_utils import parse_domain_gdf
 
@@ -64,6 +67,7 @@ CHILD_RESOURCES = [
     {"collection": INVENTORIES_COLLECTION, "foreign_key": "domain_id"},
     {"collection": FEATURES_COLLECTION, "foreign_key": "domain_id"},
     {"collection": POINT_CLOUDS_COLLECTION, "foreign_key": "domain_id"},
+    {"collection": WORKFLOWS_COLLECTION, "foreign_key": "domain_id"},
 ]
 
 router = APIRouter()
@@ -767,7 +771,7 @@ async def delete_domain(
     force: bool = Query(
         False,
         description=(
-            "Force cascade delete of all child resources (grids, etc.). "
+            "Force cascade delete of all child resources (grids, workflows, etc.). "
             "Without this, returns 412 if child resources exist."
         ),
     ),
@@ -785,7 +789,7 @@ async def delete_domain(
     ## Query Parameters
 
     - **force**: (boolean, optional) If true, cascade-deletes all child resources
-      (grids, etc.) before deleting the domain. Default: false.
+      (grids, workflows, etc.) before deleting the domain. Default: false.
 
     ## Response
 
@@ -793,10 +797,11 @@ async def delete_domain(
 
     ## Cascade Behavior (AIP-135)
 
-    - **Without `force`**: If the domain has child grids, returns 412 Precondition
-      Failed. Delete child resources first, or use `force=true`.
-    - **With `force=true`**: Deletes the domain and all child grids in a single
-      operation.
+    - **Without `force`**: If the domain has child resources (grids, inventories,
+      features, point clouds or workflows), returns 412 Precondition Failed.
+      Delete child resources first, or use `force=true`.
+    - **With `force=true`**: Deletes the domain and all its child resources in a
+      single operation. Exports are kept.
 
     ## Error Responses
 
@@ -843,7 +848,12 @@ async def delete_domain(
                 .where(filter=FieldFilter("owner_id", "==", owner_id))
             )
             all_docs = await all_docs_query.get()
-            if all_docs:
+            if resource["collection"] == WORKFLOWS_COLLECTION:
+                # A workflow's nodes are documents too, and must go with it.
+                await asyncio.gather(
+                    *(delete_workflow_documents(doc.reference) for doc in all_docs)
+                )
+            elif all_docs:
                 batch = firestore_client.batch()
                 for doc in all_docs:
                     batch.delete(doc.reference)

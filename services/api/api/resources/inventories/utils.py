@@ -8,6 +8,7 @@ from fastapi import HTTPException, status
 
 from api.db.documents import firestore_client
 from api.resources.inventories.modification_models import (
+    InventoryAttribute,
     InventoryFeatureSpatialCondition,
 )
 from lib.config import FEATURES_COLLECTION, SUPPORT_EMAIL
@@ -85,6 +86,52 @@ def validate_treatment_columns(treatments: list, column_keys: set[str]) -> None:
         )
 
 
+def validate_treatment_values(treatments: list, columns: list[dict]) -> None:
+    """Reject treatments that need a value which some trees do not have.
+
+    Without a `dbh` the job cannot thin a tree by diameter or basal area, and
+    without a rank or a crown radius a crown-spacing treatment fails and stays
+    queued. ``columns`` are the inventory document's; one with no summary yet
+    passes.
+
+    Raises:
+        HTTPException(422): If any treatment needs a value some trees lack.
+    """
+    null_counts = {
+        c["key"]: (c.get("summary") or {}).get("null_count") or 0 for c in columns
+    }
+    for index, treatment in enumerate(treatments):
+        for column in sorted(treatment.complete_columns()):
+            null_count = null_counts.get(column, 0)
+            if not null_count:
+                continue
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"treatments[{index}] (`{treatment.metric}`) needs a "
+                    f"`{column}` for every tree, but some trees ({null_count}) "
+                    f"have no `{column}`. "
+                    f"{_missing_treatment_values_hint(treatment, column)}"
+                ),
+            )
+
+
+def _missing_treatment_values_hint(treatment, column: str) -> str:
+    """A next step for a column that some trees have no value in."""
+    fill = "Fill the missing values first"
+    if column == "dbh":
+        fill += ", for example by creating a GDAM allometry inventory from this one"
+    if treatment.metric == "crown_spacing":
+        return (
+            f"{fill}, or set `rank_by` and `max_crown_radius_source` to columns "
+            f"that have a value for every tree."
+        )
+    return (
+        f"{fill}, or limit the treatment to an area with a spatial condition, "
+        f"which keeps those trees."
+    )
+
+
 def _missing_treatment_columns_hint(treatment, missing: list[str]) -> str:
     """A next step for the common missing-column cases."""
     if treatment.metric != "crown_spacing":
@@ -100,6 +147,36 @@ def _missing_treatment_columns_hint(treatment, missing: list[str]) -> str:
             '"inventory_column", "column": "crown_radius"}`.'
         )
     return ""
+
+
+def validate_modification_columns(modifications: list, column_keys: set[str]) -> None:
+    """Reject modifications that read a column the inventory does not have.
+
+    Conditions and arithmetic actions read their column. A `replace` action sets
+    its column instead, so the rules after it can read that column.
+
+    Raises:
+        HTTPException(422): If any modification reads a missing column.
+    """
+    available = set(column_keys)
+    for index, modification in enumerate(modifications):
+        missing = sorted(modification.required_columns() - available)
+        if missing:
+            missing_names = ", ".join(f"`{c}`" for c in missing)
+            hint = (
+                ""
+                if InventoryAttribute.tree_id in missing
+                else " An earlier rule can set a missing column with a `replace` "
+                "action."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"modifications[{index}] reads {missing_names}, which this "
+                    f"inventory does not have.{hint}"
+                ),
+            )
+        available |= modification.replaced_columns()
 
 
 async def validate_feature_conditions(

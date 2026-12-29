@@ -12,6 +12,7 @@ import geopandas as gpd
 
 from standgen.modifications import (
     _has_spatial_condition,
+    add_replaced_columns,
     apply_modifications,
     resolve_spatial_conditions,
 )
@@ -55,20 +56,19 @@ def apply_in_place_modifications(
         modifications = resolve_spatial_conditions(
             modifications, inventory["domain_id"], domain_gdf.crs
         )
+    ddf, columns = add_replaced_columns(ddf, inventory["columns"], modifications)
     ddf = ddf.map_partitions(apply_modifications, modifications)
 
     # Replace the inventory's Parquet in place (staging swap — see storage.py).
     progress("Writing modified inventory...", 70)
     _, stats, forestry_metrics = save_parquet_replace_with_summary(
-        inventory_id, ddf, inventory["columns"], inventory["type"], domain_gdf
+        inventory_id, ddf, columns, inventory["type"], domain_gdf
     )
 
     progress("Complete", 100)
 
     return {
         "georeference": inventory.get("georeference"),
-        "columns": [
-            {**col, "summary": stats.get(col["key"])} for col in inventory["columns"]
-        ],
+        "columns": [{**col, "summary": stats.get(col["key"])} for col in columns],
         "forestry_metrics": forestry_metrics,
     }

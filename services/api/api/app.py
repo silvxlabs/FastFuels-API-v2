@@ -27,6 +27,10 @@ from api.resources.point_clouds.router import (
     wildcard_router as point_clouds_wildcard_router,
 )
 from api.resources.users.router import router as users_router
+from api.resources.workflows.router import router as workflows_router
+from api.resources.workflows.router import (
+    wildcard_router as workflows_wildcard_router,
+)
 from api.tasks import SkipDispatchMiddleware
 from lib.config import DEPLOYMENT_ENV
 
@@ -113,6 +117,10 @@ OPENAPI_TAGS = [
     {
         "name": "Point Clouds",
         "description": "Airborne (ALS) and terrestrial (TLS) laser-scan point clouds attached to a domain.",
+    },
+    {
+        "name": "Workflows",
+        "description": "Preview: these endpoints can change. Saved sets of connected API calls for a domain.",
     },
     {"name": "Keys", "description": "Manage API keys used to authenticate requests."},
     {
@@ -278,6 +286,14 @@ api_router.include_router(
 )
 api_router.include_router(
     features_router, prefix="/domains/{domain_id}/features", tags=["Features"]
+)
+
+# Workflows
+api_router.include_router(
+    workflows_wildcard_router, prefix="/domains/-/workflows", tags=["Workflows"]
+)
+api_router.include_router(
+    workflows_router, prefix="/domains/{domain_id}/workflows", tags=["Workflows"]
 )
 
 

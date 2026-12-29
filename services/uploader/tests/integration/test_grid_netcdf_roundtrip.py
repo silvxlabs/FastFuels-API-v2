@@ -45,7 +45,7 @@ from lib.config import (
 from lib.firestore import delete_document, get_document, set_document
 from lib.gcs import delete_directory, delete_file, exists
 from lib.testing import SHARED_TEST_DOMAINS_DIR, load_json
-from lib.zarr_utils import save_zarr
+from lib.zarr_utils import load_zarr, save_zarr
 from tests.integration.staging import staged_object_name
 
 # Internal attrs that the exporter strips before CF stamping — same list
@@ -153,7 +153,7 @@ def _export_netcdf_to_uploads(
     cheap; the real production exporter on Cloud Run has the same
     vulnerability for int-dtype grids and tracks #647 separately.
     """
-    ds = xr.open_zarr(src_zarr_path, decode_coords="all").load()
+    ds = load_zarr(src_zarr_path).load()
     for k in _INTERNAL_ATTRS_TO_STRIP:
         ds.attrs.pop(k, None)
     stamp_cf(ds, bands=bands, vertical=("z" in ds.dims))
@@ -239,8 +239,8 @@ def _run_roundtrip(
         # 5. Load both zarrs for comparison. Eager: the finally below deletes
         # both zarrs before the caller asserts on them, so a lazy Dataset would
         # be reading chunks out of a deleted prefix.
-        src_reload = xr.open_zarr(src_zarr, decode_coords="all").load()
-        dst_reload = xr.open_zarr(dst_zarr, decode_coords="all").load()
+        src_reload = load_zarr(src_zarr).load()
+        dst_reload = load_zarr(dst_zarr).load()
 
         _, dst_snap = get_document(GRIDS_COLLECTION, dst_grid_id)
         dst_doc_final = dst_snap.to_dict()
@@ -288,6 +288,25 @@ class TestRoundtrip2D:
         assert len(dst_doc["bands"]) == 1
         assert dst_doc["bands"][0]["key"] == "fbfm"
         assert dst_doc["bands"][0]["type"] == "categorical"
+
+    def test_integer_bands_keep_their_nodata(self):
+        """Exported codes with a nodata value can be uploaded again (#881)."""
+        ds_source, _ = _build_2d_source()
+        nodata = {"fbfm": np.int16(-9999), "plt_cn": np.iinfo(np.int64).max}
+        fbfm = ds_source["fbfm"]
+        for key, value in nodata.items():
+            band = fbfm.astype(np.asarray(value).dtype)
+            band[0, 0] = value
+            ds_source[key] = band.rio.write_nodata(value)
+        ds_source = ds_source.rio.write_crs(DOMAIN_CRS)
+        bands = [{"key": k, "type": "categorical", "unit": None} for k in nodata]
+
+        _, dst, _ = _run_roundtrip(ds_source, bands)
+
+        for key, value in nodata.items():
+            assert dst[key].dtype == ds_source[key].dtype
+            assert dst[key].rio.nodata == value
+            np.testing.assert_array_equal(dst[key].values, ds_source[key].values)
 
 
 class TestRoundtrip3D:

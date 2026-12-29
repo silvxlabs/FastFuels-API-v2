@@ -15,7 +15,9 @@ import dask.dataframe as dd
 import numpy as np
 import pandas as pd
 import pytest
-from standgen.modifications import apply_modifications
+from standgen.modifications import add_replaced_columns, apply_modifications
+
+from lib.errors import ProcessingError
 
 
 @pytest.fixture
@@ -543,3 +545,294 @@ class TestDaskEquivalence:
         )
 
         pd.testing.assert_frame_equal(dask_result, pandas_result)
+
+
+class TestAddLiveFuelMoisture:
+    """`live_fuel_moisture` is optional, so a rule can name it before it exists."""
+
+    COLUMNS = [{"key": "dbh", "type": "continuous", "unit": "cm"}]
+    COLUMN = {"key": "live_fuel_moisture", "type": "continuous", "unit": "%"}
+    REPLACE = {
+        "conditions": [{"attribute": "dbh", "operator": "gt", "value": 40.0}],
+        "actions": [
+            {"attribute": "live_fuel_moisture", "modifier": "replace", "value": 90}
+        ],
+    }
+
+    @staticmethod
+    def _remove_where(operator, value):
+        return {
+            "conditions": [
+                {
+                    "attribute": "live_fuel_moisture",
+                    "operator": operator,
+                    "value": value,
+                }
+            ],
+            "actions": [{"modifier": "remove"}],
+        }
+
+    def test_action_sets_matching_trees_and_leaves_the_rest_null(self, sample_ddf):
+        ddf, columns = add_replaced_columns(sample_ddf, self.COLUMNS, [self.REPLACE])
+        result = ddf.map_partitions(apply_modifications, [self.REPLACE]).compute()
+
+        assert columns == [*self.COLUMNS, self.COLUMN]
+        assert self.COLUMNS == [{"key": "dbh", "type": "continuous", "unit": "cm"}]
+        assert result["live_fuel_moisture"].dtype == np.float64
+        matched = result["dbh"] > 40.0
+        assert 0 < matched.sum() < len(result)
+        assert (result.loc[matched, "live_fuel_moisture"] == 90).all()
+        assert result.loc[~matched, "live_fuel_moisture"].isna().all()
+
+    def test_empty_partition_has_the_same_columns(self, sample_ddf):
+        """`apply_modifications` returns an empty partition as it is, so the
+        column must be there before."""
+        only_first = sample_ddf.map_partitions(lambda df: df[df.index < 20])
+        ddf, _ = add_replaced_columns(only_first, self.COLUMNS, [self.REPLACE])
+
+        parts = [
+            apply_modifications(ddf.get_partition(i).compute(), [self.REPLACE])
+            for i in range(ddf.npartitions)
+        ]
+        assert [len(p) for p in parts] == [20, 0, 0, 0, 0]
+        for part in parts:
+            assert list(part.columns) == [*sample_ddf.columns, "live_fuel_moisture"]
+            assert part["live_fuel_moisture"].dtype == np.float64
+
+    @pytest.mark.parametrize("padded", [False, True], ids=["absent", "padded"])
+    @pytest.mark.parametrize(
+        "operator, value", [("ne", 90), ("ne", [80, 90]), ("lt", 80), ("eq", 80)]
+    )
+    def test_condition_on_the_missing_column_fails(
+        self, sample_ddf, operator, value, padded
+    ):
+        """An empty value is "not 90", so the rule would remove every tree.
+        `padded`: uploads made before #320 store empty columns that they do
+        not list."""
+        if padded:
+            sample_ddf = sample_ddf.assign(live_fuel_moisture=np.nan)
+        rules = [self._remove_where(operator, value)]
+        with pytest.raises(ProcessingError) as exc:
+            add_replaced_columns(sample_ddf, self.COLUMNS, rules)
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+        assert "live_fuel_moisture" in exc.value.message
+
+    def test_condition_before_the_rule_that_sets_the_column_fails(self, sample_ddf):
+        rules = [self._remove_where("ne", 90), self.REPLACE]
+        with pytest.raises(ProcessingError) as exc:
+            add_replaced_columns(sample_ddf, self.COLUMNS, rules)
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+
+    def test_condition_and_action_in_one_rule_fails(self, sample_ddf):
+        """A rule tests its conditions before its actions set the column."""
+        rule = {**self._remove_where("ne", 90), "actions": self.REPLACE["actions"]}
+        with pytest.raises(ProcessingError) as exc:
+            add_replaced_columns(sample_ddf, self.COLUMNS, [rule])
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+
+    def test_condition_after_the_rule_that_sets_the_column(self, sample_ddf):
+        rules = [self.REPLACE, self._remove_where("eq", 90)]
+        ddf, columns = add_replaced_columns(sample_ddf, self.COLUMNS, rules)
+        result = ddf.map_partitions(apply_modifications, rules).compute()
+
+        dbh = sample_ddf["dbh"].compute()
+        assert 0 < len(result) == (dbh <= 40.0).sum()
+        assert columns == [*self.COLUMNS, self.COLUMN]
+
+    def test_condition_on_a_listed_column(self, sample_ddf):
+        ddf = sample_ddf.assign(live_fuel_moisture=sample_ddf["dbh"])
+        listed = [*self.COLUMNS, self.COLUMN]
+        rules = [self._remove_where("lt", 40)]
+        ddf, columns = add_replaced_columns(ddf, listed, rules)
+        result = ddf.map_partitions(apply_modifications, rules).compute()
+
+        assert 0 < len(result) < len(sample_ddf)
+        assert (result["live_fuel_moisture"] >= 40).all()
+        assert columns is listed
+
+    def test_existing_values_are_kept(self, sample_ddf):
+        ddf = sample_ddf.assign(live_fuel_moisture=120.0)
+        listed = [*self.COLUMNS, self.COLUMN]
+        result, columns = add_replaced_columns(ddf, listed, [self.REPLACE])
+
+        assert result is ddf
+        assert columns is listed
+
+    def test_column_in_the_data_but_not_in_the_list(self, sample_ddf):
+        """Uploads made before #320 store empty columns that they do not list."""
+        ddf = sample_ddf.assign(live_fuel_moisture=np.nan)
+        result, columns = add_replaced_columns(ddf, self.COLUMNS, [self.REPLACE])
+
+        assert result is ddf
+        assert columns == [*self.COLUMNS, self.COLUMN]
+
+    def test_other_rules_change_nothing(self, sample_ddf):
+        rules = [
+            {
+                "conditions": [
+                    {"attribute": "dbh", "operator": "lt", "value": 5.0},
+                    {"expression": "height / dbh > 5"},
+                    {"source": "geometry", "operator": "within", "geometry": {}},
+                ],
+                "actions": [
+                    {"attribute": "height", "modifier": "multiply", "value": 0.9}
+                ],
+            },
+            {"conditions": [], "actions": [{"modifier": "remove"}]},
+        ]
+        for modifications in (rules, []):
+            ddf, columns = add_replaced_columns(sample_ddf, self.COLUMNS, modifications)
+            assert ddf is sample_ddf
+            assert columns is self.COLUMNS
+
+
+class TestAddOtherReplacedColumns:
+    """The other columns that a CHM or a minimal upload does not have (#320)."""
+
+    COLUMNS = [
+        {"key": "x", "type": "continuous", "unit": "m"},
+        {"key": "y", "type": "continuous", "unit": "m"},
+        {"key": "height", "type": "continuous", "unit": "m"},
+    ]
+    ADDABLE = ["dbh", "crown_base_height", "fia_species_code"]
+
+    @pytest.fixture
+    def narrow_ddf(self, sample_ddf):
+        return sample_ddf[["x", "y", "height"]]
+
+    @pytest.mark.parametrize(
+        "attribute, value, dtype, column",
+        [
+            ("dbh", 20, "float64", {"type": "continuous", "unit": "cm"}),
+            ("crown_base_height", 1, "float64", {"type": "continuous", "unit": "m"}),
+            ("fia_species_code", 122, "Int64", {"type": "categorical", "unit": None}),
+        ],
+    )
+    def test_column_is_typed_and_listed(
+        self, narrow_ddf, attribute, value, dtype, column
+    ):
+        """Trees that the rule does not select stay null."""
+        rule = {
+            "conditions": [{"attribute": "height", "operator": "gt", "value": 20.0}],
+            "actions": [
+                {"attribute": attribute, "modifier": "replace", "value": value}
+            ],
+        }
+        ddf, columns = add_replaced_columns(narrow_ddf, self.COLUMNS, [rule])
+        result = ddf.map_partitions(apply_modifications, [rule]).compute()
+
+        assert columns == [*self.COLUMNS, {"key": attribute, **column}]
+        assert result[attribute].dtype == dtype
+        selected = result["height"] > 20.0
+        assert 0 < selected.sum() < len(result)
+        assert (result.loc[selected, attribute] == value).all()
+        assert result.loc[~selected, attribute].isna().all()
+
+    @pytest.mark.parametrize("padded", [False, True], ids=["absent", "padded"])
+    @pytest.mark.parametrize("attribute", ADDABLE)
+    def test_condition_on_the_missing_column_fails(self, narrow_ddf, attribute, padded):
+        """The API rejects this rule. A rule queued before it did must not
+        remove every tree."""
+        if padded:
+            narrow_ddf = narrow_ddf.assign(**{attribute: np.nan})
+        rule = {
+            "conditions": [{"attribute": attribute, "operator": "ne", "value": 90}],
+            "actions": [{"modifier": "remove"}],
+        }
+        with pytest.raises(ProcessingError) as exc:
+            add_replaced_columns(narrow_ddf, self.COLUMNS, [rule])
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+        assert attribute in exc.value.message
+
+    def test_two_rules_add_two_columns(self, narrow_ddf):
+        """The second rule can test the column that the first one sets."""
+        rules = [
+            {
+                "conditions": [],
+                "actions": [{"attribute": "dbh", "modifier": "replace", "value": 20}],
+            },
+            {
+                "conditions": [{"attribute": "dbh", "operator": "eq", "value": 20}],
+                "actions": [
+                    {"attribute": "fia_species_code", "modifier": "replace", "value": 9}
+                ],
+            },
+        ]
+        ddf, columns = add_replaced_columns(narrow_ddf, self.COLUMNS, rules)
+        result = ddf.map_partitions(apply_modifications, rules).compute()
+
+        assert {c["key"] for c in columns} == set(result.columns)
+        assert (result["fia_species_code"] == 9).all()
+
+    @pytest.mark.parametrize(
+        "attribute, value", [("fia_species_code", 122), ("dbh", 50)]
+    )
+    @pytest.mark.parametrize("operator, removes_set", [("eq", True), ("ne", False)])
+    def test_remove_after_a_partial_replace_keeps_the_empty_trees(
+        self, narrow_ddf, attribute, value, operator, removes_set
+    ):
+        """Only trees with a value can match, so the others are never removed."""
+        rules = [
+            {
+                "conditions": [
+                    {"attribute": "height", "operator": "gt", "value": 20.0}
+                ],
+                "actions": [
+                    {"attribute": attribute, "modifier": "replace", "value": value}
+                ],
+            },
+            {
+                "conditions": [
+                    {"attribute": attribute, "operator": operator, "value": value}
+                ],
+                "actions": [{"modifier": "remove"}],
+            },
+        ]
+        ddf, _ = add_replaced_columns(narrow_ddf, self.COLUMNS, rules)
+        result = ddf.map_partitions(apply_modifications, rules).compute()
+
+        height = narrow_ddf["height"].compute()
+        n_empty = (height <= 20.0).sum()
+        assert 0 < n_empty < len(height)
+        assert result[attribute].isna().sum() == n_empty
+        assert len(result) == (n_empty if removes_set else len(height))
+
+    @pytest.mark.parametrize("attribute", ["dbh", "crown_base_height"])
+    @pytest.mark.parametrize("padded", [False, True], ids=["absent", "padded"])
+    def test_expression_on_the_missing_column_fails(
+        self, narrow_ddf, attribute, padded
+    ):
+        """Also when a later rule sets the column."""
+        if padded:
+            narrow_ddf = narrow_ddf.assign(**{attribute: np.nan})
+        rules = [
+            {
+                "conditions": [{"expression": f"{attribute} != 90"}],
+                "actions": [{"modifier": "remove"}],
+            },
+            {
+                "conditions": [],
+                "actions": [
+                    {"attribute": attribute, "modifier": "replace", "value": 1}
+                ],
+            },
+        ]
+        with pytest.raises(ProcessingError) as exc:
+            add_replaced_columns(narrow_ddf, self.COLUMNS, rules)
+        assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+        assert attribute in exc.value.message
+
+    def test_arithmetic_on_the_missing_column_fails(self, narrow_ddf):
+        """A `replace` before it, also in the same rule, sets the column."""
+        double = {"attribute": "dbh", "modifier": "multiply", "value": 2}
+        set_dbh = {"attribute": "dbh", "modifier": "replace", "value": 20}
+        for actions in ([double], [double, set_dbh]):
+            rule = {"conditions": [], "actions": actions}
+            with pytest.raises(ProcessingError) as exc:
+                add_replaced_columns(narrow_ddf, self.COLUMNS, [rule])
+            assert exc.value.code == "MISSING_REQUIRED_COLUMNS"
+
+        rule = {"conditions": [], "actions": [set_dbh, double]}
+        ddf, _ = add_replaced_columns(narrow_ddf, self.COLUMNS, [rule])
+        result = ddf.map_partitions(apply_modifications, [rule]).compute()
+        assert (result["dbh"] == 40).all()

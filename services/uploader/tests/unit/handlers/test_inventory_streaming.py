@@ -94,6 +94,7 @@ def _trees(n: int, seed: int, with_id: bool = True) -> pd.DataFrame:
                 2
             ),
             "plot_id": rng.integers(1, 5000, n),
+            "live_fuel_moisture": masked(rng.uniform(40, 250, n).round(1), 0.1),
         }
     )
     return df if with_id else df.drop(columns="tree_id")
@@ -133,7 +134,7 @@ def _write_geo(gdf: gpd.GeoDataFrame, path: Path, rfc7946: bool = True) -> Path:
 
 
 def _eager(fmt: str, path: Path, col_map: dict) -> dict:
-    """The pre-#764 handler on the whole file: parse, pad, validate, filter,
+    """The pre-#764 handler on the whole file: parse, validate, filter,
     number. Returns its rows (as Parquet would store them), bounds, provided
     columns and pandas column summaries."""
     rename = {user_col: v2_name for v2_name, user_col in col_map.items()}
@@ -166,9 +167,6 @@ def _eager(fmt: str, path: Path, col_map: dict) -> dict:
                 df[v2_col] = gdf[col].values
 
     provided = [c for c in inventory._COLUMN_METADATA if c in df.columns]
-    for col in inventory._OPTIONAL_COLUMNS:
-        if col not in df.columns:
-            df[col] = None
     try:
         df = inventory._InventorySchema.validate(df, lazy=True)
     except SchemaErrors as e:
@@ -275,7 +273,7 @@ def _cases(error: ProcessingError) -> list[dict]:
 def _assert_same_result(eager: dict, streamed: dict) -> None:
     rows = pd.read_parquet(streamed["out"])
     # Accepted difference: the Parquet column order is canonical.
-    assert list(rows.columns) == list(inventory._COLUMN_METADATA)
+    assert list(rows.columns) == eager["provided"]
     rows = rows.sort_values("tree_id").reset_index(drop=True)
     expected = eager["rows"].sort_values("tree_id").reset_index(drop=True)
     pd.testing.assert_frame_equal(rows[expected.columns], expected, check_exact=True)
@@ -320,8 +318,7 @@ class TestMatchesEager:
         _compare(tmp_path, monkeypatch, "csv", path, col_map)
 
     def test_csv_generated_ids_null_and_absent_columns(self, tmp_path, monkeypatch):
-        """No tree_id, an all-empty dbh, crown_radius absent (padded, not
-        reported)."""
+        """No tree_id, an all-empty dbh, crown_radius absent."""
         df = _trees(6000, 2, with_id=False).drop(columns="crown_radius")
         df["dbh"] = np.nan
         path = tmp_path / "trees.csv"
@@ -403,11 +400,11 @@ class TestMatchesEager:
         assert "field_uniqueness" in streamed.suggestion
 
     @pytest.mark.parametrize("fmt", ["csv", "geojson"])
-    def test_padded_columns_in_crown_base_height_failures(
+    def test_absent_columns_in_crown_base_height_failures(
         self, tmp_path, monkeypatch, fmt
     ):
         """Frames that fail the crown-base-height check, with the other
-        optional columns missing and padded with typed nulls (#778)."""
+        optional columns missing (#778)."""
         df = _trees(6000, 16, with_id=False)[["x", "y", "height", "crown_base_height"]]
         rows = [5, 2500, 5900]
         df.loc[rows, "crown_base_height"] = df.loc[rows, "height"] + 1

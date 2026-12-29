@@ -453,8 +453,9 @@ class TestHandleChmCrownSegmentation:
             "type": "tree",
         }
 
-    def _run(self, chm, inventory, domain_gdf):
-        """Run the handler on `chm`; return the frame it would write."""
+    def _run(self, chm, inventory, domain_gdf, with_result=False):
+        """Run the handler on `chm`; return the frame it would write, and with
+        `with_result` also what the handler returns."""
         saved = {}
 
         def fake_save(inventory_id, ddf, columns, *args, **kwargs):
@@ -472,8 +473,21 @@ class TestHandleChmCrownSegmentation:
             patch("standgen.handlers.chm.save_parquet_with_summary", fake_save),
             patch("standgen.handlers.chm.count_inventory_rows", return_value=None),
         ):
-            handle_chm(inventory, inventory["source"], domain_gdf, MagicMock())
-        return saved["df"]
+            result = handle_chm(inventory, inventory["source"], domain_gdf, MagicMock())
+        return (saved["df"], result) if with_result else saved["df"]
+
+    def test_create_time_replace_adds_a_missing_column(self, mock_domain_gdf):
+        """The written frame and the returned columns both have it (#320)."""
+        inventory = self._inventory(None)
+        inventory["modifications"] = [
+            {
+                "conditions": [],
+                "actions": [{"attribute": "dbh", "modifier": "replace", "value": 30.0}],
+            }
+        ]
+        df, result = self._run(_cone_chm(), inventory, mock_domain_gdf, True)
+        assert df["dbh"].tolist() == [30.0]
+        assert [c["key"] for c in result["columns"]] == ["x", "y", "height", "dbh"]
 
     def test_without_segmentation_has_no_crown_radius(self, mock_domain_gdf):
         with patch("standgen.handlers.chm.dalponte2016") as mock_segment:
@@ -585,6 +599,58 @@ class TestHandleChmCrownSegmentation:
         ):
             self._run(_cone_chm(), self._inventory(self.SEGMENTATION), mock_domain_gdf)
         assert exc_info.value.code == "INVALID_SEGMENTATION_PARAMS"
+
+
+class TestHandleChmLiveFuelMoisture:
+    @patch("standgen.handlers.chm.count_inventory_rows", return_value=2)
+    @patch("standgen.handlers.chm.get_document")
+    @patch("standgen.handlers.chm.load_grid")
+    @patch("standgen.handlers.chm.save_parquet_with_summary")
+    @patch("standgen.handlers.chm.fixed_window_filter")
+    def test_creation_rule_adds_the_column(
+        self,
+        mock_filter,
+        mock_save,
+        mock_load,
+        mock_get,
+        _mock_count,
+        mock_inventory_lmf,
+        mock_domain_gdf,
+        mock_trees_ddf,
+    ):
+        """A creation rule can fill the column, which a CHM does not provide."""
+        TestHandleChm()._setup_mock_grid(mock_get, mock_load)
+        mock_filter.return_value = mock_trees_ddf
+        stats = {"live_fuel_moisture": {"count": 1}}
+        mock_save.return_value = ("gs://test", stats, None)
+        mock_inventory_lmf["modifications"] = [
+            {
+                "conditions": [
+                    {"attribute": "height", "operator": "gt", "value": 20.0}
+                ],
+                "actions": [
+                    {
+                        "attribute": "live_fuel_moisture",
+                        "modifier": "replace",
+                        "value": 110,
+                    }
+                ],
+            }
+        ]
+        result = handle_chm(
+            mock_inventory_lmf,
+            mock_inventory_lmf["source"],
+            mock_domain_gdf,
+            MagicMock(),
+        )
+
+        _, ddf, columns, *_ = mock_save.call_args[0]
+        df = ddf.compute()
+        np.testing.assert_array_equal(df["height"], [15.0, 25.0])
+        np.testing.assert_array_equal(df["live_fuel_moisture"], [np.nan, 110.0])
+        column = {"key": "live_fuel_moisture", "type": "continuous", "unit": "%"}
+        assert columns == [*CHM_INVENTORY_COLUMNS, column]
+        assert result["columns"][-1] == {**column, "summary": {"count": 1}}
 
 
 class TestCountLabels:

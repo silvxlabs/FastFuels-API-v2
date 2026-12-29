@@ -30,6 +30,7 @@ from lib.firestore import DocumentNotFoundError, get_document
 from standgen.columns import generate_tree_ids
 from standgen.modifications import (
     _has_spatial_condition,
+    add_replaced_columns,
     apply_modifications,
     resolve_spatial_conditions,
 )
@@ -191,6 +192,7 @@ def handle_chm(
     # Apply modifications (lazily) before the single write. Resolve spatial-condition
     # geometries once here, off the per-partition path, when any are present.
     modifications = inventory.get("modifications", [])
+    ddf, columns = add_replaced_columns(ddf, inventory["columns"], modifications)
     if modifications:
         progress("Applying modifications...", 80)
         if _has_spatial_condition(modifications):
@@ -220,7 +222,7 @@ def handle_chm(
     # full CHM.
     progress("Writing inventory data...", 90)
     _, stats, forestry_metrics = save_parquet_with_summary(
-        inventory_id, ddf, inventory["columns"], inventory["type"], domain_gdf
+        inventory_id, ddf, columns, inventory["type"], domain_gdf
     )
 
     # Read the tree count from the written Parquet footer (footer-only, no recompute).
@@ -243,9 +245,7 @@ def handle_chm(
     progress("Complete", 100)
     return {
         "georeference": georeference,
-        "columns": [
-            {**col, "summary": stats.get(col["key"])} for col in inventory["columns"]
-        ],
+        "columns": [{**col, "summary": stats.get(col["key"])} for col in columns],
         "forestry_metrics": forestry_metrics,
     }
 

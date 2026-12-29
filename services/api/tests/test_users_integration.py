@@ -20,6 +20,7 @@ from lib.config import (
     GRIDS_COLLECTION,
     KEYS_COLLECTION,
     USERS_COLLECTION,
+    WORKFLOWS_COLLECTION,
 )
 from tests.conftest import TEST_URL
 from tests.fixtures import (
@@ -187,6 +188,18 @@ class TestUsersMeUsage:
         assert usage["lifecycle"]["resource_ttl_days"] == 180
         assert usage["lifecycle"]["failed_resource_ttl_days"] == 14
         assert usage["lifecycle"]["next_expiry_on"] is None
+
+    def test_workflows_report_only_a_total(self, owner_env, firestore_client):
+        owner_client, owner_id, domain_id = owner_env()
+        ref = firestore_client.collection(WORKFLOWS_COLLECTION).document(
+            f"test-{uuid4().hex}"
+        )
+        ref.set({"id": ref.id, "owner_id": owner_id, "domain_id": domain_id})
+        try:
+            usage = owner_client.get("/users/me/usage").json()
+            assert usage["workflows"] == {"total": {"usage": 1, "limit": 200}}
+        finally:
+            ref.delete()
 
     def test_usage_is_scoped_to_the_application_owner(self, owner_env):
         owner_client, _, _ = owner_env(

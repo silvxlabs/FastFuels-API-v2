@@ -35,6 +35,7 @@ from api.resources.inventories.utils import (
     validate_feature_conditions,
     validate_inventory_wide_treatment_area,
     validate_treatment_columns,
+    validate_treatment_values,
 )
 from api.resources.modifications import stringify_modification_coordinates
 from api.schema import JobStatus
@@ -120,6 +121,9 @@ async def apply_treatments(
     treatment removes only trees in the region, but trees in the region must
     also clear the crowns of the trees around it.
 
+    A diameter or basal-area treatment of a region keeps the trees in it that
+    have no `dbh`. They do not count toward a basal-area target.
+
     Basal-area and crown-spacing treatments hold their entire treated population
     in memory at once, so an inventory-wide one over a very large domain is
     rejected with 422 — scope it with a spatial condition.
@@ -132,6 +136,11 @@ async def apply_treatments(
     allometry (`fia_species_code`, `dbh`, `height`, and, for `purves`,
     `crown_base_height`). A CHM-derived inventory with crown segmentation can be
     thinned with `rank_by: height` and the `crown_radius` column.
+
+    Without spatial conditions, every tree must have a value in `dbh` for a
+    diameter or basal-area treatment, and in the `rank_by` column for a
+    crown-spacing treatment. The columns of a radius allometry need a value for
+    every tree in the inventory, also with spatial conditions.
 
     ## Response
 
@@ -152,7 +161,8 @@ async def apply_treatments(
       caller, or is not in this domain.
     - **422 Unprocessable Content**: The inventory is not in `completed` status
       (and is not a retryable failed treatment); the inventory lacks a column a
-      treatment reads (e.g. `dbh` on a CHM-derived inventory); an
+      treatment reads (e.g. `dbh` on a CHM-derived inventory), or some trees
+      have no value in a column that needs one for every tree; an
       inventory-wide basal-area or crown-spacing treatment over a very large
       domain; or a referenced `feature_id` is missing, cross-domain, or not
       completed.
@@ -199,6 +209,7 @@ async def apply_treatments(
             body.treatments,
             {column["key"] for column in inventory_data.get("columns", [])},
         )
+        validate_treatment_values(body.treatments, inventory_data.get("columns", []))
 
         pending = inventory_data.get("pending_treatments") or []
         inventory_status = inventory_data.get("status")

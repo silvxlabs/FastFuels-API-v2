@@ -216,12 +216,10 @@ def apply_single_treatment(
 
     thinner = build_thinner(treatment, target_m2)
 
-    # Inventory-wide: thin the whole population.
-    if not conditions:
-        return thinner.apply(df, dia_column_name=DIA_COLUMN).reset_index(drop=True)
-
-    # Spatially scoped: thin only the in-region subset, keep the rest untouched.
-    mask = build_condition_mask(df, conditions)
+    # Thin the trees in the region (all of them without conditions), and keep the
+    # rest untouched. A tree with no dbh stays in the rest: the thinners would
+    # drop it.
+    mask = build_condition_mask(df, conditions) & df[DIA_COLUMN].notna()
     subset = df[mask]
     rest = df[~mask]
 

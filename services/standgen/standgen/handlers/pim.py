@@ -27,6 +27,7 @@ from standgen.columns import (
 from standgen.crown_base import crown_base_height
 from standgen.modifications import (
     _has_spatial_condition,
+    add_replaced_columns,
     apply_modifications,
     resolve_spatial_conditions,
 )
@@ -228,6 +229,7 @@ def expand_plots(
     # Apply modifications if present. Resolve spatial-condition geometries once
     # here (off the per-partition path) when any are present.
     modifications = inventory.get("modifications", [])
+    ddf, columns = add_replaced_columns(ddf, inventory["columns"], modifications)
     if modifications:
         progress("Applying modifications...", 77)
         if _has_spatial_condition(modifications):
@@ -253,7 +255,7 @@ def expand_plots(
     # Write Parquet to GCS (lazy — each partition writes separately)
     progress("Writing inventory data...", 80)
     _, stats, forestry_metrics = save_parquet_with_summary(
-        inventory_id, ddf, inventory["columns"], inventory["type"], domain_gdf
+        inventory_id, ddf, columns, inventory["type"], domain_gdf
     )
 
     # Compute georeference from domain
@@ -264,9 +266,7 @@ def expand_plots(
 
     return {
         "georeference": georeference,
-        "columns": [
-            {**col, "summary": stats.get(col["key"])} for col in inventory["columns"]
-        ],
+        "columns": [{**col, "summary": stats.get(col["key"])} for col in columns],
         "forestry_metrics": forestry_metrics,
     }
 

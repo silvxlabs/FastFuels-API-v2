@@ -1,15 +1,11 @@
 """The default QUIC-Fire workflow of the web app, as a create request.
 
-It has the 15 nodes and 23 edges of the approved design. The path of the live
-fuel moisture node is a stand-in until its own endpoint exists (#870).
+It has the 15 nodes and 23 edges of the approved design.
 """
 
 import json
 
 from api.resources.workflows.examples import EXAMPLE_DOMAIN_ID
-
-# Replace with "grids/fuel-condition/canopy/lfmc" when #870 is merged.
-LIVE_FUEL_MOISTURE_PATH = "grids/resample"
 
 _MASKS = ("roads", "water", "buildings")
 
@@ -113,7 +109,7 @@ DEFAULT_QUICFIRE_WORKFLOW = {
             "live_fuel_moisture",
             "Live fuel moisture",
             "fuel_moisture",
-            LIVE_FUEL_MOISTURE_PATH,
+            "grids/fuel-condition/canopy/lfmc",
             {"lfmc": {"method": "uniform", "value": 100}},
             [("canopy_fuel", "source_canopy_grid_id")],
         ),

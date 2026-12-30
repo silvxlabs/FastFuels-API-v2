@@ -92,6 +92,24 @@ EXAMPLE_REDUCE_TALL_TREES = {
     ],
 }
 
+# Give one species its own live fuel moisture (%)
+EXAMPLE_SET_LIVE_FUEL_MOISTURE = {
+    "modifications": [
+        {
+            "conditions": {
+                "attribute": "fia_species_code",
+                "operator": "eq",
+                "value": 122,
+            },
+            "actions": {
+                "attribute": "live_fuel_moisture",
+                "modifier": "replace",
+                "value": 95,
+            },
+        }
+    ],
+}
+
 # Combined conditions: species + dbh filter
 EXAMPLE_COMBINED_CONDITIONS = {
     "modifications": [
@@ -254,6 +272,14 @@ APPLY_MODIFICATIONS_OPENAPI_EXAMPLES = {
         "summary": "Reduce tall tree heights",
         "description": "Multiply height by 0.9 for trees taller than 65 feet.",
     },
+    "set_live_fuel_moisture": {
+        "value": EXAMPLE_SET_LIVE_FUEL_MOISTURE,
+        "summary": "Set live fuel moisture by species",
+        "description": (
+            "Set `live_fuel_moisture` to 95 % for ponderosa pine (FIA code 122). "
+            "The other trees keep their value, or stay empty."
+        ),
+    },
     "multiple_modifications": {
         "value": EXAMPLE_MULTIPLE_MODIFICATIONS,
         "summary": "Multiple modifications",
@@ -304,6 +330,7 @@ ALL_MODIFICATIONS_EXAMPLE_VALUES = [
     ("remove_by_tree_id", EXAMPLE_REMOVE_BY_TREE_ID),
     ("remove_by_expression", EXAMPLE_REMOVE_BY_EXPRESSION),
     ("reduce_tall_trees", EXAMPLE_REDUCE_TALL_TREES),
+    ("set_live_fuel_moisture", EXAMPLE_SET_LIVE_FUEL_MOISTURE),
     ("combined_conditions", EXAMPLE_COMBINED_CONDITIONS),
     ("multiple_modifications", EXAMPLE_MULTIPLE_MODIFICATIONS),
     ("remove_trees_in_water_feature", EXAMPLE_REMOVE_TREES_IN_WATER_FEATURE),

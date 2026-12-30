@@ -38,6 +38,7 @@ class TestInventoryColumnMapping:
         assert mapping.crown_ratio is None
         assert mapping.crown_base_height is None
         assert mapping.crown_radius is None
+        assert mapping.live_fuel_moisture is None
 
     def test_partial_mapping_valid(self):
         mapping = InventoryColumnMapping(height="HT", fia_species_code="SPCD")
@@ -77,6 +78,14 @@ class TestInventoryColumnMapping:
         )
         assert req.columns.model_dump(exclude_none=True) == {
             "crown_radius": "CrownRad_m"
+        }
+
+    def test_live_fuel_moisture_mapping(self):
+        req = CreateInventoryUploadRequest(
+            format="csv", columns={"live_fuel_moisture": "LFMC_pct"}
+        )
+        assert req.columns.model_dump(exclude_none=True) == {
+            "live_fuel_moisture": "LFMC_pct"
         }
 
     def test_crown_base_height_mapping(self):

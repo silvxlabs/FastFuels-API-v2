@@ -43,6 +43,7 @@ from api.resources.grids.exports.router import router as grid_exports_router
 from api.resources.grids.fbfm13.router import router as fbfm13_router
 from api.resources.grids.fbfm40.router import router as fbfm40_router
 from api.resources.grids.fccs.router import router as fccs_router
+from api.resources.grids.fuel_condition.router import router as fuel_condition_router
 from api.resources.grids.fuel_moisture.router import router as fuel_moisture_router
 from api.resources.grids.lookup.router import router as lookup_router
 from api.resources.grids.modifications.router import router as modifications_router
@@ -906,6 +907,7 @@ router.include_router(disturbance_router, prefix="/disturbance")
 router.include_router(fbfm13_router, prefix="/fbfm13")
 router.include_router(fbfm40_router, prefix="/fbfm40")
 router.include_router(fccs_router, prefix="/fccs")
+router.include_router(fuel_condition_router, prefix="/fuel-condition")
 router.include_router(fuel_moisture_router, prefix="/fuel-moisture")
 router.include_router(topography_router, prefix="/topography")
 router.include_router(pim_router, prefix="/pim")

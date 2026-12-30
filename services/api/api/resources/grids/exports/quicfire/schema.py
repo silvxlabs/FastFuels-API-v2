@@ -172,8 +172,11 @@ class QuicfireExportRequest(BaseModel):
         default=None,
         description=(
             "3D canopy fuel moisture (%). Typically a tree-grid band, e.g. "
-            "'fuel_moisture.live'. Give together with `canopy_bulk_density`, "
-            "or omit both for a surface-only export."
+            "'fuel_moisture.live'. A grid from "
+            "`/grids/fuel-condition/canopy/lfmc` must be made from the same "
+            "canopy grid as `canopy_bulk_density`, or the request is rejected "
+            "with 422. Give together with `canopy_bulk_density`, or omit both "
+            "for a surface-only export."
         ),
     )
     canopy_savr: FieldSource | None = Field(

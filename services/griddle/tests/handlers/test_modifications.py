@@ -26,6 +26,7 @@ from shapely.geometry import LineString, MultiPolygon, Polygon
 
 from lib.errors import ProcessingError
 from lib.firestore import DocumentNotFoundError
+from lib.zarr_utils import load_zarr, save_zarr
 
 # 10×10 grid at 1 m resolution. Origin at (0, 10) so cells run y in [0,10] and
 # x in [0,10], with cell centers at half-integers (0.5, 1.5, ..., 9.5).
@@ -865,6 +866,65 @@ def test_actions_skip_sentinel_nodata_and_support_int_bands(
     valid = np.ones(GRID_SHAPE, dtype=bool)
     valid[0, 0] = False
     assert (values[valid] == expected).all()
+
+
+def _stored_dataset(arr: np.ndarray, nodata, tmp_path) -> xr.Dataset:
+    """Single 2D var `fuel_load.1hr`, saved to a Zarr store and read back."""
+    ds = xr.Dataset({"fuel_load.1hr": xr.DataArray(arr, dims=["y", "x"])})
+    ds = ds.rio.write_crs(GRID_CRS).rio.write_transform(GRID_TRANSFORM)
+    if nodata is not None:
+        ds["fuel_load.1hr"].rio.write_nodata(nodata, inplace=True)
+    path = str(tmp_path / "grid")
+    save_zarr(path, ds, (512, 512))
+    return load_zarr(path)
+
+
+@pytest.mark.parametrize(
+    "modifier, value, expected",
+    [
+        ("replace", 7, [7, 7, 7]),
+        ("add", 2, [4, 6, 8]),
+        ("subtract", 2, [0, 2, 4]),
+        ("multiply", 2, [4, 8, 12]),
+        ("divide", 2, [1, 2, 3]),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype, nodata, missing",
+    [
+        pytest.param(np.float32, np.nan, np.nan, id="float32-nan"),
+        pytest.param(np.float64, np.nan, np.nan, id="float64-nan"),
+        # Saving gives a float band without a nodata value a NaN one.
+        pytest.param(np.float32, None, np.nan, id="float32-undeclared"),
+        pytest.param(np.float32, -9999, -9999, id="float32-sentinel"),
+        pytest.param(np.float64, -9999, -9999, id="float64-sentinel"),
+        pytest.param(np.int16, -9999, -9999, id="int16-sentinel"),
+        pytest.param(np.uint8, 255, 255, id="uint8-sentinel"),
+    ],
+)
+def test_actions_keep_missing_cells_of_a_stored_band(
+    dtype, nodata, missing, modifier, value, expected, tmp_path
+):
+    """Every modifier changes the cells with data and leaves the missing one."""
+    arr = np.array([[2, 4], [6, missing]], dtype=dtype)
+    ds = _stored_dataset(arr, nodata, tmp_path)
+
+    apply_modifications(ds, [_whole_grid_rule(modifier, value)], "d")
+
+    values = ds["fuel_load.1hr"].values
+    assert values.dtype == dtype
+    np.testing.assert_array_equal(values.ravel(), [*expected, missing])
+
+
+def test_replace_changes_every_cell_of_a_stored_band_without_nodata(tmp_path):
+    """An integer band without a nodata value has no missing cells."""
+    arr = np.array([[2, 4], [6, -9999]], dtype=np.int16)
+    ds = _stored_dataset(arr, None, tmp_path)
+    assert ds["fuel_load.1hr"].rio.nodata is None
+
+    apply_modifications(ds, [_whole_grid_rule("replace", 7)], "d")
+
+    assert (ds["fuel_load.1hr"].values == 7).all()
 
 
 def test_empty_actions_skips_rule():

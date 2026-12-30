@@ -11,7 +11,6 @@ from api.resources.inventories.modification_models import (
 from api.resources.inventories.schema import (
     BASE_INVENTORY_COLUMNS,
     CHM_INVENTORY_COLUMNS,
-    LIVE_FUEL_MOISTURE_COLUMN,
 )
 from api.resources.inventories.utils import validate_modification_columns
 from fastapi import HTTPException
@@ -45,7 +44,7 @@ class TestColumnsTheInventoryHas:
     def test_pim_columns_satisfy_every_attribute(self, attribute):
         """All but `live_fuel_moisture`, which only the user can fill."""
         condition = {"attribute": attribute, "operator": "eq", "value": 1}
-        columns = PIM_COLUMNS | {LIVE_FUEL_MOISTURE_COLUMN.key}
+        columns = PIM_COLUMNS | {"live_fuel_moisture"}
         validate_modification_columns([_rule(condition, REMOVE)], columns)
 
     def test_height_rules_on_chm_ok(self):

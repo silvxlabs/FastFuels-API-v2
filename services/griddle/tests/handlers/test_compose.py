@@ -10,6 +10,7 @@ import xarray as xr
 from griddle.handlers.compose import compose_grid
 
 from lib.errors import ProcessingError
+from lib.zarr_utils import load_zarr, save_zarr
 
 
 def _make_ds(values: dict[str, np.ndarray], nodata: dict[str, float] | None = None):
@@ -27,6 +28,13 @@ def _make_ds(values: dict[str, np.ndarray], nodata: dict[str, float] | None = No
     ds = ds.rio.write_crs("EPSG:32611")
     ds = ds.rio.write_transform()
     return ds
+
+
+def _stored(ds: xr.Dataset, tmp_path) -> xr.Dataset:
+    """Return ds as a handler sees it: saved to a Zarr store and read back."""
+    path = str(tmp_path / "grid")
+    save_zarr(path, ds, (512, 512))
+    return load_zarr(path)
 
 
 def _make_3d_ds(values: dict[str, np.ndarray]):
@@ -1016,3 +1024,125 @@ class TestComposeGrid:
             )
 
         assert exc_info.value.code == "COMPOSE_UNSUPPORTED_DIMENSIONALITY"
+
+
+# (dtype, declared nodata value, value stored in the missing cell)
+STORED_BANDS = [
+    pytest.param(np.float32, np.nan, np.nan, id="float32-nan"),
+    pytest.param(np.float64, np.nan, np.nan, id="float64-nan"),
+    pytest.param(np.float32, -9999, -9999, id="float32-sentinel"),
+    pytest.param(np.float64, -9999, -9999, id="float64-sentinel"),
+    pytest.param(np.int16, -9999, -9999, id="int16-sentinel"),
+    pytest.param(np.uint8, 255, 255, id="uint8-sentinel"),
+    # Saving gives a float band without a nodata value a NaN one.
+    pytest.param(np.float32, None, np.nan, id="float32-undeclared"),
+]
+
+
+class TestStoredNodata:
+    """Missing cells in bands that went through save_zarr and load_zarr."""
+
+    @pytest.mark.parametrize(("dtype", "nodata", "missing"), STORED_BANDS)
+    @patch("griddle.handlers.compose.get_document")
+    @patch("griddle.handlers.compose.load_zarr")
+    def test_compute_keeps_missing_cell_missing(
+        self, mock_load_zarr, mock_get_document, dtype, nodata, missing, tmp_path
+    ):
+        mock_get_document.return_value = (None, _snapshot())
+        mock_load_zarr.return_value = _stored(
+            _make_ds(
+                {"fuel_load.1hr": np.array([[1, 2], [3, missing]], dtype=dtype)},
+                nodata={"fuel_load.1hr": nodata},
+            ),
+            tmp_path,
+        )
+
+        result = compose_grid(
+            _grid("fuel_load.1hr"),
+            _source(
+                [{"grid_id": "grid_a", "alias": "a"}],
+                compute=[
+                    {
+                        "output": "fuel_load.1hr",
+                        "operator": "add",
+                        "operands": ["a.fuel_load.1hr", "a.fuel_load.1hr"],
+                    }
+                ],
+            ),
+            MagicMock(),
+        )
+
+        np.testing.assert_array_equal(
+            result["fuel_load.1hr"].values, np.array([[2.0, 4.0], [6.0, np.nan]])
+        )
+        assert np.isnan(result["fuel_load.1hr"].rio.nodata)
+
+    @pytest.mark.parametrize(("dtype", "nodata", "missing"), STORED_BANDS)
+    @patch("griddle.handlers.compose.get_document")
+    @patch("griddle.handlers.compose.load_zarr")
+    def test_condition_is_false_on_missing_cell(
+        self, mock_load_zarr, mock_get_document, dtype, nodata, missing, tmp_path
+    ):
+        mock_get_document.return_value = (None, _snapshot())
+        mock_load_zarr.return_value = _stored(
+            _make_ds(
+                {
+                    "fuel_load.1hr": np.full((2, 2), 5.0),
+                    "fuel_depth": np.array([[1, 2], [3, missing]], dtype=dtype),
+                },
+                nodata={"fuel_depth": nodata},
+            ),
+            tmp_path,
+        )
+
+        result = compose_grid(
+            _grid("fuel_load.1hr"),
+            _source(
+                [{"grid_id": "grid_a", "alias": "a"}],
+                select=[
+                    {
+                        "output": "fuel_load.1hr",
+                        "from": "a.fuel_load.1hr",
+                        "conditions": [
+                            {"band": "a.fuel_depth", "operator": "ne", "value": 1}
+                        ],
+                        "else": 0,
+                    }
+                ],
+            ),
+            MagicMock(),
+        )
+
+        np.testing.assert_array_equal(
+            result["fuel_load.1hr"].values, np.array([[0.0, 5.0], [5.0, 0.0]])
+        )
+
+    @patch("griddle.handlers.compose.get_document")
+    @patch("griddle.handlers.compose.load_zarr")
+    def test_integer_band_without_nodata_keeps_every_cell(
+        self, mock_load_zarr, mock_get_document, tmp_path
+    ):
+        mock_get_document.return_value = (None, _snapshot())
+        mock_load_zarr.return_value = _stored(
+            _make_ds({"fuel_load.1hr": np.array([[1, 2], [3, -9999]], dtype=np.int16)}),
+            tmp_path,
+        )
+
+        result = compose_grid(
+            _grid("fuel_load.1hr"),
+            _source(
+                [{"grid_id": "grid_a", "alias": "a"}],
+                compute=[
+                    {
+                        "output": "fuel_load.1hr",
+                        "operator": "add",
+                        "operands": ["a.fuel_load.1hr", "a.fuel_load.1hr"],
+                    }
+                ],
+            ),
+            MagicMock(),
+        )
+
+        np.testing.assert_array_equal(
+            result["fuel_load.1hr"].values, np.array([[2.0, 4.0], [6.0, -19998.0]])
+        )

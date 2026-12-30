@@ -1366,3 +1366,110 @@ class TestJoinedNodata:
             (np.int16, -9999, [[0, 0, 0], [40, 50, -9999]]),
         )
         _assert_band(result, [[1, 2, 0], [40, 50, 0]], 0, np.int16)
+
+
+class TestElseNumberRange:
+    """An `else` number outside the range of an integer source band."""
+
+    @pytest.mark.parametrize(
+        ("dtype", "nodata", "number"),
+        [
+            (np.uint8, 255, 300),
+            (np.uint8, 255, 256),
+            (np.uint8, 255, -1),
+            (np.uint8, None, -9999),
+            (np.int16, -9999, 40000),
+            (np.int16, None, 32768),
+            (np.int16, None, -32769),
+            (np.int32, None, 2**31),
+            (np.int64, None, 2**63),
+        ],
+    )
+    def test_number_outside_the_band_range_raises(
+        self, dtype, nodata, number, tmp_path
+    ):
+        with pytest.raises(ProcessingError) as exc_info:
+            _join(tmp_path, (dtype, nodata, [[1, 2, 3], [4, 5, 6]]), else_=number)
+
+        error = exc_info.value
+        assert error.code == "BAND_VALUE_OUT_OF_RANGE"
+        band_range = f"from {np.iinfo(dtype).min} to {np.iinfo(dtype).max}"
+        assert "'fuel_load.1hr'" in error.message
+        assert f"cannot store {number:.15g}." in error.message
+        assert band_range in error.message
+        assert band_range in error.suggestion
+
+    def test_typed_literal_outside_the_band_range_raises(self, tmp_path):
+        with pytest.raises(ProcessingError) as exc_info:
+            _join(
+                tmp_path,
+                (np.uint8, 255, [[1, 2, 3], [4, 5, 6]]),
+                else_={"type": "literal", "value": 300, "unit": "kg/m**2"},
+            )
+        assert exc_info.value.code == "BAND_VALUE_OUT_OF_RANGE"
+
+    @pytest.mark.parametrize(
+        "threshold", [0, 2, 9], ids=["no-cell", "some-cells", "every-cell"]
+    )
+    @patch("griddle.handlers.compose.get_document")
+    @patch("griddle.handlers.compose.load_zarr")
+    def test_raises_whichever_cells_use_the_number(
+        self, mock_load_zarr, mock_get_document, threshold
+    ):
+        mock_get_document.return_value = (None, _snapshot())
+        mock_load_zarr.return_value = _make_ds(
+            {
+                "fbfm": np.array([[101, 102], [103, 104]], dtype=np.uint8),
+                "fuel_load.1hr": np.array([[1.0, 2.0], [3.0, 4.0]]),
+            }
+        )
+
+        with pytest.raises(ProcessingError) as exc_info:
+            compose_grid(
+                _grid({"key": "fbfm", "type": "categorical", "unit": None}),
+                _source(
+                    [{"grid_id": "grid_a", "alias": "a"}],
+                    select=[
+                        {
+                            "output": "fbfm",
+                            "from": "a.fbfm",
+                            "conditions": [
+                                {
+                                    "band": "a.fuel_load.1hr",
+                                    "operator": "gt",
+                                    "value": threshold,
+                                }
+                            ],
+                            "else": -9999,
+                        }
+                    ],
+                ),
+                MagicMock(),
+            )
+        assert exc_info.value.code == "BAND_VALUE_OUT_OF_RANGE"
+
+    @pytest.mark.parametrize("dtype", [np.uint8, np.int16, np.int32, np.int64])
+    @pytest.mark.parametrize("end", ["min", "max"])
+    def test_both_ends_of_the_band_range_are_kept(self, dtype, end, tmp_path):
+        number = getattr(np.iinfo(dtype), end)
+        result = _join(tmp_path, (dtype, None, [[1, 2, 3], [4, 5, 6]]), else_=number)
+        np.testing.assert_array_equal(result.values, [[1, 2, 3], [number] * 3])
+        assert result.rio.nodata is None
+        assert result.dtype == dtype
+
+    @pytest.mark.parametrize("number", [300.0, 300.5, -9999.0])
+    def test_float_outside_the_band_range_gives_a_float_band(self, number, tmp_path):
+        result = _join(
+            tmp_path, (np.uint8, 255, [[1, 2, 255], [4, 5, 6]]), else_=number
+        )
+        _assert_band(result, [[1, 2, 255], [number] * 3], 255, np.float64)
+
+    @pytest.mark.parametrize("number", [300, -9999])
+    def test_compute_on_an_integer_band_keeps_the_number(self, number, tmp_path):
+        result = _join(
+            tmp_path,
+            (np.uint8, 255, [[1, 2, 255], [4, 5, 6]]),
+            else_=number,
+            operator="add",
+        )
+        _assert_band(result, [[2, 4, np.nan], [number] * 3], np.nan, np.float64)

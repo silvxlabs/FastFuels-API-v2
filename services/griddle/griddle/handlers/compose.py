@@ -294,7 +294,7 @@ def _nodata_mask(da: xr.DataArray) -> np.ndarray:
         if np.issubdtype(arr.dtype, np.floating):
             return np.isnan(arr)
         return np.zeros(arr.shape, dtype=bool)
-    if isinstance(nodata, float) and np.isnan(nodata):
+    if np.isnan(nodata):
         return np.isnan(arr)
     return arr == nodata
 

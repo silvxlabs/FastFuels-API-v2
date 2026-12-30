@@ -286,13 +286,8 @@ class TestDuetSource:
             wind_variability=30,
             bands=[DuetBand.fuel_load_grass],
         )
-        # treevox routes on this triple; `input` is "grid" because DUET
-        # consumes a grid rather than an inventory.
-        assert (source.operation, source.input, source.entity) == (
-            "duet",
-            "grid",
-            "tree",
-        )
+        # Treevox routes on this name.
+        assert source.name == "duet"
 
     def test_round_trips_through_firestore_shape(self):
         source = DuetSource(

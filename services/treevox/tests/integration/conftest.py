@@ -303,9 +303,7 @@ def treevox_runner():
             "created_on": datetime.now(),
             "modified_on": datetime.now(),
             "source": {
-                "operation": "voxelize",
-                "input": "inventory",
-                "entity": "tree",
+                "name": "voxelize",
                 "source_inventory_id": inventory_id,
                 "resolution": resolution,
                 "bands": bands,
@@ -438,9 +436,7 @@ def duet_runner():
 
         grid_id = f"test-{uuid4().hex}"
         source = {
-            "operation": "duet",
-            "input": "grid",
-            "entity": "tree",
+            "name": "duet",
             "source_grid_id": source_grid_id,
             "years_since_burn": years_since_burn,
             "wind_direction": wind_direction,
@@ -543,7 +539,6 @@ def lfmc_runner():
     ) -> TreevoxResult:
         source = {
             "name": "lfmc",
-            "product": "canopy",
             "source_canopy_grid_id": canopy.grid_id,
             "source_canopy_grid_checksum": uuid4().hex,
             "date": "2026-08-28",

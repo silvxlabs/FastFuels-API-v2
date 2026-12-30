@@ -7,7 +7,7 @@ See the architecture summary in the API repo's `docs/` folder for the full pictu
 Mirrors griddle/standgen: a thin `dispatch.py` routes on the source, delegating the work to a `handlers/` package.
 
 - `main.py` — Cloud Function entry (HTTP trigger, retry/error arms). Thin.
-- `dispatch.py` — routes on the source `(name, product)` to a handler, or on `(operation, input, entity)` for the voxelize, DUET and irradiance grids, which have no `name`.
+- `dispatch.py` — routes on the source `name` to a handler.
 - `handlers/voxelize.py` — the tree-inventory voxelization job (`voxelize_inventory`) and its private stages, plus the `VoxelizationResult`/`GridLayout`/`BatchStats` dataclasses.
 - `handlers/lfmc.py` — live fuel moisture of a finished canopy grid (`compute_lfmc`, #870): one lazy dask graph on the canopy grid's chunks, no worker pool.
 - `voxelize.py` — pure compute (GridSpec, chunk binning, cache, voxelize_chunk). Worker-safe imports only.

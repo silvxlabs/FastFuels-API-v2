@@ -226,9 +226,7 @@ class TestIrradianceLeafluxSource:
 
     def test_discriminators_fixed(self):
         source = IrradianceLeafluxSource(**self._minimal())
-        assert source.operation == "irradiance"
-        assert source.input == "grid"
-        assert source.entity == "solar"
+        assert source.name == "irradiance"
 
     def test_source_lad_grid_checksum_defaults_to_none(self):
         source = IrradianceLeafluxSource(**self._minimal())
@@ -273,9 +271,7 @@ class TestIrradianceLeafluxSource:
             )
         )
         data = source.model_dump(mode="json", exclude_none=True)
-        assert data["operation"] == "irradiance"
-        assert data["input"] == "grid"
-        assert data["entity"] == "solar"
+        assert data["name"] == "irradiance"
         assert data["source_lad_grid_id"] == "grid-1"
         assert data["source_terrain_grid_id"] == "terrain-1"
         assert data["bands"] == [CANOPY, SURFACE]

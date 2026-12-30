@@ -109,9 +109,7 @@ class TestCreateLeafluxIrradianceGrid:
         assert data["chunks"] is None
 
         source = data["source"]
-        assert source["operation"] == "irradiance"
-        assert source["input"] == "grid"
-        assert source["entity"] == "solar"
+        assert source["name"] == "irradiance"
         assert source["source_lad_grid_id"] == source_lad_grid["id"]
         assert "source_terrain_grid_id" not in source
         assert source["bands"] == [SURFACE]
@@ -479,6 +477,4 @@ class TestCreateLeafluxIrradianceGrid:
             f"{response.status_code}: {response.json()}"
         )
         source = response.json()["source"]
-        assert source["operation"] == "irradiance"
-        assert source["input"] == "grid"
-        assert source["entity"] == "solar"
+        assert source["name"] == "irradiance"

@@ -366,11 +366,12 @@ def _apply_action(ds: xr.Dataset, action: dict, mask: np.ndarray) -> None:
         band_idx = list(da.coords["band"].values).index(band_coord_val)
         target = arr[band_idx]
 
-    # Sentinel-nodata cells are not data; leave them untouched. NaN nodata
-    # needs no exclusion (NaN arithmetic and the clamp below keep NaN).
+    # Missing cells are not data; leave them untouched. NaN never equals
+    # itself, so NaN nodata needs isnan.
     nodata = da.rio.nodata
-    if nodata is not None and nodata == nodata:
-        mask = mask & (target != nodata)
+    if nodata is not None:
+        missing = np.isnan(target) if np.isnan(nodata) else target == nodata
+        mask = mask & ~missing
 
     # Compute on a float copy of the selected cells so integer bands accept
     # non-integer values; the result is rounded back to the band dtype.

@@ -461,8 +461,34 @@ class TestPacked:
         assert out.dtype == np.float32
         assert np.isnan(out.rio.nodata)
 
-    def test_packed_unsigned_actual_range_stays_in_real_units(self, tmp_path):
-        """As bytes, -2 m would become 254."""
+    @pytest.mark.parametrize(
+        "attrs,expected",
+        [
+            # Rows of the table in #902.
+            (
+                {"scale_factor": np.int64(2), "_FillValue": np.int16(-9999)},
+                [0, 200, 6, np.nan],
+            ),
+            ({"scale_factor": np.int16(1000)}, [0, 100000, 3000, -9999000]),
+            ({"add_offset": np.int16(32700)}, [32700, 32800, 32703, 22701]),
+        ],
+        ids=["scale_and_nodata", "scale", "offset"],
+    )
+    def test_whole_number_packing(self, tmp_path, attrs, expected):
+        """The real values can be too large for the band's integer type."""
+        stored = np.array([0, 100, 3, -9999], dtype=np.int16)
+        ds = _build_2d_dataset(bands={"elevation": np.resize(stored, (20, 40))})
+        ds["elevation"].attrs.update(attrs)
+        path = _write_nc(ds, tmp_path / "whole.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)["elevation"]
+
+        np.testing.assert_array_equal(out.values, np.resize(expected, (20, 40)))
+        assert out.dtype == np.float32
+        assert np.isnan(out.rio.nodata)
+
+    def test_packed_unsigned_actual_range_is_dropped(self, tmp_path):
         stored = np.resize(np.array([0, 100, -52], dtype=np.int8), (20, 40))
         ds = _build_2d_dataset(bands={"elevation": stored})
         ds["elevation"].attrs.update(
@@ -479,13 +505,10 @@ class TestPacked:
         out = _store_and_load(built, tmp_path)["elevation"]
 
         np.testing.assert_array_equal(out.values, np.resize([-2, 48, 100], (20, 40)))
-        assert list(out.attrs["actual_range"]) == [-2, 100]
+        assert "actual_range" not in out.attrs
 
     def test_packed_valid_range_is_dropped(self, tmp_path):
-        """valid_* are in packed units, so GDAL would mask the real values.
-
-        CF defines actual_range in real units, so it stays correct.
-        """
+        """valid_* are in packed units, so GDAL would mask the real values."""
         stored = np.full((3, 20, 40), 500, dtype=np.int16)
         attrs = {
             "scale_factor": 0.001,
@@ -499,9 +522,7 @@ class TestPacked:
         ds = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
         out = _store_and_load(ds, tmp_path)
 
-        kept = out[self.BAND].attrs.keys()
-        assert not {"valid_range", "valid_min", "valid_max"} & kept
-        assert "actual_range" in kept
+        assert not attrs.keys() & out[self.BAND].attrs.keys()
 
     def test_unpacked_valid_range_is_kept(self, tmp_path):
         ds = _build_3d_dataset(band_name=self.BAND)
@@ -533,6 +554,28 @@ class TestPacked:
             np.testing.assert_array_equal(out[c].values, values)
             assert out[c].dtype == np.float64  # float32 is 0.5 m at UTM northings
         assert tuple(out.rio.transform())[:6] == (20, 0, 720400, 0, -20, 5190400)
+
+    def test_packed_extra_coordinate_is_unpacked(self, tmp_path):
+        """A file can also carry 2D lat and lon, next to a packed x and y."""
+        ds = _build_2d_dataset()
+        lat = np.resize([46.0, 46.5, 47.25], (20, 40))
+        ds = ds.assign_coords(lat=(("y", "x"), lat))
+        path = str(tmp_path / "lat.nc")
+        ds.to_netcdf(
+            path,
+            engine="h5netcdf",
+            encoding={
+                "lat": {"dtype": "int16", "scale_factor": 0.25, "add_offset": 46.0},
+                "x": {"dtype": "int16", "scale_factor": 10.0, "add_offset": 720400.0},
+            },
+        )
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)
+
+        np.testing.assert_array_equal(out["lat"].values, lat)
+        np.testing.assert_array_equal(out["x"].values, ds["x"].values)
+        assert (out["fbfm"] == 101).all()
 
     def test_unpacked_bands_keep_dtype_and_nodata(self, tmp_path):
         ds = _build_2d_dataset(
@@ -657,7 +700,30 @@ class TestUnsignedBytes:
         )
         assert out["elevation"].rio.nodata == 65535
 
-    def test_attributes_in_the_band_type_are_unsigned_too(self, tmp_path):
+    @pytest.mark.parametrize(
+        "attrs,nodata",
+        [
+            ({}, None),
+            ({"_FillValue": np.uint8(255)}, -1),
+            ({"missing_value": np.int16(-1)}, -1),
+        ],
+        ids=["none", "fill", "missing_int16"],
+    )
+    def test_false_marks_signed_bytes(self, tmp_path, attrs, nodata):
+        """The reverse: files without an int8 type store uint8 (#902)."""
+        stored = np.resize(np.array([5, 255, 254], dtype=np.uint8), (20, 40))
+        ds = _build_2d_dataset(bands={"elevation": stored})
+        ds["elevation"].attrs.update({"_Unsigned": "false", **attrs})
+        path = _write_nc(ds, tmp_path / "signed.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)["elevation"]
+
+        assert out.dtype == np.int8
+        np.testing.assert_array_equal(out.values, np.resize([5, -1, -2], (20, 40)))
+        assert out.rio.nodata == nodata
+
+    def test_attributes_in_the_signed_type_are_dropped(self, tmp_path):
         """A signed valid_range of 91 to -52 would mask every cell."""
         stored = np.resize(np.array([101, -115, -52], dtype=np.int8), (20, 40))
         ds = _build_2d_dataset(bands={"fbfm": stored})
@@ -675,9 +741,7 @@ class TestUnsignedBytes:
         built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
         attrs = _store_and_load(built, tmp_path)["fbfm"].attrs
 
-        assert list(attrs["valid_range"]) == [91, 204]
-        assert attrs["valid_max"] == 1000
-        assert list(attrs["flag_values"]) == [101, 141, 204]
+        assert not {"valid_range", "valid_max", "flag_values"} & attrs.keys()
         assert attrs["flag_meanings"] == "GR1 SH1 SB4"
 
     def test_z_coordinate(self, tmp_path):
@@ -757,16 +821,37 @@ class TestIntegerCodes:
         assert out.rio.crs.to_epsg() == 32611
 
     @pytest.mark.parametrize(
+        "band,dtype,fill,missing",
+        [
+            ("fbfm", np.int16, -32768, -9999),
+            ("plt_cn", np.int64, INT64_MAX, -1),
+        ],
+    )
+    def test_two_nodata_values_are_stored_as_one(
+        self, tmp_path, band, dtype, fill, missing
+    ):
+        """A stored grid has one nodata value; the other would read as a code."""
+        codes = [101, 2**53 + 1 if dtype == np.int64 else 204]
+        stored = np.resize(np.array([*codes, fill, missing], dtype=dtype), (20, 40))
+        ds = _build_2d_dataset(bands={band: stored})
+        ds[band].attrs.update(_FillValue=dtype(fill), missing_value=dtype(missing))
+        path = _write_nc(ds, tmp_path / "two.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)[band]
+
+        assert out.dtype == dtype
+        assert out.rio.nodata == fill
+        np.testing.assert_array_equal(
+            out.values, np.resize(np.array([*codes, fill, fill], dtype), (20, 40))
+        )
+
+    @pytest.mark.parametrize(
         "dtype,attrs",
         [
             (np.float32, {"_FillValue": np.float32(-9999)}),
             (np.int16, {"scale_factor": 2.0}),
             (np.int16, {"add_offset": 100.0, "_FillValue": np.int16(-9999)}),
-            # A stored grid has one nodata value; the other would read as a code.
-            (
-                np.int16,
-                {"_FillValue": np.int16(-9999), "missing_value": np.int16(-32768)},
-            ),
         ],
     )
     def test_other_codes_are_rejected(self, tmp_path, dtype, attrs):
@@ -878,6 +963,34 @@ class TestMissingValue:
         assert out.dtype == dtype
         assert out.rio.nodata is None
         np.testing.assert_array_equal(out.values, stored)
+
+    def test_a_rounded_int64_nodata_value_is_ignored(self, tmp_path):
+        """As a double, the largest int64 becomes 2**63, which no cell holds."""
+        stored = np.resize(np.array([101, INT64_MAX]), (20, 40))
+        ds = _build_2d_dataset(bands={"plt_cn": stored})
+        ds["plt_cn"].attrs["missing_value"] = np.float64(INT64_MAX)
+        path = _write_nc(ds, tmp_path / "rounded.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)["plt_cn"]
+
+        assert out.rio.nodata is None
+        np.testing.assert_array_equal(out.values, stored)
+
+    @pytest.mark.parametrize("text", ["none", ""])
+    @pytest.mark.parametrize("band,dtype", [("cbd", np.float32), ("fbfm", np.int16)])
+    def test_text_is_ignored(self, tmp_path, band, dtype, text):
+        stored = np.resize(np.array([0, 2, 5], dtype=dtype), (20, 40))
+        ds = _build_2d_dataset(bands={band: stored})
+        ds[band].attrs["missing_value"] = text
+        path = _write_nc(ds, tmp_path / "text.nc")
+
+        built = _build_netcdf_dataset(path, DOMAIN_CRS, DOMAIN_GDF, 0)
+        out = _store_and_load(built, tmp_path)[band]
+
+        assert out.dtype == dtype
+        np.testing.assert_array_equal(out.values, stored)
+        assert "missing_value" not in out.attrs
 
     def test_the_other_nodata_value_still_counts(self, tmp_path):
         stored = np.full((20, 40), 101, dtype=np.int16)

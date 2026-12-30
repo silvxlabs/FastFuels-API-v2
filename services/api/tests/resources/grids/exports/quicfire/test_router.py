@@ -87,7 +87,6 @@ def lfmc_grid(firestore_client, domain_for_testing, canopy_grid):
             status="completed",
             source={
                 "name": "lfmc",
-                "product": "canopy",
                 "source_canopy_grid_id": canopy_grid["id"],
                 "source_canopy_grid_checksum": canopy_grid["checksum"],
                 "lfmc": {"method": "uniform", "value": 90},

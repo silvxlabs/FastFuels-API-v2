@@ -567,7 +567,6 @@ class TestCheckLfmcCanopy:
     def _lfmc_source(**overrides) -> dict:
         return {
             "name": "lfmc",
-            "product": "canopy",
             "source_canopy_grid_id": "canopy",
             "source_canopy_grid_checksum": "abc",
         } | overrides
@@ -610,7 +609,7 @@ class TestCheckLfmcCanopy:
         [
             None,
             {"name": "upload"},
-            {"operation": "voxelize", "source_inventory_id": "inventory"},
+            {"name": "voxelize", "source_inventory_id": "inventory"},
         ],
         ids=["no_source", "upload", "voxelize"],
     )

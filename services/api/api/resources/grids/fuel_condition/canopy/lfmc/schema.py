@@ -98,7 +98,6 @@ class CanopyLfmcSource(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: Literal["lfmc"] = "lfmc"
-    product: Literal["canopy"] = "canopy"
 
     source_canopy_grid_id: str
     source_canopy_grid_checksum: str | None = Field(

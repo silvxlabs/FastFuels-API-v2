@@ -96,9 +96,7 @@ def canopy_factory(seed, domain_for_testing):
             status=status,
             source=source
             or {
-                "operation": "voxelize",
-                "input": "inventory",
-                "entity": "tree",
+                "name": "voxelize",
                 "source_inventory_id": inventory_id,
                 "source_inventory_checksum": "checksum-at-voxelization",
             },
@@ -207,7 +205,6 @@ class TestCreate:
         source = stored(GRIDS_COLLECTION, response.json()["id"])["source"]
         assert source == {
             "name": "lfmc",
-            "product": "canopy",
             "source_canopy_grid_id": canopy["id"],
             "source_canopy_grid_checksum": canopy["checksum"],
             "date": "2026-08-28",
@@ -228,7 +225,6 @@ class TestCreate:
         assert response.status_code == 201, response.text
         assert stored(GRIDS_COLLECTION, response.json()["id"])["source"] == {
             "name": "lfmc",
-            "product": "canopy",
             "source_canopy_grid_id": canopy["id"],
             "source_canopy_grid_checksum": canopy["checksum"],
             "source_inventory_id": inventory["id"],
@@ -290,7 +286,6 @@ class TestCanopyGrid:
             bands=[MOISTURE],
             source={
                 "name": "lfmc",
-                "product": "canopy",
                 "source_canopy_grid_id": "test-canopy",
                 "lfmc": UNIFORM,
             },

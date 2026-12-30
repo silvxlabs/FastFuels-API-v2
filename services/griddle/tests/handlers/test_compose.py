@@ -10,6 +10,7 @@ import xarray as xr
 from griddle.handlers.compose import compose_grid
 
 from lib.errors import ProcessingError
+from lib.zarr_utils import load_zarr, save_zarr
 
 
 def _make_ds(values: dict[str, np.ndarray], nodata: dict[str, float] | None = None):
@@ -27,6 +28,13 @@ def _make_ds(values: dict[str, np.ndarray], nodata: dict[str, float] | None = No
     ds = ds.rio.write_crs("EPSG:32611")
     ds = ds.rio.write_transform()
     return ds
+
+
+def _stored(ds: xr.Dataset, tmp_path) -> xr.Dataset:
+    """Return ds as a handler sees it: saved to a Zarr store and read back."""
+    path = str(tmp_path / "grid")
+    save_zarr(path, ds, (512, 512))
+    return load_zarr(path)
 
 
 def _make_3d_ds(values: dict[str, np.ndarray]):
@@ -1016,3 +1024,452 @@ class TestComposeGrid:
             )
 
         assert exc_info.value.code == "COMPOSE_UNSUPPORTED_DIMENSIONALITY"
+
+
+# (dtype, declared nodata value, value stored in the missing cell)
+STORED_BANDS = [
+    pytest.param(np.float32, np.nan, np.nan, id="float32-nan"),
+    pytest.param(np.float64, np.nan, np.nan, id="float64-nan"),
+    pytest.param(np.float32, -9999, -9999, id="float32-sentinel"),
+    pytest.param(np.float64, -9999, -9999, id="float64-sentinel"),
+    pytest.param(np.int16, -9999, -9999, id="int16-sentinel"),
+    pytest.param(np.uint8, 255, 255, id="uint8-sentinel"),
+    # Saving gives a float band without a nodata value a NaN one.
+    pytest.param(np.float32, None, np.nan, id="float32-undeclared"),
+    pytest.param(np.float32, -9999, np.nan, id="float32-nan-cell-sentinel-nodata"),
+]
+
+
+class TestStoredNodata:
+    """Missing cells in bands that went through save_zarr and load_zarr."""
+
+    @pytest.mark.parametrize(("dtype", "nodata", "missing"), STORED_BANDS)
+    @patch("griddle.handlers.compose.get_document")
+    @patch("griddle.handlers.compose.load_zarr")
+    def test_compute_keeps_missing_cell_missing(
+        self, mock_load_zarr, mock_get_document, dtype, nodata, missing, tmp_path
+    ):
+        mock_get_document.return_value = (None, _snapshot())
+        mock_load_zarr.return_value = _stored(
+            _make_ds(
+                {"fuel_load.1hr": np.array([[1, 2], [3, missing]], dtype=dtype)},
+                nodata={"fuel_load.1hr": nodata},
+            ),
+            tmp_path,
+        )
+
+        result = compose_grid(
+            _grid("fuel_load.1hr"),
+            _source(
+                [{"grid_id": "grid_a", "alias": "a"}],
+                compute=[
+                    {
+                        "output": "fuel_load.1hr",
+                        "operator": "add",
+                        "operands": ["a.fuel_load.1hr", "a.fuel_load.1hr"],
+                    }
+                ],
+            ),
+            MagicMock(),
+        )
+
+        np.testing.assert_array_equal(
+            result["fuel_load.1hr"].values, np.array([[2.0, 4.0], [6.0, np.nan]])
+        )
+        assert np.isnan(result["fuel_load.1hr"].rio.nodata)
+
+    @pytest.mark.parametrize(("dtype", "nodata", "missing"), STORED_BANDS)
+    @patch("griddle.handlers.compose.get_document")
+    @patch("griddle.handlers.compose.load_zarr")
+    def test_condition_is_false_on_missing_cell(
+        self, mock_load_zarr, mock_get_document, dtype, nodata, missing, tmp_path
+    ):
+        mock_get_document.return_value = (None, _snapshot())
+        mock_load_zarr.return_value = _stored(
+            _make_ds(
+                {
+                    "fuel_load.1hr": np.full((2, 2), 5.0),
+                    "fuel_depth": np.array([[1, 2], [3, missing]], dtype=dtype),
+                },
+                nodata={"fuel_depth": nodata},
+            ),
+            tmp_path,
+        )
+
+        result = compose_grid(
+            _grid("fuel_load.1hr"),
+            _source(
+                [{"grid_id": "grid_a", "alias": "a"}],
+                select=[
+                    {
+                        "output": "fuel_load.1hr",
+                        "from": "a.fuel_load.1hr",
+                        "conditions": [
+                            {"band": "a.fuel_depth", "operator": "ne", "value": 1}
+                        ],
+                        "else": 0,
+                    }
+                ],
+            ),
+            MagicMock(),
+        )
+
+        np.testing.assert_array_equal(
+            result["fuel_load.1hr"].values, np.array([[0.0, 5.0], [5.0, 0.0]])
+        )
+
+    @patch("griddle.handlers.compose.get_document")
+    @patch("griddle.handlers.compose.load_zarr")
+    def test_integer_band_without_nodata_keeps_every_cell(
+        self, mock_load_zarr, mock_get_document, tmp_path
+    ):
+        mock_get_document.return_value = (None, _snapshot())
+        mock_load_zarr.return_value = _stored(
+            _make_ds({"fuel_load.1hr": np.array([[1, 2], [3, -9999]], dtype=np.int16)}),
+            tmp_path,
+        )
+
+        result = compose_grid(
+            _grid("fuel_load.1hr"),
+            _source(
+                [{"grid_id": "grid_a", "alias": "a"}],
+                compute=[
+                    {
+                        "output": "fuel_load.1hr",
+                        "operator": "add",
+                        "operands": ["a.fuel_load.1hr", "a.fuel_load.1hr"],
+                    }
+                ],
+            ),
+            MagicMock(),
+        )
+
+        np.testing.assert_array_equal(
+            result["fuel_load.1hr"].values, np.array([[2.0, 4.0], [6.0, -19998.0]])
+        )
+
+
+# (dtype, declared nodata value, value stored in the missing cells)
+F32_NAN = (np.float32, np.nan, np.nan)
+F32 = (np.float32, -9999, -9999)
+I16 = (np.int16, -9999, -9999)
+U8 = (np.uint8, 255, 255)
+# An integer band without a nodata value has no missing cells; 7 is data.
+I16_NONE = (np.int16, None, 7)
+
+ADD_B = {"operator": "add", "operands": ["b.fuel_load.1hr", "b.fuel_load.1hr"]}
+
+
+def _join(tmp_path, first, other=None, *, else_="b.fuel_load.1hr", operator=None):
+    """Compose, store and read back a band that joins two sources.
+
+    The top row comes from ``first`` and the bottom row from ``else_``. A band
+    is (dtype, nodata, 2 x 3 values). ``operator`` computes on ``first``.
+    """
+    key = "fuel_load.1hr"
+    top = np.array([[1, 1, 1], [0, 0, 0]], dtype=np.int16)
+    datasets = {}
+    for alias, (dtype, nodata, values) in {
+        "a": first,
+        "b": other or first,
+    }.items():
+        ds = _make_ds(
+            {key: np.array(values, dtype=dtype), "fbfm": top},
+            nodata=None if nodata is None else {key: nodata},
+        )
+        datasets[alias] = _stored(ds, tmp_path / alias)
+
+    operation = {
+        "output": key,
+        "conditions": [{"band": "a.fbfm", "operator": "eq", "value": 1}],
+        "else": else_,
+    }
+    if operator is None:
+        operations = {"select": [{**operation, "from": f"a.{key}"}]}
+    else:
+        operands = [f"a.{key}", f"a.{key}"]
+        operations = {
+            "compute": [{**operation, "operator": operator, "operands": operands}]
+        }
+
+    with (
+        patch(
+            "griddle.handlers.compose.get_document", return_value=(None, _snapshot())
+        ),
+        patch("griddle.handlers.compose.load_zarr", side_effect=datasets.get),
+    ):
+        result = compose_grid(
+            _grid(key),
+            _source([{"grid_id": g, "alias": g} for g in datasets], **operations),
+            MagicMock(),
+        )
+    return _stored(result, tmp_path / "out")[key]
+
+
+def _assert_band(band, values, nodata, dtype):
+    np.testing.assert_array_equal(band.values, values)
+    np.testing.assert_array_equal(band.rio.nodata, nodata)
+    assert band.dtype == dtype
+
+
+class TestJoinedNodata:
+    """Bands joined from two sources, after saving and reading back."""
+
+    @pytest.mark.parametrize(
+        ("first", "other", "nodata", "dtype"),
+        [
+            pytest.param(F32_NAN, F32, np.nan, np.float32, id="f32nan-f32"),
+            pytest.param(F32_NAN, I16, np.nan, np.float32, id="f32nan-i16"),
+            pytest.param(F32, F32_NAN, np.nan, np.float32, id="f32-f32nan"),
+            pytest.param(I16, F32_NAN, np.nan, np.float32, id="i16-f32nan"),
+            pytest.param(I16_NONE, F32, np.nan, np.float32, id="i16none-f32"),
+            pytest.param(I16_NONE, I16, -9999, np.int16, id="i16none-i16"),
+            pytest.param(U8, I16, 255, np.int16, id="u8-i16"),
+            pytest.param(I16, U8, -9999, np.int16, id="i16-u8"),
+            pytest.param(F32_NAN, F32_NAN, np.nan, np.float32, id="f32nan-f32nan"),
+            pytest.param(F32, F32, -9999, np.float32, id="f32-f32"),
+            pytest.param(F32, I16, -9999, np.float32, id="f32-i16"),
+            pytest.param(I16, F32, -9999, np.float32, id="i16-f32"),
+            pytest.param(I16, I16, -9999, np.int16, id="i16-i16"),
+            pytest.param(F32_NAN, I16_NONE, np.nan, np.float32, id="f32nan-i16none"),
+            pytest.param(F32, I16_NONE, np.nan, np.float32, id="f32-i16none"),
+            pytest.param(I16_NONE, F32_NAN, np.nan, np.float32, id="i16none-f32nan"),
+            pytest.param(I16, I16_NONE, -9999, np.int16, id="i16-i16none"),
+        ],
+    )
+    def test_select_marks_missing_cells_of_both_bands(
+        self, first, other, nodata, dtype, tmp_path
+    ):
+        a, b = first[2], other[2]
+        result = _join(
+            tmp_path,
+            (*first[:2], [[1, 2, a], [a, 5, 6]]),
+            (*other[:2], [[b, 20, 30], [40, 50, b]]),
+        )
+
+        top = 7 if first is I16_NONE else nodata
+        bottom = 7 if other is I16_NONE else nodata
+        _assert_band(result, [[1, 2, top], [40, 50, bottom]], nodata, dtype)
+
+    def test_integer_bands_without_nodata_stay_without(self, tmp_path):
+        result = _join(
+            tmp_path,
+            (np.int16, None, [[1, 2, 3], [4, 5, 6]]),
+            (np.int16, None, [[10, 20, 30], [40, 50, -9999]]),
+        )
+        np.testing.assert_array_equal(result.values, [[1, 2, 3], [40, 50, -9999]])
+        assert result.rio.nodata is None
+        assert result.dtype == np.int16
+
+    @pytest.mark.parametrize("other", [F32_NAN, F32, I16], ids=["f32nan", "f32", "i16"])
+    def test_compute_marks_missing_cells_of_the_else_band(self, other, tmp_path):
+        b = other[2]
+        result = _join(
+            tmp_path,
+            (np.float32, np.nan, [[1, 2, np.nan], [np.nan, 5, 6]]),
+            (*other[:2], [[b, 20, 30], [40, 50, b]]),
+            operator="add",
+        )
+        _assert_band(result, [[2, 4, np.nan], [40, 50, np.nan]], np.nan, np.float64)
+
+    @pytest.mark.parametrize(
+        "first", [F32_NAN, F32, I16, U8], ids=["f32nan", "f32", "i16", "u8"]
+    )
+    def test_select_with_inline_compute_else(self, first, tmp_path):
+        a = first[2]
+        result = _join(
+            tmp_path,
+            (*first[:2], [[1, 2, a], [a, 5, 6]]),
+            (np.int16, -9999, [[10, 20, 30], [40, 50, -9999]]),
+            else_=ADD_B,
+        )
+        _assert_band(result, [[1, 2, np.nan], [80, 100, np.nan]], np.nan, np.float64)
+
+    @pytest.mark.parametrize(
+        ("first", "number", "dtype"),
+        [
+            pytest.param(F32_NAN, 0, np.float32, id="f32nan-0"),
+            pytest.param(F32_NAN, 0.5, np.float32, id="f32nan-0.5"),
+            pytest.param(F32, 0, np.float32, id="f32-0"),
+            pytest.param(F32, 0.5, np.float32, id="f32-0.5"),
+            pytest.param(I16, 0, np.int16, id="i16-0"),
+            pytest.param(I16, 0.5, np.float64, id="i16-0.5"),
+            pytest.param(U8, 0, np.uint8, id="u8-0"),
+            pytest.param(U8, 0.5, np.float64, id="u8-0.5"),
+            # The user marks cells missing with the band's own nodata value.
+            pytest.param(F32, -9999, np.float32, id="f32-nodata"),
+            pytest.param(I16, -9999, np.int16, id="i16-nodata"),
+        ],
+    )
+    def test_select_with_number_else_keeps_the_band_nodata(
+        self, first, number, dtype, tmp_path
+    ):
+        a = first[2]
+        result = _join(tmp_path, (*first[:2], [[1, 2, a], [a, 5, 6]]), else_=number)
+        _assert_band(result, [[1, 2, a], [number] * 3], first[1], dtype)
+
+    @pytest.mark.parametrize(
+        ("number", "dtype"), [(0, np.int16), (0.5, np.float64)], ids=["0", "0.5"]
+    )
+    def test_number_else_on_a_band_without_nodata(self, number, dtype, tmp_path):
+        result = _join(tmp_path, (np.int16, None, [[1, 2, 3], [4, 5, 6]]), else_=number)
+        np.testing.assert_array_equal(result.values, [[1, 2, 3], [number] * 3])
+        assert result.dtype == dtype
+
+    def test_nan_cell_of_a_sentinel_band_gets_the_output_nodata(self, tmp_path):
+        result = _join(
+            tmp_path,
+            (np.float32, -9999, [[1, np.nan, -9999], [4, 5, 6]]),
+            (np.float32, -9999, [[10, 20, 30], [40, np.nan, -9999]]),
+        )
+        _assert_band(result, [[1, -9999, -9999], [40, -9999, -9999]], -9999, np.float32)
+
+    @pytest.mark.parametrize(
+        ("dtype", "nodata"), [(np.uint8, 255), (np.float32, 0)], ids=["u8-255", "f32-0"]
+    )
+    def test_float_else_keeps_a_real_value_equal_to_the_first_nodata(
+        self, dtype, nodata, tmp_path
+    ):
+        result = _join(
+            tmp_path,
+            (dtype, nodata, [[1, 2, nodata], [4, 5, 6]]),
+            (np.float32, -9999, [[10, 20, 30], [40, nodata, -9999]]),
+        )
+        _assert_band(result, [[1, 2, np.nan], [40, nodata, np.nan]], np.nan, np.float32)
+
+    @pytest.mark.parametrize(
+        ("first", "other"),
+        [
+            pytest.param(
+                (np.int16, 0, [[1, 2, 0], [4, 5, 6]]),
+                (np.int16, -9999, [[10, 20, 30], [40, 0, -9999]]),
+                id="else-holds-first-nodata",
+            ),
+            pytest.param(
+                (np.int16, None, [[1, 2, -9999], [4, 5, 6]]),
+                (np.int16, -9999, [[10, 20, 30], [40, 50, -9999]]),
+                id="first-holds-else-nodata",
+            ),
+        ],
+    )
+    def test_integer_value_equal_to_the_output_nodata_raises(
+        self, first, other, tmp_path
+    ):
+        with pytest.raises(ProcessingError) as exc_info:
+            _join(tmp_path, first, other)
+        assert exc_info.value.code == "COMPOSE_NODATA_CONFLICT"
+
+    def test_unused_integer_value_equal_to_the_output_nodata_is_ignored(self, tmp_path):
+        result = _join(
+            tmp_path,
+            (np.int16, 0, [[1, 2, 0], [4, 5, 6]]),
+            (np.int16, -9999, [[0, 0, 0], [40, 50, -9999]]),
+        )
+        _assert_band(result, [[1, 2, 0], [40, 50, 0]], 0, np.int16)
+
+
+class TestElseNumberRange:
+    """An `else` number outside the range of an integer source band."""
+
+    @pytest.mark.parametrize(
+        ("dtype", "nodata", "number"),
+        [
+            (np.uint8, 255, 300),
+            (np.uint8, 255, 256),
+            (np.uint8, 255, -1),
+            (np.uint8, None, -9999),
+            (np.int16, -9999, 40000),
+            (np.int16, None, 32768),
+            (np.int16, None, -32769),
+            (np.int32, None, 2**31),
+            (np.int64, None, 2**63),
+        ],
+    )
+    def test_number_outside_the_band_range_raises(
+        self, dtype, nodata, number, tmp_path
+    ):
+        with pytest.raises(ProcessingError) as exc_info:
+            _join(tmp_path, (dtype, nodata, [[1, 2, 3], [4, 5, 6]]), else_=number)
+
+        error = exc_info.value
+        assert error.code == "BAND_VALUE_OUT_OF_RANGE"
+        band_range = f"from {np.iinfo(dtype).min} to {np.iinfo(dtype).max}"
+        assert "'fuel_load.1hr'" in error.message
+        assert f"cannot store {number:.15g}." in error.message
+        assert band_range in error.message
+        assert band_range in error.suggestion
+
+    def test_typed_literal_outside_the_band_range_raises(self, tmp_path):
+        with pytest.raises(ProcessingError) as exc_info:
+            _join(
+                tmp_path,
+                (np.uint8, 255, [[1, 2, 3], [4, 5, 6]]),
+                else_={"type": "literal", "value": 300, "unit": "kg/m**2"},
+            )
+        assert exc_info.value.code == "BAND_VALUE_OUT_OF_RANGE"
+
+    @pytest.mark.parametrize(
+        "threshold", [0, 2, 9], ids=["no-cell", "some-cells", "every-cell"]
+    )
+    @patch("griddle.handlers.compose.get_document")
+    @patch("griddle.handlers.compose.load_zarr")
+    def test_raises_whichever_cells_use_the_number(
+        self, mock_load_zarr, mock_get_document, threshold
+    ):
+        mock_get_document.return_value = (None, _snapshot())
+        mock_load_zarr.return_value = _make_ds(
+            {
+                "fbfm": np.array([[101, 102], [103, 104]], dtype=np.uint8),
+                "fuel_load.1hr": np.array([[1.0, 2.0], [3.0, 4.0]]),
+            }
+        )
+
+        with pytest.raises(ProcessingError) as exc_info:
+            compose_grid(
+                _grid({"key": "fbfm", "type": "categorical", "unit": None}),
+                _source(
+                    [{"grid_id": "grid_a", "alias": "a"}],
+                    select=[
+                        {
+                            "output": "fbfm",
+                            "from": "a.fbfm",
+                            "conditions": [
+                                {
+                                    "band": "a.fuel_load.1hr",
+                                    "operator": "gt",
+                                    "value": threshold,
+                                }
+                            ],
+                            "else": -9999,
+                        }
+                    ],
+                ),
+                MagicMock(),
+            )
+        assert exc_info.value.code == "BAND_VALUE_OUT_OF_RANGE"
+
+    @pytest.mark.parametrize("dtype", [np.uint8, np.int16, np.int32, np.int64])
+    @pytest.mark.parametrize("end", ["min", "max"])
+    def test_both_ends_of_the_band_range_are_kept(self, dtype, end, tmp_path):
+        number = getattr(np.iinfo(dtype), end)
+        result = _join(tmp_path, (dtype, None, [[1, 2, 3], [4, 5, 6]]), else_=number)
+        np.testing.assert_array_equal(result.values, [[1, 2, 3], [number] * 3])
+        assert result.rio.nodata is None
+        assert result.dtype == dtype
+
+    @pytest.mark.parametrize("number", [300.0, 300.5, -9999.0])
+    def test_float_outside_the_band_range_gives_a_float_band(self, number, tmp_path):
+        result = _join(
+            tmp_path, (np.uint8, 255, [[1, 2, 255], [4, 5, 6]]), else_=number
+        )
+        _assert_band(result, [[1, 2, 255], [number] * 3], 255, np.float64)
+
+    @pytest.mark.parametrize("number", [300, -9999])
+    def test_compute_on_an_integer_band_keeps_the_number(self, number, tmp_path):
+        result = _join(
+            tmp_path,
+            (np.uint8, 255, [[1, 2, 255], [4, 5, 6]]),
+            else_=number,
+            operator="add",
+        )
+        _assert_band(result, [[2, 4, np.nan], [number] * 3], np.nan, np.float64)

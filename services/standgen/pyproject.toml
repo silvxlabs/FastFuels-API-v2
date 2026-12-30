@@ -7,7 +7,7 @@ requires-python = ">=3.13"
 dependencies = [
     "functions-framework>=3.10.0",
     "lib[firestore,gcs,zarr,raster]",
-    "fastfuels-core>=0.20.0",
+    "fastfuels-core>=0.23.3",
     "dask[dataframe]",
     "pandas",
     "numpy",
@@ -16,6 +16,8 @@ dependencies = [
     "gcsfs",
     "numexpr>=2.14.1",
     "httpx>=0.27",
+    # 1.78.1 was withdrawn: calls can stall under gunicorn on Cloud Run (grpc/grpc#41725).
+    "grpcio>=1.80.0",
 ]
 
 [project.optional-dependencies]

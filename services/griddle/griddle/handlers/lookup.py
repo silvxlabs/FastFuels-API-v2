@@ -13,6 +13,7 @@ import pandas as pd
 import pint
 import xarray as xr
 
+from griddle.nodata import missing_cells
 from griddle.storage import load_zarr
 from lib.config import TABLES_BUCKET
 from lib.errors import ProcessingError
@@ -382,11 +383,7 @@ def fbfm13_lookup(
         fbfm_codes = fbfm_codes[0]
 
     nodata = source_ds[source_band].rio.nodata
-    nodata_mask = (
-        np.zeros(fbfm_codes.shape, dtype=bool)
-        if nodata is None
-        else (fbfm_codes == nodata)
-    )
+    nodata_mask = missing_cells(fbfm_codes, nodata)
 
     fbfm_codes = np.where(nodata_mask, 0, fbfm_codes).astype(np.int32)
 
@@ -503,13 +500,9 @@ def fbfm40_lookup(
 
     # Cells with no fuel model (the source nodata sentinel) are not looked up;
     # they pass through as nodata (NaN) in every output band. Grids load raw
-    # (mask_and_scale=False), so nodata appears as the integer sentinel here.
+    # (mask_and_scale=False), so nodata appears as the stored sentinel here.
     nodata = source_ds[source_band].rio.nodata
-    nodata_mask = (
-        np.zeros(fbfm_codes.shape, dtype=bool)
-        if nodata is None
-        else (fbfm_codes == nodata)
-    )
+    nodata_mask = missing_cells(fbfm_codes, nodata)
 
     # Replace nodata cells with 0 (an in-range index) so they neither trip
     # validation nor overflow the lookup table; their output is masked to NaN.
@@ -630,16 +623,12 @@ def fccs_lookup(
         fccs_codes = fccs_codes[0]
 
     nodata = source_ds[source_band].rio.nodata
-    fccs_codes = fccs_codes.astype(np.int64)  # headroom during arithmetic below
-    nodata_mask = (
-        np.zeros(fccs_codes.shape, dtype=bool)
-        if nodata is None
-        else (fccs_codes == nodata)
-    )
+    nodata_mask = missing_cells(fccs_codes, nodata)
 
     # Replace nodata cells with 0 (bare ground, an in-range code) so they
     # don't trip validation; their output is masked to NaN below regardless.
-    fccs_codes = np.where(nodata_mask, 0, fccs_codes)
+    # int64 gives headroom during arithmetic below.
+    fccs_codes = np.where(nodata_mask, 0, fccs_codes).astype(np.int64)
 
     progress("Loading FCCS parameter table...", 30)
     table = _load_fccs_table()

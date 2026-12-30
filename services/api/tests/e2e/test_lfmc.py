@@ -56,7 +56,9 @@ def create(client, blue_mountain_domain):
             timeout=E2E_CREATE_TIMEOUT_SECONDS,
         )
         assert response.status_code == 201, response.text
-        return _poll_for_completion(client, domain_id, "grids", response.json()["id"])
+        return _poll_for_completion(
+            client, f"/domains/{domain_id}/grids/{response.json()['id']}"
+        )
 
     return _create
 
@@ -168,7 +170,7 @@ def test_inventory_edited_after_voxelization(
         timeout=E2E_CREATE_TIMEOUT_SECONDS,
     )
     assert response.status_code == 200, response.text
-    _poll_for_completion(client, domain_id, "inventories", inventory_id)
+    _poll_for_completion(client, f"/domains/{domain_id}/inventories/{inventory_id}")
 
     grid = create_lfmc({"method": "inventory_column", "column": "live_fuel_moisture"})
     # Trees of the other species have no value, so they get 100.
@@ -209,7 +211,7 @@ def test_quicfire_export(
     assert response.status_code == 201, response.text
     export_id = response.json()["id"]
     try:
-        export = _poll_for_completion(client, None, "exports", export_id)
+        export = _poll_for_completion(client, f"/exports/{export_id}")
         archive = httpx.get(export["signed_url"], timeout=E2E_CREATE_TIMEOUT_SECONDS)
         archive.raise_for_status()
         with zipfile.ZipFile(io.BytesIO(archive.content)) as zf:

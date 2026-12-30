@@ -24,6 +24,7 @@ import rasterio.features
 import xarray as xr
 from shapely.geometry import GeometryCollection, mapping, shape
 
+from griddle.nodata import missing_cells
 from griddle.storage import load_zarr
 from lib.config import FEATURES_BUCKET, FEATURES_COLLECTION
 from lib.domain_utils import buffer_gdf
@@ -366,11 +367,8 @@ def _apply_action(ds: xr.Dataset, action: dict, mask: np.ndarray) -> None:
         band_idx = list(da.coords["band"].values).index(band_coord_val)
         target = arr[band_idx]
 
-    # Sentinel-nodata cells are not data; leave them untouched. NaN nodata
-    # needs no exclusion (NaN arithmetic and the clamp below keep NaN).
-    nodata = da.rio.nodata
-    if nodata is not None and nodata == nodata:
-        mask = mask & (target != nodata)
+    # Missing cells are not data; leave them untouched.
+    mask = mask & ~missing_cells(target, da.rio.nodata)
 
     # Compute on a float copy of the selected cells so integer bands accept
     # non-integer values; the result is rounded back to the band dtype.
@@ -404,7 +402,27 @@ def _apply_action(ds: xr.Dataset, action: dict, mask: np.ndarray) -> None:
 
     if np.issubdtype(target.dtype, np.integer):
         values = np.rint(values)
+        check_band_range(values, target.dtype, band_key)
     target[mask] = values
+
+
+def check_band_range(values: np.ndarray | int, dtype: np.dtype, band_key: str) -> None:
+    """Fail when a value is outside the range of an integer band; it would wrap."""
+    limits = np.iinfo(dtype)
+    values = np.atleast_1d(values)
+    fits = (values >= limits.min) & (values <= limits.max)
+    if not fits.all():
+        raise ProcessingError(
+            code="BAND_VALUE_OUT_OF_RANGE",
+            message=(
+                f"Band '{band_key}' holds whole numbers from {limits.min} to "
+                f"{limits.max}, so it cannot store {values[~fits][0]:.15g}."
+            ),
+            suggestion=(
+                f"Change the request so that every value is from {limits.min} to "
+                f"{limits.max}."
+            ),
+        )
 
 
 def _resolve_band(ds: xr.Dataset, band_key: str) -> tuple[str, str | None]:

@@ -19,6 +19,7 @@ import xarray as xr
 from fastfuels_core.fuel_moisture.fosberg import calculate_1hr_fuel_moisture
 from rasterio.enums import Resampling
 
+from griddle.nodata import missing_cells
 from griddle.storage import load_zarr
 from lib.crs import crs_equal
 from lib.errors import ProcessingError
@@ -104,18 +105,6 @@ def _same_grid(a: xr.DataArray, b: xr.DataArray) -> bool:
 
 
 def _defined(da: xr.DataArray) -> np.ndarray:
-    """Boolean mask of cells holding real data (not nodata)."""
+    """Mask of the cells the model can use: not missing and not infinite."""
     arr = da.values
-    if np.issubdtype(arr.dtype, np.floating):
-        # NaN/inf are never real data; also honor a non-NaN numeric sentinel.
-        # (rio.nodata can be a numpy float, for which isinstance(..., float)
-        # is False, so test it with np.isnan rather than a Python-type check.)
-        mask = np.isfinite(arr)
-        nodata = da.rio.nodata
-        if nodata is not None and np.isfinite(nodata):
-            mask &= arr != nodata
-        return mask
-    nodata = da.rio.nodata
-    if nodata is None:
-        return np.ones(arr.shape, dtype=bool)
-    return arr != nodata
+    return np.isfinite(arr) & ~missing_cells(arr, da.rio.nodata)

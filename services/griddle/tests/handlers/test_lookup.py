@@ -7,8 +7,10 @@ Tests cover:
 - Single and multi-band lookups with mock source grids
 - Non-burnable and out-of-range code handling
 - Spatial metadata propagation
+- Missing cells in codes stored as integers and as floats
 """
 
+from functools import partial
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -1518,3 +1520,123 @@ class TestSourceBand:
         with pytest.raises(ProcessingError) as exc_info:
             fbfm40_lookup("g", [{"key": "fuel_depth"}], MagicMock(), source_band="x")
         assert exc_info.value.code == "SOURCE_GRID_READ_ERROR"
+
+
+# The nodata value a stored codes band declares, and what its missing cell holds.
+STORED_CODES = [
+    pytest.param(np.float32, np.nan, np.nan, id="float32-nan"),
+    pytest.param(np.float64, np.nan, np.nan, id="float64-nan"),
+    # Compose can put NaN cells in a band that keeps its numeric nodata value.
+    pytest.param(np.float32, -9999, np.nan, id="float32-nan-cell-sentinel-nodata"),
+    pytest.param(np.float32, -9999, -9999, id="float32-sentinel"),
+    pytest.param(np.float64, -9999, -9999, id="float64-sentinel"),
+    pytest.param(np.int16, -9999, -9999, id="int16-sentinel"),
+    # A common float nodata value that no integer type can hold.
+    pytest.param(
+        np.float32,
+        np.finfo(np.float32).min,
+        np.finfo(np.float32).min,
+        id="float32-lowest",
+    ),
+]
+
+# Each lookup with its codes band, its output bands and three valid codes.
+STORED_LOOKUPS = [
+    pytest.param(fbfm13_lookup, "fbfm13", FBFM13_BAND_KEYS, (1, 2, 3), id="fbfm13"),
+    pytest.param(fbfm40_lookup, "fbfm", FBFM40_BAND_KEYS, (101, 102, 121), id="fbfm40"),
+    pytest.param(
+        partial(fbfm40_lookup, herbaceous_curing=0.67),
+        "fbfm",
+        FBFM40_BAND_KEYS,
+        (101, 102, 121),
+        id="fbfm40-cured",
+    ),
+    pytest.param(fccs_lookup, "fccs", FCCS_BAND_KEYS, (0, 1, 2), id="fccs"),
+]
+
+
+@pytest.mark.parametrize(("lookup", "band", "band_keys", "codes"), STORED_LOOKUPS)
+@patch("griddle.handlers.lookup.pd.read_parquet")
+@patch("griddle.handlers.lookup.load_zarr")
+class TestStoredNodata:
+    """Missing cells in codes that went through save_zarr and load_zarr."""
+
+    @staticmethod
+    def _stored(codes, dtype, nodata, band, path) -> xr.Dataset:
+        ds = _make_mock_source_ds(np.zeros((2, 2)), var_name=band)
+        ds[band] = ds[band].copy(data=np.array(codes, dtype=dtype))
+        ds[band] = ds[band].rio.write_nodata(nodata)
+        save_zarr(str(path), ds, (512, 512))
+        return load_zarr(str(path))
+
+    @staticmethod
+    def _fccs_table() -> pd.DataFrame:
+        return _make_fccs_df(
+            [
+                {"fccs_id": i, **{col: float(i) for col in FCCS_QUANTITY_COLUMNS}}
+                for i in range(3)
+            ]
+        )
+
+    @pytest.mark.parametrize(("dtype", "nodata", "missing"), STORED_CODES)
+    def test_only_missing_cell_is_nan(
+        self,
+        mock_load_zarr,
+        mock_read_parquet,
+        lookup,
+        band,
+        band_keys,
+        codes,
+        dtype,
+        nodata,
+        missing,
+        tmp_path,
+    ):
+        """The missing cell is NaN in every output band; the others match a
+        lookup on integer codes with nothing missing."""
+        a, b, c = codes
+        bands = [{"key": key} for key in band_keys]
+        mock_read_parquet.return_value = self._fccs_table()
+
+        mock_load_zarr.return_value = _make_mock_source_ds(
+            np.array([[a, b], [c, a]]), var_name=band
+        )
+        complete = lookup("g", bands, MagicMock())
+        mock_load_zarr.return_value = self._stored(
+            [[a, b], [c, missing]], dtype, nodata, band, tmp_path / "codes"
+        )
+        result = lookup("g", bands, MagicMock())
+
+        for key in band_keys:
+            expected = complete[key].values.copy()
+            assert np.isfinite(expected).all()
+            expected[1, 1] = np.nan
+            np.testing.assert_array_equal(result[key].values, expected, err_msg=key)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_invalid_code_beside_nan_is_rejected(
+        self,
+        mock_load_zarr,
+        mock_read_parquet,
+        lookup,
+        band,
+        band_keys,
+        codes,
+        dtype,
+        tmp_path,
+    ):
+        """The error names the invalid code and nothing for the missing cell."""
+        mock_read_parquet.return_value = self._fccs_table()
+        mock_load_zarr.return_value = self._stored(
+            [[codes[0], codes[1]], [55555, np.nan]],
+            dtype,
+            np.nan,
+            band,
+            tmp_path / "codes",
+        )
+
+        with pytest.raises(ProcessingError) as exc_info:
+            lookup("g", [{"key": band_keys[0]}], MagicMock())
+
+        assert exc_info.value.code in {"INVALID_FBFM_CODES", "INVALID_FCCS_CODES"}
+        assert exc_info.value.message.endswith("code(s): [55555]")

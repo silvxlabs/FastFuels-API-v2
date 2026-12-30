@@ -26,6 +26,7 @@ from shapely.geometry import LineString, MultiPolygon, Polygon
 
 from lib.errors import ProcessingError
 from lib.firestore import DocumentNotFoundError
+from lib.zarr_utils import load_zarr, save_zarr
 
 # 10×10 grid at 1 m resolution. Origin at (0, 10) so cells run y in [0,10] and
 # x in [0,10], with cell centers at half-integers (0.5, 1.5, ..., 9.5).
@@ -865,6 +866,134 @@ def test_actions_skip_sentinel_nodata_and_support_int_bands(
     valid = np.ones(GRID_SHAPE, dtype=bool)
     valid[0, 0] = False
     assert (values[valid] == expected).all()
+
+
+def _stored_dataset(arr: np.ndarray, nodata, tmp_path) -> xr.Dataset:
+    """Single 2D var `fuel_load.1hr`, saved to a Zarr store and read back."""
+    ds = xr.Dataset({"fuel_load.1hr": xr.DataArray(arr, dims=["y", "x"])})
+    ds = ds.rio.write_crs(GRID_CRS).rio.write_transform(GRID_TRANSFORM)
+    if nodata is not None:
+        ds["fuel_load.1hr"].rio.write_nodata(nodata, inplace=True)
+    path = str(tmp_path / "grid")
+    save_zarr(path, ds, (512, 512))
+    return load_zarr(path)
+
+
+@pytest.mark.parametrize(
+    "modifier, value, expected",
+    [
+        ("replace", 7, [7, 7, 7]),
+        ("add", 2, [4, 6, 8]),
+        ("subtract", 2, [0, 2, 4]),
+        ("multiply", 2, [4, 8, 12]),
+        ("divide", 2, [1, 2, 3]),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype, nodata, missing",
+    [
+        pytest.param(np.float32, np.nan, np.nan, id="float32-nan"),
+        pytest.param(np.float64, np.nan, np.nan, id="float64-nan"),
+        # Saving gives a float band without a nodata value a NaN one.
+        pytest.param(np.float32, None, np.nan, id="float32-undeclared"),
+        pytest.param(np.float32, -9999, -9999, id="float32-sentinel"),
+        pytest.param(np.float64, -9999, -9999, id="float64-sentinel"),
+        pytest.param(np.int16, -9999, -9999, id="int16-sentinel"),
+        pytest.param(np.uint8, 255, 255, id="uint8-sentinel"),
+        pytest.param(np.float32, -9999, np.nan, id="float32-nan-cell-sentinel-nodata"),
+    ],
+)
+def test_actions_keep_missing_cells_of_a_stored_band(
+    dtype, nodata, missing, modifier, value, expected, tmp_path
+):
+    """Every modifier changes the cells with data and leaves the missing one."""
+    arr = np.array([[2, 4], [6, missing]], dtype=dtype)
+    ds = _stored_dataset(arr, nodata, tmp_path)
+
+    apply_modifications(ds, [_whole_grid_rule(modifier, value)], "d")
+
+    values = ds["fuel_load.1hr"].values
+    assert values.dtype == dtype
+    np.testing.assert_array_equal(values.ravel(), [*expected, missing])
+
+
+def test_replace_keeps_nan_cell_of_an_unsaved_band_without_nodata():
+    """The result is the same before and after the band is saved."""
+    ds = xr.Dataset(
+        {"fuel_load.1hr": (("y", "x"), np.array([[2, 4], [6, np.nan]], np.float32))}
+    ).rio.write_crs(GRID_CRS)
+    assert ds["fuel_load.1hr"].rio.nodata is None
+
+    apply_modifications(ds, [_whole_grid_rule("replace", 7)], "d")
+
+    np.testing.assert_array_equal(ds["fuel_load.1hr"].values, [[7, 7], [7, np.nan]])
+
+
+def test_replace_changes_every_cell_of_a_stored_band_without_nodata(tmp_path):
+    """An integer band without a nodata value has no missing cells."""
+    arr = np.array([[2, 4], [6, -9999]], dtype=np.int16)
+    ds = _stored_dataset(arr, None, tmp_path)
+    assert ds["fuel_load.1hr"].rio.nodata is None
+
+    apply_modifications(ds, [_whole_grid_rule("replace", 7)], "d")
+
+    assert (ds["fuel_load.1hr"].values == 7).all()
+
+
+@pytest.mark.parametrize(
+    ("dtype", "cell", "modifier", "value", "result"),
+    [
+        (np.uint8, 1, "replace", 300, "300"),
+        (np.uint8, 1, "replace", -9999, "-9999"),
+        (np.uint8, 200, "add", 100, "300"),
+        (np.uint8, 200, "multiply", 2, "400"),
+        (np.uint8, 200, "divide", 0, "inf"),
+        (np.int16, 1, "replace", 32768, "32768"),
+        (np.int16, 100, "multiply", 400, "40000"),
+    ],
+)
+def test_result_outside_the_band_range_raises(dtype, cell, modifier, value, result):
+    """A result an integer band cannot hold fails; it must not wrap."""
+    ds = xr.Dataset({"b": (("y", "x"), np.array([[cell, 7]], dtype=dtype))})
+    rule = {
+        "conditions": [{"band": "b", "operator": "eq", "value": cell}],
+        "actions": [{"band": "b", "modifier": modifier, "value": value}],
+    }
+
+    with pytest.raises(ProcessingError) as exc_info:
+        apply_modifications(ds, [rule], "d")
+
+    error = exc_info.value
+    limits = np.iinfo(dtype)
+    assert error.code == "BAND_VALUE_OUT_OF_RANGE"
+    assert error.message == (
+        f"Band 'b' holds whole numbers from {limits.min} to {limits.max}, "
+        f"so it cannot store {result}."
+    )
+    np.testing.assert_array_equal(ds["b"].values, [[cell, 7]])
+
+
+@pytest.mark.parametrize(
+    ("dtype", "cell", "modifier", "value", "expected"),
+    [
+        (np.uint8, 1, "replace", 255, 255),
+        (np.uint8, 1, "replace", 0, 0),
+        (np.uint8, 1, "replace", 255.4, 255),
+        (np.uint8, 20, "subtract", 50, 0),
+        (np.int16, 1, "replace", -32768, -32768),
+        (np.int16, 1, "replace", -9999, -9999),
+        (np.float32, 1, "replace", -9999, -9999),
+    ],
+)
+def test_result_inside_the_band_range_is_stored(dtype, cell, modifier, value, expected):
+    ds = xr.Dataset({"b": (("y", "x"), np.array([[cell, 7]], dtype=dtype))})
+    rule = {
+        "conditions": [{"band": "b", "operator": "eq", "value": cell}],
+        "actions": [{"band": "b", "modifier": modifier, "value": value}],
+    }
+    apply_modifications(ds, [rule], "d")
+    np.testing.assert_array_equal(ds["b"].values, [[expected, 7]])
+    assert ds["b"].dtype == dtype
 
 
 def test_empty_actions_skips_rule():

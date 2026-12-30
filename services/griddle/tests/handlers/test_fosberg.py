@@ -185,6 +185,18 @@ def test_surface_nodata_is_masked():
     assert np.isfinite(out[0, 0])
 
 
+def test_nan_inf_and_sentinel_cells_are_all_missing():
+    slope = np.array([[10.0, -9999.0], [np.nan, np.inf]], dtype=np.float32)
+    aspect = np.full((2, 2), 90.0, dtype=np.float32)
+
+    result = _run(
+        _topo_ds(slope, aspect, nodata=-9999.0),
+        _surface_ds(np.full((2, 2), 0.5, dtype=np.float32)),
+    )
+    out = result[OUTPUT_KEY].values
+    np.testing.assert_array_equal(np.isnan(out), [[False, True], [True, True]])
+
+
 def test_three_dimensional_surface_is_sliced_at_z0():
     slope = np.array([[10.0, 40.0], [0.0, 20.0]], dtype=np.float32)
     aspect = np.array([[0.0, 90.0], [180.0, 270.0]], dtype=np.float32)

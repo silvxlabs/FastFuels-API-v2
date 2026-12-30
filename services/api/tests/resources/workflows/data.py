@@ -199,3 +199,58 @@ DEFAULT_QUICFIRE_WORKFLOW = {
         ),
     ],
 }
+
+
+_NODE_FIELDS = ("id", "name", "group", "path", "body", "auto", "edges")
+
+
+def switch_to_duet(workflow: dict) -> list[dict]:
+    """The nodes that change the surface fuel of the saved workflow to DUET.
+
+    Adds one node, changes three, and leaves out the two nodes that only
+    LANDFIRE needs.
+    """
+    nodes = {
+        node["name"]: json.loads(json.dumps({k: node[k] for k in _NODE_FIELDS}))
+        for node in workflow["nodes"]
+    }
+    del nodes["Fuel models"]
+    del nodes["Fuel loads"]
+    nodes["Litter and grass"] = {
+        "temp_id": "litter",
+        "name": "Litter and grass",
+        "group": "fuel.surface",
+        "path": f"/v2/domains/{workflow['domain_id']}/grids/duet",
+        "body": {
+            "name": "Litter and grass",
+            "years_since_burn": 10,
+            "bands": ["fuel_load.total", "fuel_depth.total"],
+        },
+        "edges": [
+            {"source_node_id": nodes["Canopy fuel"]["id"], "field": "source_grid_id"}
+        ],
+    }
+
+    # DUET needs two more bands of the trees.
+    nodes["Canopy fuel"]["body"]["bands"] += ["spcd", "fuel_moisture.live"]
+
+    surface = nodes["Surface fuel"]
+    surface["edges"][0]["source_node_id"] = "litter"
+    for modification in surface["body"]["modifications"]:
+        for action in modification["actions"]:
+            action["band"] = _DUET_BANDS[action["band"]]
+
+    # DUET has no SAVR, and the export takes it for both fuels or for neither.
+    files = nodes["QUIC-Fire files"]
+    del files["body"]["canopy_savr"], files["body"]["surface_savr"]
+    files["edges"] = [e for e in files["edges"] if "savr" not in e["field"]]
+    for field in ("surface_fuel_load", "surface_fuel_depth"):
+        files["body"][field]["band"] = _DUET_BANDS[files["body"][field]["band"]]
+
+    return list(nodes.values())
+
+
+_DUET_BANDS = {
+    "fuel_load.fine_dead": "fuel_load.total",
+    "fuel_depth": "fuel_depth.total",
+}

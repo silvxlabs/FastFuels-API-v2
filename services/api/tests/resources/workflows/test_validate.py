@@ -10,6 +10,7 @@ from api.resources.workflows.validate import (
     can_be_node,
     check_body,
     check_edge_fields,
+    check_ids,
     check_loops,
     check_node,
     check_path,
@@ -346,6 +347,61 @@ class TestResolveLabels:
     def test_rejects_a_repeated_label(self):
         detail = rejected(resolve_labels, [self.node("trees"), self.node("trees")])
         assert "'trees'" in detail
+        assert "Name trees" in detail
+
+    def test_a_saved_node_keeps_its_id(self):
+        """Edges can name an ID or a label, in both directions."""
+        nodes = resolve_labels(
+            [
+                {**self.node(None, "litter"), "id": "a1"},
+                {**self.node("litter", "a1", "loads"), "id": None},
+                {**self.node("loads"), "id": "b2"},
+            ]
+        )
+        litter = nodes[1]["id"]
+        assert [n["id"] for n in nodes] == ["a1", litter, "b2"]
+        assert len(litter) == 32
+        assert nodes[0]["edges"] == [edge("f", litter)]
+        assert nodes[1]["edges"] == [edge("f", "a1"), edge("f", "b2")]
+
+    @pytest.mark.parametrize(
+        "first,second",
+        [
+            ({"id": "x", "temp_id": None}, {"id": "x", "temp_id": None}),
+            ({"id": "x", "temp_id": None}, {"id": None, "temp_id": "x"}),
+            ({"id": None, "temp_id": "x"}, {"id": "x", "temp_id": None}),
+        ],
+    )
+    def test_rejects_an_id_that_appears_twice(self, first, second):
+        nodes = [
+            {"name": "A", "edges": [], **first},
+            {"name": "B", "edges": [], **second},
+        ]
+        detail = rejected(resolve_labels, nodes)
+        assert detail.startswith("Node 'B'")
+        assert "'x'" in detail
+        assert "twice" in detail
+
+    def test_rejects_an_edge_to_a_node_that_is_left_out(self):
+        detail = rejected(resolve_labels, [{**self.node(None, "gone"), "id": "a1"}])
+        assert detail.startswith("Node 'Name None'")
+        assert "'gone'" in detail
+        assert "id or temp_id" in detail
+
+
+class TestCheckIds:
+    NODES = [{"id": "a1", "name": "Trees"}, {"id": "b2", "name": ""}]
+
+    def test_accepts_the_ids_of_saved_nodes(self):
+        check_ids(self.NODES, {"a1", "b2"}, {"a1", "b2", "c3"})
+
+    def test_accepts_the_new_id_of_a_node_that_had_none(self):
+        check_ids(self.NODES, {"a1"}, {"a1"})
+
+    def test_rejects_an_id_that_is_not_saved(self):
+        detail = rejected(check_ids, self.NODES, {"a1", "b2"}, {"a1"})
+        assert detail.startswith("Node 2 in the request")
+        assert "'b2'" in detail
 
 
 @pytest.mark.parametrize(

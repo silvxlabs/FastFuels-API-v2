@@ -244,31 +244,47 @@ class TestBuildDataset:
         assert ds.rio.width > 0
 
 
+INT64_MAX = np.iinfo(np.int64).max
+
+
 class TestPacked:
     """Packed bands hold (real - offset) / scale as integers (#875)."""
 
     def _build_and_load(
-        self, tmp_path, stored, scales, offsets, nodata, bands_spec, band_1_tags=None
+        self,
+        tmp_path,
+        stored,
+        scales,
+        offsets,
+        nodata,
+        bands_spec,
+        band_1_tags=None,
+        mask=None,
     ):
         """Write a GeoTIFF, store it as the handler does, read it as services do."""
         count, height, width = stored.shape
         tif = str(tmp_path / "packed.tif")
-        with rasterio.open(
-            tif,
-            "w",
-            driver="GTiff",
-            width=width,
-            height=height,
-            count=count,
-            crs=CRS.from_epsg(32611),
-            transform=from_bounds(*_DEFAULT_BOUNDS, width, height),
-            dtype=stored.dtype,
-            nodata=nodata,
-        ) as dst:
+        with (
+            rasterio.Env(GDAL_TIFF_INTERNAL_MASK="YES"),
+            rasterio.open(
+                tif,
+                "w",
+                driver="GTiff",
+                width=width,
+                height=height,
+                count=count,
+                crs=CRS.from_epsg(32611),
+                transform=from_bounds(*_DEFAULT_BOUNDS, width, height),
+                dtype=stored.dtype,
+                nodata=nodata,
+            ) as dst,
+        ):
             dst.write(stored)
             dst.scales = scales
             dst.offsets = offsets
             dst.update_tags(1, **(band_1_tags or {}))
+            if mask is not None:
+                dst.write_mask(mask)
 
         ds = _build_dataset(tif, bands_spec, DOMAIN_CRS, DOMAIN_GDF)
         zarr_path = str(tmp_path / "grid.zarr")
@@ -400,3 +416,91 @@ class TestPacked:
         assert out["fbfm"].dtype == np.int16
         assert out["fbfm"].rio.nodata == -9999
         np.testing.assert_array_equal(out["fbfm"].values, stored[0])
+
+    @pytest.mark.parametrize(
+        "scale,nodata,expected",
+        [
+            (2.0, -9999, [0, 200, 6, np.nan]),
+            (1000.0, None, [0, 100000, 3000, -9999000]),
+        ],
+    )
+    def test_whole_number_scale(self, tmp_path, scale, nodata, expected):
+        """The real values can be too large for the band's integer type."""
+        stored = np.resize(np.array([0, 100, 3, -9999], dtype=np.int16), (1, 20, 40))
+
+        out = self._build_and_load(
+            tmp_path,
+            stored,
+            scales=(scale,),
+            offsets=(0.0,),
+            nodata=nodata,
+            bands_spec=[{"key": "elevation", "unit": "m"}],
+        )["elevation"]
+
+        np.testing.assert_array_equal(out.values, np.resize(expected, (20, 40)))
+        assert out.dtype == np.float32
+        assert np.isnan(out.rio.nodata)
+
+    @pytest.mark.parametrize("nodata", [-1, None])
+    def test_int64_codes_are_stored_exactly(self, tmp_path, nodata):
+        """A float64 holds neither 2**53 + 1 nor the largest int64."""
+        codes = [188784045020004, 2**53 + 1, INT64_MAX]
+        stored = np.resize(np.array(codes), (1, 20, 40))
+        stored[0, 0, 0] = 5 if nodata is None else nodata
+
+        out = self._build_and_load(
+            tmp_path,
+            stored,
+            scales=(1.0,),
+            offsets=(0.0,),
+            nodata=nodata,
+            bands_spec=[{"key": "plt_cn", "unit": None}],
+        )["plt_cn"]
+
+        assert out.dtype == np.int64
+        assert out.rio.nodata == nodata
+        np.testing.assert_array_equal(out.values, stored[0])
+
+    def test_text_tags_are_ignored(self, tmp_path):
+        """GDAL copies a netCDF band's attributes to tags, which are always text."""
+        stored = np.resize(np.array([101, 204, 255], dtype=np.uint8), (1, 20, 40))
+
+        out = self._build_and_load(
+            tmp_path,
+            stored,
+            scales=(1.0,),
+            offsets=(0.0,),
+            nodata=255,
+            bands_spec=[{"key": "fbfm", "unit": None}],
+            band_1_tags={"missing_value": "none", "_Unsigned": "true", "scales": "a"},
+        )["fbfm"]
+
+        assert out.dtype == np.uint8
+        assert out.rio.nodata == 255
+        np.testing.assert_array_equal(out.values, stored[0])
+
+    @pytest.mark.parametrize(
+        "dtype,scale,nodata,expected",
+        [
+            (np.float32, 1.0, None, [101, 204, np.nan]),
+            (np.float32, 1.0, 204, [101, np.nan, np.nan]),
+            (np.int16, 1.0, None, [101, 204, np.nan]),
+            (np.int16, 0.5, None, [50.5, 102, np.nan]),
+        ],
+    )
+    def test_internal_mask(self, tmp_path, dtype, scale, nodata, expected):
+        """No cell value marks a cell that only the mask band hides."""
+        stored = np.resize(np.array([101, 204, 91], dtype=dtype), (1, 20, 40))
+
+        out = self._build_and_load(
+            tmp_path,
+            stored,
+            scales=(scale,),
+            offsets=(0.0,),
+            nodata=nodata,
+            bands_spec=[{"key": "fbfm", "unit": None}],
+            mask=(stored[0] != 91) & (stored[0] != nodata),
+        )["fbfm"]
+
+        real = out.where(out != out.rio.nodata)
+        np.testing.assert_array_equal(real.values, np.resize(expected, (20, 40)))

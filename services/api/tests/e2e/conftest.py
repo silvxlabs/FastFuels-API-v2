@@ -8,10 +8,12 @@ resources created earlier in the same session, so the suite never depends on
 or writes to shared state.
 
 By default nothing leaves the run: every resource lives in a session-scoped
-domain that is force-deleted at session end. With ``E2E_PUBLISH_FIXTURES=1``
-the suite also publishes each output to its ``static-test-*`` path in GCS and
-writes the JSON template under ``services/lib/tests/shared_data``, which is how
-the static fixtures other services' integration tests read are regenerated.
+domain that is force-deleted at session end. The API keeps exports when it
+deletes a domain, so ``create_export`` deletes its own. With
+``E2E_PUBLISH_FIXTURES=1`` the suite also publishes each output except exports
+to its ``static-test-*`` path in GCS and writes the JSON template under
+``services/lib/tests/shared_data``, which is how the static fixtures other
+services' integration tests read are regenerated.
 """
 
 import json
@@ -95,13 +97,11 @@ STRIP_FIELDS = {"id", "domain_id", "owner_id", "created_on", "modified_on", "che
 
 def _poll_for_completion(
     client,
-    domain_id: str,
-    resource_type: str,
-    resource_id: str,
+    url: str,
     timeout: int = 300,
     interval: float = 1,
 ) -> dict:
-    """Poll the API until the resource reaches a terminal status.
+    """Poll the resource at ``url`` until it reaches a terminal status.
 
     Each poll GET uses a generous per-request read timeout, and transient
     transport errors (read timeouts, dropped connections) are logged and
@@ -109,22 +109,19 @@ def _poll_for_completion(
     This tolerates the slower cold-start responses that follow a fresh deploy
     of the service under test.
     """
-    url = f"/domains/{domain_id}/{resource_type}/{resource_id}"
     start = time.time()
 
     while True:
         elapsed = time.time() - start
         if elapsed > timeout:
-            pytest.fail(
-                f"{resource_type}/{resource_id} did not complete within {timeout}s"
-            )
+            pytest.fail(f"{url} did not complete within {timeout}s")
 
         try:
             response = client.get(url, timeout=POLL_REQUEST_TIMEOUT_SECONDS)
         except httpx.TransportError as exc:
             logger.warning(
-                f"Transient error polling {resource_type}/{resource_id} "
-                f"(elapsed={elapsed:.0f}s); retrying: {type(exc).__name__}: {exc}"
+                f"Transient error polling {url} (elapsed={elapsed:.0f}s); "
+                f"retrying: {type(exc).__name__}: {exc}"
             )
             time.sleep(interval)
             continue
@@ -137,18 +134,14 @@ def _poll_for_completion(
         progress = resource.get("progress")
 
         logger.info(
-            f"{resource_type}/{resource_id}: status={status}, progress={progress}, "
-            f"elapsed={elapsed:.0f}s"
+            f"{url}: status={status}, progress={progress}, elapsed={elapsed:.0f}s"
         )
 
         if status == "completed":
             return resource
         if status == "failed":
             error = resource.get("error") or {}
-            pytest.fail(
-                f"{resource_type}/{resource_id} failed: "
-                f"{error.get('code')} - {error.get('message')}"
-            )
+            pytest.fail(f"{url} failed: {error.get('code')} - {error.get('message')}")
 
         time.sleep(interval)
 
@@ -349,9 +342,7 @@ def _resource_factory(
 
         completed = _poll_for_completion(
             client,
-            domain_id,
-            RESOURCE_TYPES[resource_type].path,
-            resource_id,
+            f"/domains/{domain_id}/{RESOURCE_TYPES[resource_type].path}/{resource_id}",
             timeout=timeout,
         )
         run_resources[static_name] = (resource_type, resource_id)
@@ -394,6 +385,39 @@ def create_static_feature_fixture(run_resources):
     """Factory that creates a feature through the full pipeline (see
     ``_resource_factory``)."""
     return _resource_factory("features", run_resources)
+
+
+@pytest.fixture
+def create_export(client, run_resources):
+    """Factory that creates an export through the full pipeline.
+
+    The body names its source grids by static name, as in ``_resource_factory``.
+    The API keeps exports when it deletes a domain, so each export is deleted
+    here at teardown.
+    """
+    urls = []
+
+    def _create(domain_id, endpoint, body, dependencies):
+        source_ids = _resolve_dependencies(dependencies, run_resources)
+        url = f"/domains/{domain_id}{endpoint}"
+        response = client.post(
+            url,
+            json=_replace_ids(body, source_ids),
+            timeout=E2E_CREATE_TIMEOUT_SECONDS,
+        )
+        assert response.status_code == 201, (
+            f"POST {url} returned {response.status_code}: {response.text}"
+        )
+        export_url = f"/exports/{response.json()['id']}"
+        urls.append(export_url)
+        logger.info(f"Created {export_url} via {url}")
+        return _poll_for_completion(client, export_url)
+
+    yield _create
+
+    for url in urls:
+        response = _delete_with_retry(client, url)
+        logger.info(f"Deleted {url}: {response.status_code}")
 
 
 @pytest.fixture(scope="session")

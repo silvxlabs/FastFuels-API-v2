@@ -1,8 +1,8 @@
 """
 End-to-end tests that run each pipeline through the deployed API.
 
-Each test creates a grid, inventory, feature or point cloud through the full
-API → Cloud Tasks → backend service pipeline and checks that it completes.
+Each test creates a grid, inventory, feature, point cloud or export through the
+full API → Cloud Tasks → backend service pipeline and checks that it completes.
 Chained tests (PIM treemap → PIM inventory → tree voxels; FBFM40 → lookup)
 build on the resources earlier tests created in the same session, and
 @pytest.mark.dependency skips them when their source failed.
@@ -17,6 +17,11 @@ Domain-anchored fetch lands on origin `(720226, 5190646)` — the same
 lattice the tree-inventory voxelizer snaps to.
 """
 
+import io
+import json
+import zipfile
+
+import httpx
 import pytest
 
 
@@ -272,6 +277,62 @@ def test_create_blue_mtn_uniform_moisture(
         },
         static_name="static-test-blue-mtn-uniform-moisture",
     )
+
+
+@pytest.mark.dependency(
+    depends=[
+        "test_create_blue_mtn_tree_inventory_voxels",
+        "test_create_blue_mtn_lookup_fbfm40",
+        "test_create_blue_mtn_landfire_topography",
+        "test_create_blue_mtn_uniform_moisture",
+    ]
+)
+def test_create_blue_mtn_quicfire_export(create_export, blue_mountain_domain):
+    """Export the Blue Mountain grids to QUIC-Fire and open the zip file.
+
+    The exporter integration tests compare the values in the ``.dat`` files
+    with the source grids. This test checks that the exporter can run the
+    export document that the API writes.
+    """
+    canopy = "static-test-blue-mtn-tree-inventory-voxels"
+    surface = "static-test-blue-mtn-lookup-fbfm40"
+    topography = "static-test-blue-mtn-landfire-topography"
+    moisture = "static-test-blue-mtn-uniform-moisture"
+    export = create_export(
+        domain_id=blue_mountain_domain["id"],
+        endpoint="/grids/exports/quicfire",
+        body={
+            "canopy_bulk_density": {
+                "grid_id": canopy,
+                "band": "bulk_density.foliage.live",
+            },
+            "canopy_moisture": {"grid_id": canopy, "band": "fuel_moisture.live"},
+            "canopy_savr": {"grid_id": canopy, "band": "savr.foliage"},
+            "surface_fuel_load": {"grid_id": surface, "band": "fuel_load.fine_dead"},
+            "surface_fuel_depth": {"grid_id": surface, "band": "fuel_depth"},
+            "surface_savr": {"grid_id": surface, "band": "savr.fine_dead"},
+            "surface_moisture": {"grid_id": moisture, "band": "fuel_moisture.1hr"},
+            "topography": {"grid_id": topography, "band": "elevation"},
+        },
+        dependencies={"grids": [canopy, surface, topography, moisture]},
+    )
+
+    # Not the API client: its API-KEY header must not go to the storage host.
+    download = httpx.get(export["signed_url"], timeout=60.0)
+    assert download.status_code == 200, download.text
+    with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
+        assert {
+            "treesrhof.dat",
+            "treesmoist.dat",
+            "treesfueldepth.dat",
+            "treesss.dat",
+            "topo.dat",
+            "metadata.json",
+            "domain.geojson",
+        } <= set(archive.namelist())
+        fire_grid = json.loads(archive.read("metadata.json"))["fire_grid"]
+    assert (fire_grid["nx"], fire_grid["ny"]) == (654, 442)
+    assert (fire_grid["dx"], fire_grid["dy"]) == (2.0, 2.0)
 
 
 @pytest.mark.dependency()

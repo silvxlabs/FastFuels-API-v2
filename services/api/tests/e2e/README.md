@@ -3,8 +3,8 @@
 ## Purpose
 
 This module runs each pipeline end to end: API → Cloud Tasks → worker → stored
-data. Every test creates a grid, inventory, feature or point cloud through the
-deployed API and checks that it completes.
+data. Every test creates a grid, inventory, feature, point cloud or export
+through the deployed API and checks that it completes.
 
 The same tests also produce the static test data in GCS (`static-test-*`) that
 backend services (griddle, treevox, exporter, standgen) read in their own
@@ -30,8 +30,10 @@ uv run pytest tests/e2e/ -v --log-cli-level=INFO
 
 This is the mode CI runs on every push. It writes nothing shared: each domain
 fixture is session-scoped, every resource is created in it, and the domain is
-force-deleted at session end, which removes the resources too. Overlapping runs
-don't interfere with each other or with other services' tests.
+force-deleted at session end, which removes the resources too. The API keeps
+exports when it deletes a domain, so `create_export` deletes each export when its
+test ends. Overlapping runs don't interfere with each other or with other
+services' tests.
 
 ## Chained tests
 
@@ -119,6 +121,8 @@ To add a domain, add a session-scoped fixture in `conftest.py` like
 `blue_mountain_domain`, and tests that use it.
 
 ## Where outputs go
+
+Exports are not published, so the table does not list them.
 
 | Type | Data | Template |
 |---|---|---|

@@ -15,8 +15,10 @@ grids/. One function per supported input format:
 from datetime import UTC, datetime
 
 import numpy as np
+import rasterio
 import rioxarray  # noqa: F401 — registers .rio accessor on xarray objects
 import xarray as xr
+from rasterio.enums import MaskFlags
 from rioxarray.exceptions import NoDataInBounds
 
 from lib.band_quantities import band_mismatch, check_band_key
@@ -33,24 +35,14 @@ from uploader.main import update_resource
 
 _CHUNK_SHAPE = (512, 512)
 _ALLOWED_NETCDF_DIMS = {("y", "x"), ("z", "y", "x")}
-# Encoding keys that make save_zarr pack a variable again.
-_PACKING_KEYS = (
-    "scale_factor",
-    "add_offset",
-    "dtype",
-    "_FillValue",
-    "missing_value",
-)
-# CF gives these attributes in packed units (but actual_range in real units).
-_PACKED_RANGE_ATTRS = ("valid_range", "valid_min", "valid_max")
-# CF gives these attributes the type of an unpacked variable.
-_SAME_TYPE_ATTRS = (
-    "_FillValue",
-    "missing_value",
+# Attributes about a band's numbers, wrong once the numbers change.
+_RAW_NUMBER_ATTRS = (
+    "valid_range",
+    "valid_min",
+    "valid_max",
     "actual_range",
     "flag_values",
     "flag_masks",
-    *_PACKED_RANGE_ATTRS,
 )
 
 
@@ -109,77 +101,59 @@ def handle_grid_geotiff(
     )
 
 
-def _is_packed(metadata: dict) -> bool:
-    """Whether a variable's attrs (or encoding, once decoded) pack its values."""
-    return metadata.get("scale_factor", 1) != 1 or metadata.get("add_offset", 0) != 0
+def _pop_nodata(attrs: dict, raw: np.dtype, dtype: np.dtype) -> list:
+    """Take a band's nodata values out of `attrs`, as numbers of type `dtype`.
 
-
-def _convert_unsigned(ds: xr.Dataset) -> xr.Dataset:
-    """Give undecoded `_Unsigned` integers the unsigned type they stand for.
-
-    load_zarr ignores `_Unsigned`, and xarray doesn't convert `missing_value`.
+    Text is ignored, and so is a value that no cell can hold, such as NaN in an
+    integer band.
     """
-    converted = {}
-    for name, variable in ds.variables.items():
-        signed = variable.dtype
-        if variable.attrs.get("_Unsigned") != "true" or not np.issubdtype(
-            signed, np.integer
-        ):
+    nodata = []
+    for key in ("_FillValue", "missing_value"):
+        given = np.ravel(attrs.pop(key, []))
+        if given.dtype.kind not in "iuf":
             continue
-        unsigned = np.dtype(f"u{signed.itemsize}")
-        variable = variable.astype(unsigned)
-        del variable.attrs["_Unsigned"]
-        # A packed variable's other attributes can be in real units.
-        packed = _is_packed(variable.attrs)
-        keys = ("_FillValue", "missing_value") if packed else _SAME_TYPE_ATTRS
-        for key in keys:
-            value = np.asarray(variable.attrs.get(key, []))
-            stored = value.astype(signed)
-            # A value the type can't hold, e.g. -9999, would wrap to a real one.
-            if value.size and (stored == value).all():
-                variable.attrs[key] = stored.astype(unsigned)[()]
-        converted[name] = variable
-    return ds.assign(converted)
+        # An `_Unsigned` band's 255 can be given as 255 or as the raw -1.
+        for given_as in (raw, dtype):
+            with np.errstate(invalid="ignore"):
+                fitted = given.astype(given_as)
+            if dtype.kind != "f":
+                # As objects, an int64 and a float compare exactly.
+                fitted = fitted[fitted.astype(object) == given.astype(object)]
+            nodata.extend(fitted.astype(dtype))
+    return nodata
 
 
-def _store_unpacked(ds: xr.Dataset) -> None:
-    """Make packed variables save as their real values, with NaN nodata.
+def _to_real_values(da: xr.DataArray, unpacked_dtype: str = "float32") -> xr.DataArray:
+    """Convert an undecoded band or coordinate to the values to store.
 
-    xarray decodes a packed variable on open but keeps its packing in
-    `encoding`. The packed nodata can equal a real value, so it goes too.
-    Bands save as float32; coordinates keep their decoded dtype, because
-    float32 is too coarse for UTM.
+    load_zarr's callers use the stored numbers as they are, and `_FillValue` is
+    the only nodata value they check. A packed variable (one with a scale or an
+    offset) becomes floats with NaN; any other keeps its type and nodata value.
     """
-    for name, variable in ds.variables.items():
-        encoding = variable.encoding
-        if _is_packed(encoding):
-            for key in _PACKING_KEYS:
-                encoding.pop(key, None)
-            for key in _PACKED_RANGE_ATTRS:
-                variable.attrs.pop(key, None)
-            if name in ds.data_vars:
-                encoding["dtype"] = "float32"
+    attrs, raw, dtype = dict(da.attrs), da.dtype, da.dtype
+    unsigned = attrs.pop("_Unsigned", None)
+    if unsigned in ("true", "false") and raw.kind in "iu":
+        dtype = np.dtype(f"{'u' if unsigned == 'true' else 'i'}{raw.itemsize}")
+    scale = float(attrs.pop("scale_factor", 1))
+    offset = float(attrs.pop("add_offset", 0))
+    packed = scale != 1 or offset != 0
+    nodata = _pop_nodata(attrs, raw, dtype)
 
-
-def _decode_band(band: xr.DataArray, index: int) -> None:
-    """Apply a GeoTIFF band's scale and offset, as xarray does for a netCDF.
-
-    `masked=True` doesn't scale; it leaves the packing in `attrs`. When bands
-    differ, rioxarray gives every band a tuple of `scales` or `offsets`, plus
-    any `scale_factor` or `add_offset` tag of band 1, which is overwritten here.
-    """
-    attrs = band.attrs
-    if "scales" in attrs:
-        attrs["scale_factor"] = attrs.pop("scales")[index]
-    if "offsets" in attrs:
-        attrs["add_offset"] = attrs.pop("offsets")[index]
-    scale = attrs.get("scale_factor", 1)
-    offset = attrs.get("add_offset", 0)
-    if scale != 1 or offset != 0:
-        band.data = band.data.astype("float64") * scale + offset
-        attrs.pop("scale_factor", None)
-        attrs.pop("add_offset", None)
-        band.encoding.update(scale_factor=scale, add_offset=offset)
+    real = da.astype(dtype)
+    missing = real.isnull() | real.isin(nodata)
+    if packed:
+        real = (real.astype("float64") * scale + offset).astype(unpacked_dtype)
+        nodata = [np.nan]
+    if nodata:
+        real = real.where(~missing, nodata[0])
+        attrs["_FillValue"] = nodata[0]
+    if packed or dtype != raw:
+        for key in _RAW_NUMBER_ATTRS:
+            attrs.pop(key, None)
+    real.attrs = attrs
+    # save_zarr would apply the rest of the file's encoding to the real values.
+    real.encoding = {k: v for k, v in da.encoding.items() if k == "grid_mapping"}
+    return real
 
 
 def _build_dataset(
@@ -214,10 +188,15 @@ def _build_dataset(
         ProcessingError: NON_SQUARE_PIXELS if the GeoTIFF has dx != dy.
         ProcessingError: NO_OVERLAP if the GeoTIFF does not intersect the domain.
     """
+    with rasterio.open(gcs_path) as src:
+        scales, offsets = src.scales, src.offsets
+        # Only a masked read applies a mask band. It gives floats with NaN.
+        has_mask_band = MaskFlags.per_dataset in src.mask_flag_enums[0]
+
     # chunks={"x":512,"y":512} → dask-backed lazy arrays; pixel data deferred until compute.
     # lock=False → parallel chunk reads (safe for GCS with GDAL's /vsigs/).
     da = rioxarray.open_rasterio(
-        gcs_path, chunks={"x": 512, "y": 512}, lock=False, masked=True
+        gcs_path, chunks={"x": 512, "y": 512}, lock=False, masked=has_mask_band
     )
 
     if da.rio.crs is None:
@@ -278,14 +257,14 @@ def _build_dataset(
     data_vars = {}
     for i, band_spec in enumerate(bands_spec):
         band_da = da.sel(band=i + 1).drop_vars("band")
-        _decode_band(band_da, i)
+        for key in ("scales", "offsets"):
+            band_da.attrs.pop(key, None)
+        band_da.attrs.update(scale_factor=scales[i], add_offset=offsets[i])
         if band_spec.get("unit"):
             band_da.attrs["units"] = band_spec["unit"]
-        data_vars[band_spec["key"]] = band_da
+        data_vars[band_spec["key"]] = _to_real_values(band_da)
 
-    ds = xr.Dataset(data_vars)
-    _store_unpacked(ds)
-    return ds
+    return xr.Dataset(data_vars)
 
 
 def handle_grid_netcdf(
@@ -380,53 +359,6 @@ def handle_grid_netcdf(
         )
 
 
-def _is_plain_integer(da: xr.DataArray) -> bool:
-    """Whether an undecoded variable is integers with at most one nodata value."""
-    nodata = {
-        value
-        for key in ("_FillValue", "missing_value")
-        for value in np.ravel(da.attrs.get(key, []))
-    }
-    return (
-        np.issubdtype(da.dtype, np.integer)
-        and "_Unsigned" not in da.attrs
-        and not _is_packed(da.attrs)
-        and len(nodata) <= 1
-    )
-
-
-def _fit_missing_value(ds: xr.Dataset) -> None:
-    """Make each undecoded band's `missing_value` one that its cells can hold.
-
-    Decoding compares exactly, so a double 1e20 doesn't match float32 cells. No
-    integer cell can hold a value like NaN, so an integer band drops it.
-    """
-    for da in ds.values():
-        if "missing_value" not in da.attrs or "_Unsigned" in da.attrs:
-            continue
-        value = np.asarray(da.attrs["missing_value"])
-        with np.errstate(invalid="ignore"):
-            fitted = value.astype(da.dtype)
-        if np.issubdtype(da.dtype, np.floating):
-            da.attrs["missing_value"] = fitted[()]
-        elif not (fitted == value).any():
-            del da.attrs["missing_value"]
-
-
-def _merge_nodata(ds: xr.Dataset) -> None:
-    """Make decoded variables save all their missing cells as one nodata value.
-
-    Decoding turns `missing_value` and `_FillValue` cells into NaN but keeps both
-    in `encoding`. save_zarr can't write two values, and load_zarr reads only
-    `_FillValue`.
-    """
-    for variable in ds.variables.values():
-        encoding = variable.encoding
-        if "missing_value" in encoding:
-            first = np.ravel(encoding["missing_value"])[0]
-            encoding["missing_value"] = encoding.setdefault("_FillValue", first)
-
-
 def _check_netcdf_band(var_name: str, da: xr.DataArray) -> None:
     """Fail unless the variable name is a band key its data and units fit.
 
@@ -452,8 +384,7 @@ def _check_netcdf_band(var_name: str, da: xr.DataArray) -> None:
             code="INVALID_BAND_DTYPE",
             message=(
                 f"Variable {var_name!r} holds categorical codes. Store it as an "
-                "integer type, with no scale_factor or add_offset and at most one "
-                "nodata value."
+                "integer type, with no scale_factor or add_offset."
             ),
         )
 
@@ -488,15 +419,16 @@ def _build_netcdf_dataset(
     ds = xr.open_dataset(
         source,
         engine="h5netcdf",
-        decode_cf=False,
+        mask_and_scale=False,
+        decode_coords="all",
         chunks={"y": _CHUNK_SHAPE[0], "x": _CHUNK_SHAPE[1]},
     )
-    ds = _convert_unsigned(ds)
-    _fit_missing_value(ds)
-    # Decoding a nodata value turns integers into floats, which can't hold every
-    # int64. Keep integer bands as stored, as load_zarr reads them.
-    as_stored = {name: False for name, da in ds.items() if _is_plain_integer(da)}
-    ds = xr.decode_cf(ds, mask_and_scale=as_stored, decode_coords="all")
+    # float32 is too coarse for UTM coordinates. A coordinate's DataArray still
+    # has the file's x and y, so assign only its variable.
+    ds = ds.assign_coords(
+        {n: _to_real_values(da, "float64").variable for n, da in ds.coords.items()}
+    )
+    ds = ds.assign({name: _to_real_values(da) for name, da in ds.items()})
 
     dim_sets = {da.dims for da in ds.data_vars.values()}
     if not dim_sets:
@@ -606,9 +538,6 @@ def _build_netcdf_dataset(
             code="NO_OVERLAP",
             message="The uploaded netCDF does not overlap the domain extent.",
         )
-
-    _store_unpacked(ds)
-    _merge_nodata(ds)
 
     # Don't stamp grid_mapping into var.attrs. decode_coords="all" above put
     # it in var.encoding already; xarray's CF encoder migrates it to the

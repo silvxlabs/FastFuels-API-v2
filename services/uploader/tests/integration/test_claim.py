@@ -162,6 +162,31 @@ def test_retry_after_failed_run_is_not_dropped(make_inventory):
     assert _read(inventory_id)["claimed_on"] > stale
 
 
+def test_second_crash_marks_failed(make_inventory):
+    """The first crash is retried; a crash after the takeover ends the resource (#901)."""
+    inventory_id = make_inventory(status="pending")
+    event = _make_event(inventory_id)
+
+    with patch("uploader.dispatch.dispatch_handler") as mock_dispatch:
+        mock_dispatch.side_effect = RuntimeError("unreadable file")
+        with pytest.raises(RuntimeError, match="unreadable file"):
+            process_upload(event)
+        doc = _read(inventory_id)
+        assert doc["status"] == "running"
+        assert "error" not in doc
+
+        stale = datetime.now(UTC) - CLAIM_LEASE - timedelta(seconds=60)
+        update_document(INVENTORIES_COLLECTION, inventory_id, {"claimed_on": stale})
+        assert process_upload(event) is None
+        doc = _read(inventory_id)
+        assert doc["status"] == "failed"
+        assert doc["error"]["code"] == "UNEXPECTED_FAILURE"
+
+        # A duplicate delivery after that is skipped.
+        assert process_upload(event) is None
+        assert mock_dispatch.call_count == 2
+
+
 @pytest.mark.parametrize("status", ["completed", "failed"])
 def test_terminal_is_skipped(make_inventory, status):
     stale = datetime.now(UTC) - 2 * CLAIM_LEASE

@@ -68,6 +68,12 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 logger.addHandler(StructuredLogHandler())
 
+# Error message for unexpected failures (shown to users)
+UNEXPECTED_FAILURE_MESSAGE = (
+    "The uploaded file could not be processed because of an unexpected error. "
+    "Check that the file is valid and try again, or contact the development team."
+)
+
 
 def update_status(
     collection: str,
@@ -170,7 +176,9 @@ def process_upload(cloud_event: CloudEvent) -> None:
     handler.
 
     Returning normally (None) signals Eventarc the event was handled.
-    Raising an unhandled exception signals Eventarc to retry.
+    Raising an unhandled exception signals Eventarc to retry. An unexpected
+    error is raised on the first attempt; on a later one it marks the resource
+    failed.
     """
     from uploader.dispatch import dispatch_handler
 
@@ -259,4 +267,18 @@ def process_upload(cloud_event: CloudEvent) -> None:
 
     except Exception as e:
         logger.exception(f"Unexpected error: {e}", extra=ids)
-        raise  # Let Eventarc retry
+        # doc was read before this run's claim, so a claim in it is an earlier run's.
+        if doc.get("claimed_on") is None:
+            raise  # Let Eventarc retry
+        try:
+            update_status(
+                collection,
+                resource_id,
+                "failed",
+                error={
+                    "code": "UNEXPECTED_FAILURE",
+                    "message": UNEXPECTED_FAILURE_MESSAGE,
+                },
+            )
+        except CancelledException:
+            pass

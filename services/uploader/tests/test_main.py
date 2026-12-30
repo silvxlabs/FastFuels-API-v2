@@ -12,8 +12,14 @@ from unittest.mock import patch
 
 import pytest
 from cloudevents.http import CloudEvent
+from google.api_core.exceptions import ServiceUnavailable
 from uploader.main import CLAIM_LEASE, is_claimable, process_upload, update_resource
 
+from lib.config import (
+    GRIDS_COLLECTION,
+    INVENTORIES_COLLECTION,
+    POINT_CLOUDS_COLLECTION,
+)
 from lib.errors import CancelledException, ProcessingError
 from lib.firestore import DocumentNotFoundError
 from tests.integration.staging import staged_object_name
@@ -183,17 +189,78 @@ def test_staged_test_upload_is_ignored(mock_claim, mock_update, mock_dispatch):
     mock_dispatch.assert_not_called()
 
 
+@pytest.mark.parametrize("resource_type", ["grids", "inventories", "pointclouds"])
 @patch("uploader.dispatch.dispatch_handler")
 @patch("uploader.main.update_document_or_cancel")
 @patch("uploader.main.claim_resource")
-def test_unexpected_exception_reraises(mock_claim, mock_update, mock_dispatch):
-    """Unexpected (non-ProcessingError) exception propagates for Eventarc retry."""
+def test_unexpected_exception_reraises(
+    mock_claim, mock_update, mock_dispatch, resource_type
+):
+    """Unexpected (non-ProcessingError) exception on the first attempt
+    propagates for Eventarc retry, and the resource isn't marked failed."""
     mock_claim.return_value = (True, _make_doc("pending"))
     mock_dispatch.side_effect = RuntimeError("disk full")
 
-    event = _make_event("uploads-bucket", "inventories/inv-123/upload.csv")
+    event = _make_event("uploads-bucket", f"{resource_type}/res-123/upload")
     with pytest.raises(RuntimeError, match="disk full"):
         process_upload(event)
+
+    mock_update.assert_not_called()
+
+
+class TestUnexpectedExceptionOnLaterAttempt:
+    """An earlier attempt already claimed the resource and didn't finish (#901)."""
+
+    EVENT = _make_event("uploads-bucket", "inventories/inv-123/upload.csv")
+
+    @pytest.fixture(autouse=True)
+    def mocks(self):
+        stale = datetime.now(UTC) - 2 * CLAIM_LEASE
+        doc = _make_doc("running") | {"claimed_on": stale}
+        with (
+            patch("uploader.main.claim_resource", return_value=(True, doc)),
+            patch("uploader.main.update_document_or_cancel") as self.mock_update,
+            patch("uploader.dispatch.dispatch_handler") as self.mock_dispatch,
+        ):
+            self.mock_dispatch.side_effect = RuntimeError("disk full")
+            yield
+
+    @pytest.mark.parametrize(
+        "resource_type, collection",
+        [
+            ("grids", GRIDS_COLLECTION),
+            ("inventories", INVENTORIES_COLLECTION),
+            ("pointclouds", POINT_CLOUDS_COLLECTION),
+        ],
+    )
+    def test_marks_failed_without_retry(self, resource_type, collection):
+        event = _make_event("uploads-bucket", f"{resource_type}/res-123/upload")
+        assert process_upload(event) is None  # not raised again
+
+        self.mock_update.assert_called_once()
+        updated_collection, resource_id, data = self.mock_update.call_args[0]
+        assert (updated_collection, resource_id) == (collection, "res-123")
+        assert data["status"] == "failed"
+        assert data["error"]["code"] == "UNEXPECTED_FAILURE"
+        assert data["error"]["message"]
+        assert "disk full" not in data["error"]["message"]
+
+    def test_deleted_resource_is_not_retried(self):
+        self.mock_update.side_effect = CancelledException("inv-123 was cancelled")
+        assert process_upload(self.EVENT) is None
+
+    def test_failed_status_write_raises_for_retry(self):
+        """If the failure can't be recorded, a later attempt has to do it."""
+        self.mock_update.side_effect = ServiceUnavailable("Firestore is down")
+        with pytest.raises(ServiceUnavailable):
+            process_upload(self.EVENT)
+
+    def test_processing_error_keeps_its_own_code(self):
+        self.mock_dispatch.side_effect = ProcessingError(
+            code="MISSING_CRS", message="No CRS."
+        )
+        process_upload(self.EVENT)
+        assert self.mock_update.call_args[0][2]["error"]["code"] == "MISSING_CRS"
 
 
 @patch("uploader.dispatch.dispatch_handler")

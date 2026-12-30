@@ -5,6 +5,7 @@ from api.resources.workflows.schema import (
     CreateWorkflowNode,
     CreateWorkflowNodeRequest,
     CreateWorkflowRequest,
+    UpdateWorkflowNode,
     UpdateWorkflowNodeRequest,
     UpdateWorkflowRequest,
     WorkflowNodeGroup,
@@ -97,6 +98,24 @@ class TestUpdateRequests:
     def test_all_fields_are_optional(self):
         assert UpdateWorkflowRequest().model_dump(exclude_none=True) == {}
         assert UpdateWorkflowNodeRequest().model_dump(exclude_none=True) == {}
+
+    def test_a_node_in_the_list_is_a_create_node_with_an_id(self):
+        new, kept = UpdateWorkflowRequest(nodes=[NODE, {**NODE, "id": "a1"}]).nodes
+        assert new.model_dump() == {
+            **CreateWorkflowNode(**NODE).model_dump(),
+            "id": None,
+        }
+        assert kept.model_dump() == {**new.model_dump(), "id": "a1"}
+
+    def test_node_limit(self):
+        assert len(UpdateWorkflowRequest(nodes=[NODE] * 50).nodes) == 50
+        with pytest.raises(ValidationError):
+            UpdateWorkflowRequest(nodes=[NODE] * 51)
+
+    def test_the_fields_of_the_server_are_dropped(self):
+        """So a client can send back a node that it read."""
+        node = UpdateWorkflowNode(**NODE, id="a1", status="completed", resource_id="r")
+        assert node.model_dump().keys() == {"id", *CreateWorkflowNode.model_fields}
 
 
 def test_node_status_extends_job_status():

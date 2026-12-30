@@ -75,9 +75,8 @@ class WorkflowEdge(BaseModel):
         ...,
         max_length=255,
         description=(
-            "The node whose result this node needs. In the request that creates "
-            "a workflow, use the `temp_id` of a node in the same request. "
-            "Everywhere else, use the `id` of the node."
+            "The node whose result this node needs: its `id`, or its `temp_id` "
+            "if the same request adds it with a list of `nodes`."
         ),
     )
     field: str = Field(
@@ -145,7 +144,7 @@ class CreateWorkflowNodeRequest(BaseModel):
 
 
 class CreateWorkflowNode(CreateWorkflowNodeRequest):
-    """A node in the request that creates a workflow."""
+    """A new node in a request with a list of nodes."""
 
     temp_id: str | None = Field(
         None,
@@ -174,13 +173,38 @@ class CreateWorkflowRequest(BaseModel):
     )
 
 
+class UpdateWorkflowNode(CreateWorkflowNode):
+    """A node in the request that updates a workflow."""
+
+    id: str | None = Field(
+        None,
+        max_length=255,
+        description=(
+            "The `id` of a node of this workflow. The node stays, with its "
+            "result, and takes the values in this request. Leave it out to add "
+            "a new node."
+        ),
+    )
+
+
 class UpdateWorkflowRequest(BaseModel):
-    """Request body for updating a workflow. Its nodes have their own calls."""
+    """Request body for updating a workflow. Only the fields that you send change."""
 
     name: str | None = Field(None, max_length=255, description=_NAME)
     description: str | None = Field(None, max_length=2000, description=_DESCRIPTION)
     tags: list[str] | None = Field(None, max_length=50, description=_TAGS)
     keep_old_results: bool | None = Field(None, description=_KEEP_OLD_RESULTS)
+    nodes: list[UpdateWorkflowNode] | None = Field(
+        None,
+        max_length=MAX_NODES,
+        description=(
+            "The complete new list of nodes, in any order. A node with an `id` "
+            "stays, a node without one is added, and a saved node that is not "
+            "in the list is removed. Write each node in full: a field that you "
+            "leave out gets its default. Without `nodes`, the nodes stay as "
+            "they are."
+        ),
+    )
 
 
 class UpdateWorkflowNodeRequest(BaseModel):
@@ -274,9 +298,9 @@ class Workflow(WorkflowSummary):
     nodes: list[WorkflowNode] = Field(
         ...,
         description=(
-            "Every node of the workflow. The response to a create request has "
-            "them in the order of that request. Elsewhere their order has no "
-            "meaning."
+            "Every node of the workflow. The response to a request with `nodes` "
+            "has them in the order of that request. Elsewhere their order has "
+            "no meaning."
         ),
     )
 

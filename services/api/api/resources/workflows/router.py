@@ -24,6 +24,7 @@ from api.quota import QUOTA_429_RESPONSE, enforce_create_quotas
 from api.resources.workflows.examples import (
     CREATE_WORKFLOW_NODE_OPENAPI_EXAMPLES,
     CREATE_WORKFLOW_OPENAPI_EXAMPLES,
+    UPDATE_WORKFLOW_OPENAPI_EXAMPLES,
 )
 from api.resources.workflows.schema import (
     MAX_NODES,
@@ -46,11 +47,14 @@ from api.resources.workflows.storage import (
     delete_node,
     delete_workflow_documents,
     edit_nodes,
+    node_changes,
     read_node,
     read_nodes,
     update_node,
 )
 from api.resources.workflows.validate import (
+    check_graph,
+    check_ids,
     check_loops,
     check_node,
     check_sources,
@@ -321,10 +325,7 @@ async def create_workflow(
 
     data = body.model_dump()
     nodes = resolve_labels(data.pop("nodes"))
-    labels = [node_label(node, position) for position, node in enumerate(nodes)]
-    for label, node in zip(labels, nodes):
-        check_node(label, node, domain["id"], request.app.routes)
-    check_loops(nodes, labels)
+    check_graph(nodes, domain["id"], request.app.routes)
 
     now = datetime.now(UTC)
     nodes = [_new_node(node, now) for node in nodes]
@@ -387,13 +388,17 @@ async def update_workflow(
     request: Request,
     domain: VerifiedDomain,
     workflow_id: str,
-    body: UpdateWorkflowRequest,
+    body: Annotated[
+        UpdateWorkflowRequest,
+        Body(openapi_examples=UPDATE_WORKFLOW_OPENAPI_EXAMPLES),
+    ],
 ) -> Workflow:
     """
     # Update Workflow Endpoint
 
-    Changes the name, the description, the tags or the settings of a workflow.
-    Only the fields that you send change. The nodes stay as they are.
+    Changes the name, the description, the tags, the settings or the nodes of a
+    workflow. Only the fields that you send change. This only saves the change:
+    it does not start any work.
 
     ## Path Parameters
 
@@ -409,14 +414,44 @@ async def update_workflow(
     - **tags**: (array of strings) New tags (replaces existing).
     - **keep_old_results**: (boolean) Whether to keep the old result of a node
       when a new one replaces it.
+    - **nodes**: (array) The complete new list of nodes, 50 at most. Without
+      it, the nodes stay as they are.
+
+    ## Changing Several Nodes
+
+    Send `nodes` to add, change and remove nodes in one request. All of the
+    request is saved, or none of it. The list replaces the saved nodes:
+
+    - **A node with an `id`** stays. It keeps its `id` and its result, and takes
+      the values in the request.
+    - **A node without an `id`** is new. It can have a `temp_id`.
+    - **A saved node that is not in the list** is removed. The resource that it
+      made is kept.
+
+    Write each node in full, with the same fields as in
+    `POST /v2/domains/{domain_id}/workflows`. A field that you leave out gets
+    its default. The simplest way is to get the workflow, edit its `nodes`, and
+    send them back: the fields that the server fills, such as `status`, are
+    ignored.
+
+    In an edge, `source_node_id` is the `id` or the `temp_id` of a node in the
+    same request.
+
+    If two requests change the same workflow, the last one wins. A list that
+    you send removes the nodes that someone else added after you read it.
 
     ## Response
 
-    Returns the workflow with all its nodes.
+    Returns the workflow with all its nodes. If you sent `nodes`, they are in
+    the order of the request, so you can match the new ones with your labels.
 
     ## Error Responses
 
     - **404 Not Found**: The workflow does not exist or you do not have access.
+    - **422 Unprocessable Entity**: The message names the node with the
+      problem. An `id` is not in this workflow or appears twice, an edge names a
+      node that is not in the request, or a node fails a check of
+      `POST /v2/domains/{domain_id}/workflows`.
     """
     ref, snapshot = await get_document_async(
         WORKFLOWS_COLLECTION,
@@ -424,15 +459,48 @@ async def update_workflow(
         owner_id=request.state.id,
         domain_id=domain["id"],
     )
-    update_data = body.model_dump(exclude_none=True)
-    update_data["modified_on"] = datetime.now(UTC)
-    await update_document_async(
-        collection=WORKFLOWS_COLLECTION,
-        document_id=workflow_id,
-        data=update_data,
-    )
+    update_data = body.model_dump(exclude={"nodes"}, exclude_none=True)
+    if body.nodes is None:
+        update_data["modified_on"] = datetime.now(UTC)
+        await update_document_async(
+            collection=WORKFLOWS_COLLECTION,
+            document_id=workflow_id,
+            data=update_data,
+        )
+        nodes = await read_nodes(ref)
+    else:
+        sent_ids = {node.id for node in body.nodes if node.id is not None}
+        sent = resolve_labels([node.model_dump() for node in body.nodes])
+        check_graph(sent, domain["id"], request.app.routes)
+
+        async def replace(
+            transaction: AsyncTransaction, now: datetime
+        ) -> tuple[datetime, list[dict]]:
+            saved = {
+                node["id"]: node
+                for node in await read_nodes(ref, transaction=transaction)
+            }
+            check_ids(sent, sent_ids, saved.keys())
+            nodes = []
+            for node in sent:
+                if old := saved.get(node["id"]):
+                    changes = node_changes(old, node)
+                    # A node that is sent again with no change is not written.
+                    if changes:
+                        changes["modified_on"] = now
+                        update_node(ref, node["id"], changes, transaction)
+                    node = {**old, **changes}
+                else:
+                    node = _new_node(node, now)
+                    create_node(ref, node, transaction)
+                nodes.append(node)
+            for node_id in saved.keys() - sent_ids:
+                delete_node(ref, node_id, transaction)
+            return now, nodes
+
+        update_data["modified_on"], nodes = await edit_nodes(ref, replace, update_data)
+
     workflow = {**snapshot.to_dict(), **update_data}
-    nodes = await read_nodes(ref)
     return Workflow(**workflow, node_counts=_count_nodes(nodes), nodes=nodes)
 
 
@@ -577,8 +645,8 @@ async def update_workflow_node(
     into that list in the same request. If you replace a name in braces in the
     path with a real ID, send the edges without the one that filled it.
 
-    To change many nodes, send the requests one after another. Requests for the
-    same workflow that arrive together wait for each other.
+    To change several nodes in one request, send the new list of nodes to
+    `PATCH /v2/domains/{domain_id}/workflows/{workflow_id}`.
 
     ## Response
 

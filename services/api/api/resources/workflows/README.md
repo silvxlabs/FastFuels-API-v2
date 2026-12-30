@@ -17,6 +17,11 @@ behind the code.
 - **The workflow document is the lock.** Each change to a node runs in a transaction (`edit_nodes`) that reads the
   workflow document and updates its `modified_on`. Changes to one workflow therefore happen one after another. Without
   the lock, two changes that are each valid could together make a loop.
+- **A list of nodes replaces the saved nodes.** `PATCH` of a workflow takes the complete new list, so one change of the
+  user that touches several nodes is one request, and it is saved as a whole or not at all. Nodes are matched by `id`.
+  Only the fields that differ are written (`node_changes` in `storage.py`), so a node that is sent again with no change
+  keeps its document, its status and its result. The last of two lists wins: there is no check that the client read the
+  newest version.
 - **A lost transaction is tried again.** When changes arrive together, Firestore stops some of them. The client library
   repeats only the ones that lose at the commit, and without a pause, so `_run_transaction` adds a retry with a pause.
 - **The routes of the app decide which calls can be nodes** (`can_be_node` in `validate.py`), not a list. A new `POST`
@@ -25,4 +30,5 @@ behind the code.
 - **Bodies are not checked against their endpoints.** A user can save an incomplete workflow. Only problems of
   the graph itself are rejected, such as a wrong path, an edge from a node that does not exist, or a loop.
 - **Removing a node leaves the edges of other nodes.** The user can then see what is missing. For the same reason, a
-  change checks the sources of the edges only if it sends edges.
+  change checks the sources of the edges only if it sends edges. A list of nodes sends every edge, so there each edge
+  must name a node in the list.

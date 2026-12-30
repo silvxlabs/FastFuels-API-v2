@@ -9,6 +9,7 @@ must go through ``delete_workflow_documents``.
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import HTTPException, status
 from google.api_core.exceptions import Aborted
@@ -95,6 +96,24 @@ async def read_node(
     return _decode_node(snapshot.to_dict())
 
 
+def _same_json(a: Any, b: Any) -> bool:
+    """Whether two JSON values are equal. In Python, but not in JSON, 1 is True."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same_json(a[key], b[key]) for key in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(_same_json, a, b))
+    return isinstance(a, bool) == isinstance(b, bool) and a == b
+
+
+def node_changes(saved: dict, sent: dict) -> dict:
+    """The fields of ``sent`` whose value differs from the saved node."""
+    return {
+        field: value
+        for field, value in sent.items()
+        if not _same_json(saved[field], value)
+    }
+
+
 def create_node(
     ref: AsyncDocumentReference, node: dict, transaction: AsyncTransaction
 ) -> None:
@@ -138,6 +157,7 @@ async def _run_transaction[T](work: Callable[[AsyncTransaction], Awaitable[T]]) 
 async def edit_nodes[T](
     ref: AsyncDocumentReference,
     edit: Callable[[AsyncTransaction, datetime], Awaitable[T]],
+    workflow_changes: dict | None = None,
 ) -> T:
     """Run ``edit`` alone on the nodes of a workflow, in one transaction.
 
@@ -146,7 +166,8 @@ async def edit_nodes[T](
     make a loop, or add a node to a workflow that is being deleted.
 
     ``edit`` gets the transaction and the time of the edit. It must do its reads
-    before its writes, and it can run more than once.
+    before its writes, and it can run more than once. ``workflow_changes`` are
+    fields of the workflow itself, saved in the same transaction.
     """
 
     async def _edit(transaction: AsyncTransaction) -> T:
@@ -155,7 +176,7 @@ async def edit_nodes[T](
             raise _not_found(f"workflows/{ref.id}")
         now = datetime.now(UTC)
         result = await edit(transaction, now)
-        transaction.update(ref, {"modified_on": now})
+        transaction.update(ref, {**(workflow_changes or {}), "modified_on": now})
         return result
 
     return await _run_transaction(_edit)

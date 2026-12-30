@@ -268,28 +268,57 @@ def check_loops(nodes: list[dict], labels: list[str]) -> None:
         _reject(f"The nodes form a loop: {loop}.")
 
 
+def check_ids(
+    nodes: list[dict], sent_ids: Collection[str], saved_ids: Collection[str]
+) -> None:
+    """Check that each ID that the request sent is one of a saved node."""
+    for position, node in enumerate(nodes):
+        if node["id"] in sent_ids and node["id"] not in saved_ids:
+            _reject(
+                f"{node_label(node, position)}: the id {node['id']!r} is not in "
+                "this workflow. To add a new node, leave out the id."
+            )
+
+
+def check_graph(nodes: list[dict], domain_id: str, routes: Iterable[BaseRoute]) -> None:
+    """Check a request that holds every node of a workflow."""
+    labels = [node_label(node, position) for position, node in enumerate(nodes)]
+    for label, node in zip(labels, nodes):
+        check_node(label, node, domain_id, routes)
+    check_loops(nodes, labels)
+
+
 def resolve_labels(nodes: list[dict]) -> list[dict]:
-    """Give each node an ID, and swap the labels in the edges for those IDs."""
+    """Give each new node an ID, and swap the labels in the edges for the IDs.
+
+    A node that has an ``id`` keeps it, and edges can name it by that ID.
+    """
     ids: dict[str, str] = {}
     resolved = []
-    for node in nodes:
-        node_id = uuid.uuid4().hex
-        label = node["temp_id"]
-        if label in ids:
-            _reject(f"Two nodes have the temp_id {label!r}. Each one must be unique.")
-        if label is not None:
-            ids[label] = node_id
-        resolved.append(
-            {"id": node_id, **{k: v for k, v in node.items() if k != "temp_id"}}
-        )
+    for position, node in enumerate(nodes):
+        node_id = node.get("id")
+        if node_id is None:
+            node_id = uuid.uuid4().hex
+        for key in ("id", "temp_id"):
+            label = node.get(key)
+            if label in ids:
+                _reject(
+                    f"{node_label(node, position)}: the {key} {label!r} appears "
+                    "twice in this request. Each one must be unique."
+                )
+            if label is not None:
+                ids[label] = node_id
+        fields = {k: v for k, v in node.items() if k != "temp_id"}
+        resolved.append({**fields, "id": node_id})
 
+    label_fields = "id or temp_id" if any("id" in node for node in nodes) else "temp_id"
     for position, node in enumerate(resolved):
         for edge in node["edges"]:
             if edge["source_node_id"] not in ids:
                 _reject(
                     f"{node_label(node, position)}: an edge names the node "
                     f"{edge['source_node_id']!r}, but no node in this request has "
-                    "that temp_id."
+                    f"that {label_fields}."
                 )
         node["edges"] = [
             {**edge, "source_node_id": ids[edge["source_node_id"]]}

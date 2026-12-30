@@ -201,8 +201,8 @@ class UpdateWorkflowRequest(BaseModel):
             "The complete new list of nodes, in any order. A node with an `id` "
             "stays, a node without one is added, and a saved node that is not "
             "in the list is removed. Write each node in full: a field that you "
-            "leave out gets its default. Without `nodes`, the nodes stay as "
-            "they are."
+            "leave out gets its default. An empty list removes every node. If "
+            "you leave out `nodes` or send null, the nodes stay as they are."
         ),
     )
 

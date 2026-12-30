@@ -414,8 +414,9 @@ async def update_workflow(
     - **tags**: (array of strings) New tags (replaces existing).
     - **keep_old_results**: (boolean) Whether to keep the old result of a node
       when a new one replaces it.
-    - **nodes**: (array) The complete new list of nodes, 50 at most. Without
-      it, the nodes stay as they are.
+    - **nodes**: (array) The complete new list of nodes, 50 at most. If you
+      leave it out or send null, the nodes stay as they are. An empty list
+      removes every node.
 
     ## Changing Several Nodes
 

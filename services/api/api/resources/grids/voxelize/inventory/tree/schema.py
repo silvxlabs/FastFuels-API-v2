@@ -466,8 +466,9 @@ class MoistureModel(BaseModel):
         default=None,
         description=(
             "Deprecated, but still works. To set live fuel moisture, use "
-            "`POST /grids/fuel-condition/canopy/lfmc` on the completed grid. You "
-            "can then change the moisture without voxelizing the trees again."
+            "`POST /grids/fuel-condition/canopy/lfmc` on the completed grid. It "
+            "makes a new grid with the moisture, so you can change the moisture "
+            "without voxelizing the trees again."
         ),
         json_schema_extra={"deprecated": True},
     )

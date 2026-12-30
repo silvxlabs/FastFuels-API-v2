@@ -227,9 +227,9 @@ CREATE_TREE_INVENTORY_OPENAPI_EXAMPLES = {
             "appropriate for your scenario (e.g., late-season or "
             "fire-weather conditions). `moisture_model.live` is deprecated, "
             "but still works. The endpoint "
-            "`POST /grids/fuel-condition/canopy/lfmc` replaces it: it sets "
-            "live fuel moisture on the completed grid, also by species or by "
-            "tree."
+            "`POST /grids/fuel-condition/canopy/lfmc` replaces it: it makes a "
+            "new live fuel moisture grid from the completed grid, also by "
+            "species or by tree."
         ),
     },
     "with_live_dead_partition": {

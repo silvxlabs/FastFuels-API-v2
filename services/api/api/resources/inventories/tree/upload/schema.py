@@ -83,8 +83,8 @@ class InventoryColumnMapping(BaseModel):
     live_fuel_moisture: str | None = Field(
         None,
         description=(
-            "Live fuel moisture content of the tree's foliage (%), > 0. Null for "
-            "trees without a value."
+            "Live fuel moisture content of the tree's foliage (% of dry weight), "
+            "from 10 to 1000. Null for trees without a value."
         ),
     )
 

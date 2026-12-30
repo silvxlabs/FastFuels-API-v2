@@ -717,7 +717,7 @@ class TestLiveFuelMoisture:
         return TestHandleInventoryTreeIds()._run(tmp_path, monkeypatch, data, col_map)
 
     def test_mapped_values_preserved(self, tmp_path, monkeypatch):
-        """There is no upper limit, so 250 % is kept."""
+        """Live foliage can hold more water than dry mass, so 250 % is kept."""
         df, updates = self._run(
             tmp_path,
             monkeypatch,
@@ -739,8 +739,15 @@ class TestLiveFuelMoisture:
         [col] = [c for c in updates["columns"] if c["key"] == "live_fuel_moisture"]
         assert col["summary"]["null_count"] == 1
 
-    @pytest.mark.parametrize("bad", [0.0, -1.0, np.inf])
+    def test_range_limits_accepted(self):
+        df = pd.DataFrame(
+            {"x": SAMPLE_X, "y": SAMPLE_Y, "height": SAMPLE_HEIGHT}
+        ).assign(live_fuel_moisture=[10.0, None, 1000.0])
+        _validate(df)
+
+    @pytest.mark.parametrize("bad", [-1.0, 0.0, 0.9, 9.99, 1000.1, 1e39, np.inf])
     def test_out_of_range_rejected(self, bad):
+        """0.9 is a fraction, not a percent."""
         df = pd.DataFrame(
             {"x": SAMPLE_X, "y": SAMPLE_Y, "height": SAMPLE_HEIGHT}
         ).assign(live_fuel_moisture=[90.0, bad, 100.0])

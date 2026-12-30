@@ -34,6 +34,7 @@ from lib.firestore import (
 )
 from lib.gcs import storage_size
 from lib.grids import compute_chunks_doc
+from lib.jobs import retry_action
 from lib.layerset_bands import split_legacy_layerset_key
 
 CHUNK_SHAPE = (512, 512)
@@ -292,35 +293,34 @@ def process_grid_request(request: Request):
     domain_id = grid.get("domain_id")
     ids = {"grid_id": grid_id, "domain_id": domain_id}
 
-    # Cloud Tasks sets X-CloudTasks-TaskRetryCount on every re-dispatch, but
-    # only a grid already in "running" proves the previous attempt executed and
-    # died without recording an outcome. A grid still "pending" was never
-    # processed: Cloud Run rejected the first dispatch before any container ran
-    # (429/500 "no available instance", 503 quota), which Cloud Tasks still
-    # counts as an attempt (#664). A terminal grid means the previous attempt
-    # finished but its response was lost; leave it alone.
-    retry_count = int(request.headers.get("X-CloudTasks-TaskRetryCount", 0))
-    if retry_count > 0:
-        status = grid.get("status")
-        if status == "running":
-            logger.warning("Failed on previous attempt, marking as failed", extra=ids)
-            try:
-                update_status(
-                    grid_id,
-                    "failed",
-                    error={
-                        "code": "UNEXPECTED_FAILURE",
-                        "message": UNEXPECTED_FAILURE_MESSAGE,
-                    },
-                )
-            except (CancelledException, DocumentNotFoundError):
-                pass  # Grid was deleted, nothing to update
-            return "OK", 200  # Return 200 to prevent further retries
-        if status in ("completed", "failed"):
-            logger.info("Retry of a finished job, nothing to do", extra=ids)
-            return "OK", 200
-        logger.info("Previous attempt never ran, processing", extra=ids)
+    action = retry_action(request, grid.get("status"))
+    if action == "run":
+        run_grid_job(grid_id, grid, ids)
+    elif action == "fail":
+        fail_grid_job(grid_id, ids)
+    else:
+        logger.info("Retry of a finished job, nothing to do", extra=ids)
+    return "OK", 200
 
+
+def fail_grid_job(grid_id: str, ids: dict) -> None:
+    """Mark a grid failed whose earlier attempt died."""
+    logger.warning("Failed on previous attempt, marking as failed", extra=ids)
+    try:
+        update_status(
+            grid_id,
+            "failed",
+            error={
+                "code": "UNEXPECTED_FAILURE",
+                "message": UNEXPECTED_FAILURE_MESSAGE,
+            },
+        )
+    except (CancelledException, DocumentNotFoundError):
+        pass  # Grid was deleted, nothing to update
+
+
+def run_grid_job(grid_id: str, grid: dict, ids: dict) -> None:
+    """Make the grid. When this returns, the grid is completed, failed or deleted."""
     logger.info("Processing started", extra=ids)
 
     # Update status to running
@@ -328,7 +328,7 @@ def process_grid_request(request: Request):
         update_status(grid_id, "running")
     except CancelledException:
         logger.info("Cancelled before processing started", extra=ids)
-        return "OK", 200
+        return
 
     try:
         chunk_shape = tuple((grid.get("chunks") or {}).get("shape") or CHUNK_SHAPE)
@@ -391,13 +391,11 @@ def process_grid_request(request: Request):
         )
 
         logger.info("Processing complete", extra=ids)
-        return "OK", 200
 
     except CancelledException:
         # Grid was deleted during processing - clean up
         logger.info("Cancelled during processing", extra=ids)
         delete_zarr(grid_id)
-        return "OK", 200
 
     except ProcessingError as e:
         # Handler raised a structured error — an expected, handled terminal
@@ -408,7 +406,6 @@ def process_grid_request(request: Request):
             update_status(grid_id, "failed", error=e.to_dict())
         except CancelledException:
             delete_zarr(grid_id)
-        return "OK", 200  # Return 200 - error is recorded, no need to retry
 
     except FileNotFoundError as e:
         # A referenced input (source-grid zarr, feature parquet, ...) was
@@ -427,7 +424,6 @@ def process_grid_request(request: Request):
             )
         except CancelledException:
             delete_zarr(grid_id)
-        return "OK", 200
 
     except Exception as e:
         logger.exception(f"Unexpected error: {e}", extra=ids)
@@ -446,7 +442,6 @@ def process_grid_request(request: Request):
             )
         except CancelledException:
             delete_zarr(grid_id)
-        return "OK", 200
 
 
 # Local development entry point

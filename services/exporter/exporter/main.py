@@ -22,6 +22,7 @@ from exporter.storage import delete_export_files, generate_signed_download
 from lib.config import EXPORTS_COLLECTION
 from lib.firestore import DocumentNotFoundError, get_document, update_document
 from lib.gcs import storage_size
+from lib.jobs import retry_action
 
 
 class StructuredLogHandler(logging.Handler):
@@ -162,33 +163,34 @@ def process_export_request(request: Request):
     domain_id = export.get("domain_id")
     ids = {"export_id": export_id, "domain_id": domain_id}
 
-    # Cloud Tasks sets X-CloudTasks-TaskRetryCount on every re-dispatch. Only an
-    # export already "running" proves the previous attempt executed and died
-    # without recording an outcome; one still "pending" was rejected by Cloud
-    # Run before any container ran and must be processed (#664). A terminal
-    # export finished but its response was lost; leave it alone.
-    retry_count = int(request.headers.get("X-CloudTasks-TaskRetryCount", 0))
-    if retry_count > 0:
-        status = export.get("status")
-        if status == "running":
-            logger.warning("Failed on previous attempt, marking as failed", extra=ids)
-            try:
-                update_status(
-                    export_id,
-                    "failed",
-                    error={
-                        "code": "UNEXPECTED_FAILURE",
-                        "message": UNEXPECTED_FAILURE_MESSAGE,
-                    },
-                )
-            except (CancelledException, DocumentNotFoundError):
-                pass
-            return "OK", 200
-        if status in ("completed", "failed"):
-            logger.info("Retry of a finished job, nothing to do", extra=ids)
-            return "OK", 200
-        logger.info("Previous attempt never ran, processing", extra=ids)
+    action = retry_action(request, export.get("status"))
+    if action == "run":
+        run_export_job(export_id, export, ids)
+    elif action == "fail":
+        fail_export_job(export_id, ids)
+    else:
+        logger.info("Retry of a finished job, nothing to do", extra=ids)
+    return "OK", 200
 
+
+def fail_export_job(export_id: str, ids: dict) -> None:
+    """Mark an export failed whose earlier attempt died."""
+    logger.warning("Failed on previous attempt, marking as failed", extra=ids)
+    try:
+        update_status(
+            export_id,
+            "failed",
+            error={
+                "code": "UNEXPECTED_FAILURE",
+                "message": UNEXPECTED_FAILURE_MESSAGE,
+            },
+        )
+    except (CancelledException, DocumentNotFoundError):
+        pass
+
+
+def run_export_job(export_id: str, export: dict, ids: dict) -> None:
+    """Make the export. When this returns, it is completed, failed or deleted."""
     logger.info("Processing started", extra=ids)
 
     # Update status to running
@@ -196,7 +198,7 @@ def process_export_request(request: Request):
         update_status(export_id, "running")
     except CancelledException:
         logger.info("Cancelled before processing started", extra=ids)
-        return "OK", 200
+        return
 
     try:
         progress_callback = make_progress_callback(export_id)
@@ -215,12 +217,10 @@ def process_export_request(request: Request):
         )
 
         logger.info("Processing complete", extra=ids)
-        return "OK", 200
 
     except CancelledException:
         logger.info("Cancelled during processing", extra=ids)
         delete_export_files(export_id)
-        return "OK", 200
 
     except ProcessingError as e:
         # Expected, handled terminal outcome — log at WARNING, not ERROR.
@@ -232,7 +232,6 @@ def process_export_request(request: Request):
             update_status(export_id, "failed", error=e.to_dict())
         except CancelledException:
             delete_export_files(export_id)
-        return "OK", 200
 
     except FileNotFoundError as e:
         # A referenced input (source grid zarr, ...) was deleted while this
@@ -250,7 +249,6 @@ def process_export_request(request: Request):
             )
         except CancelledException:
             delete_export_files(export_id)
-        return "OK", 200
 
     except Exception as e:
         logger.exception(f"Unexpected error: {e}", extra=ids)
@@ -269,7 +267,6 @@ def process_export_request(request: Request):
             )
         except CancelledException:
             delete_export_files(export_id)
-        return "OK", 200
 
 
 # Local development entry point

@@ -23,6 +23,7 @@ from lib.firestore import (
     get_document,
     update_document_or_cancel,
 )
+from lib.jobs import retry_action
 from standgen.dispatch import dispatch_handler
 from standgen.handlers.modifications import apply_in_place_modifications
 from standgen.handlers.treatments import apply_in_place_treatments
@@ -194,40 +195,41 @@ def process_inventory_request(request: Request):
     domain_id = inventory.get("domain_id")
     ids = {"inventory_id": inventory_id, "domain_id": domain_id}
 
-    # Cloud Tasks sets X-CloudTasks-TaskRetryCount on every re-dispatch. Only an
-    # inventory already "running" proves the previous attempt executed and died
-    # without recording an outcome; one still "pending" was rejected by Cloud
-    # Run before any container ran and must be processed (#664). A terminal
-    # inventory finished but its response was lost; leave it alone.
-    retry_count = int(request.headers.get("X-CloudTasks-TaskRetryCount", 0))
-    if retry_count > 0:
-        status = inventory.get("status")
-        if status == "running":
-            logger.warning("Failed on previous attempt, marking as failed", extra=ids)
-            try:
-                update_status(
-                    inventory_id,
-                    "failed",
-                    error={
-                        "code": "UNEXPECTED_FAILURE",
-                        "message": UNEXPECTED_FAILURE_MESSAGE,
-                    },
-                )
-            except (CancelledException, DocumentNotFoundError):
-                pass
-            return "OK", 200
-        if status in ("completed", "failed"):
-            logger.info("Retry of a finished job, nothing to do", extra=ids)
-            return "OK", 200
-        logger.info("Previous attempt never ran, processing", extra=ids)
+    action = retry_action(request, inventory.get("status"))
+    if action == "run":
+        run_inventory_job(inventory_id, inventory, ids)
+    elif action == "fail":
+        fail_inventory_job(inventory_id, ids)
+    else:
+        logger.info("Retry of a finished job, nothing to do", extra=ids)
+    return "OK", 200
 
+
+def fail_inventory_job(inventory_id: str, ids: dict) -> None:
+    """Mark an inventory failed whose earlier attempt died."""
+    logger.warning("Failed on previous attempt, marking as failed", extra=ids)
+    try:
+        update_status(
+            inventory_id,
+            "failed",
+            error={
+                "code": "UNEXPECTED_FAILURE",
+                "message": UNEXPECTED_FAILURE_MESSAGE,
+            },
+        )
+    except (CancelledException, DocumentNotFoundError):
+        pass
+
+
+def run_inventory_job(inventory_id: str, inventory: dict, ids: dict) -> None:
+    """Make the inventory. When this returns, it is completed, failed or deleted."""
     logger.info("Processing started", extra=ids)
 
     try:
         update_status(inventory_id, "running")
     except CancelledException:
         logger.info("Cancelled before processing started", extra=ids)
-        return "OK", 200
+        return
 
     # This is where the main processing happens.
     # Handlers will call the progress callback to update progress and check for cancellation.
@@ -273,12 +275,10 @@ def process_inventory_request(request: Request):
             source_extra=result.get("source_extra"),
         )
         logger.info("Processing complete", extra=ids)
-        return "OK", 200
 
     except CancelledException:
         logger.info("Cancelled during processing", extra=ids)
         delete_parquet(inventory_id)
-        return "OK", 200
 
     except ProcessingError as e:
         # Expected, handled terminal outcome — log at WARNING, not ERROR.
@@ -287,7 +287,6 @@ def process_inventory_request(request: Request):
             update_status(inventory_id, "failed", error=e.to_dict())
         except CancelledException:
             delete_parquet(inventory_id)
-        return "OK", 200
 
     except FileNotFoundError as e:
         # A referenced input (source grid zarr, ...) was deleted while this
@@ -305,7 +304,6 @@ def process_inventory_request(request: Request):
             )
         except CancelledException:
             delete_parquet(inventory_id)
-        return "OK", 200
 
     except Exception as e:
         logger.exception(f"Unexpected error: {e}", extra=ids)
@@ -324,7 +322,6 @@ def process_inventory_request(request: Request):
             )
         except CancelledException:
             delete_parquet(inventory_id)
-        return "OK", 200
 
 
 if __name__ == "__main__":

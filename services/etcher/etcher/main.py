@@ -21,6 +21,7 @@ from etcher.storage import delete_features, feature_size
 from lib.config import DOMAINS_COLLECTION, FEATURES_COLLECTION
 from lib.domain_utils import EmptyDomainError, InvalidGeometryError, parse_domain_gdf
 from lib.firestore import DocumentNotFoundError, get_document, update_document
+from lib.jobs import retry_action
 
 
 class StructuredLogHandler(logging.Handler):
@@ -175,40 +176,41 @@ def process_feature_request(request: Request):
     domain_id = feature.get("domain_id")
     ids = {"feature_id": feature_id, "domain_id": domain_id}
 
-    # Cloud Tasks sets X-CloudTasks-TaskRetryCount on every re-dispatch. Only a
-    # feature already "running" proves the previous attempt executed and died
-    # without recording an outcome; one still "pending" was rejected by Cloud
-    # Run before any container ran and must be processed (#664). A terminal
-    # feature finished but its response was lost; leave it alone.
-    retry_count = int(request.headers.get("X-CloudTasks-TaskRetryCount", 0))
-    if retry_count > 0:
-        status = feature.get("status")
-        if status == "running":
-            logger.warning("Failed on previous attempt, marking as failed", extra=ids)
-            try:
-                update_status(
-                    feature_id,
-                    "failed",
-                    error={
-                        "code": "UNEXPECTED_FAILURE",
-                        "message": UNEXPECTED_FAILURE_MESSAGE,
-                    },
-                )
-            except (CancelledException, DocumentNotFoundError):
-                pass
-            return "OK", 200
-        if status in ("completed", "failed"):
-            logger.info("Retry of a finished job, nothing to do", extra=ids)
-            return "OK", 200
-        logger.info("Previous attempt never ran, processing", extra=ids)
+    action = retry_action(request, feature.get("status"))
+    if action == "run":
+        run_feature_job(feature_id, feature, domain_id, ids)
+    elif action == "fail":
+        fail_feature_job(feature_id, ids)
+    else:
+        logger.info("Retry of a finished job, nothing to do", extra=ids)
+    return "OK", 200
 
+
+def fail_feature_job(feature_id: str, ids: dict) -> None:
+    """Mark a feature failed whose earlier attempt died."""
+    logger.warning("Failed on previous attempt, marking as failed", extra=ids)
+    try:
+        update_status(
+            feature_id,
+            "failed",
+            error={
+                "code": "UNEXPECTED_FAILURE",
+                "message": UNEXPECTED_FAILURE_MESSAGE,
+            },
+        )
+    except (CancelledException, DocumentNotFoundError):
+        pass
+
+
+def run_feature_job(feature_id: str, feature: dict, domain_id: str, ids: dict) -> None:
+    """Make the feature. When this returns, it is completed, failed or deleted."""
     logger.info("Processing started", extra=ids)
 
     try:
         update_status(feature_id, "running")
     except CancelledException:
         logger.info("Cancelled before processing started", extra=ids)
-        return "OK", 200
+        return
 
     # This is where the main processing happens.
     # Handlers will call the progress callback to update progress and check for cancellation.
@@ -225,12 +227,10 @@ def process_feature_request(request: Request):
             release=result.get("release"),
         )
         logger.info("Processing complete", extra=ids)
-        return "OK", 200
 
     except CancelledException:
         logger.info("Cancelled during processing", extra=ids)
         delete_features(domain_id, feature_id)
-        return "OK", 200
 
     except ProcessingError as e:
         # Expected, handled terminal outcome — log at WARNING, not ERROR.
@@ -239,7 +239,6 @@ def process_feature_request(request: Request):
             update_status(feature_id, "failed", error=e.to_dict())
         except CancelledException:
             delete_features(domain_id, feature_id)
-        return "OK", 200
 
     except FileNotFoundError as e:
         # A referenced input was deleted while this job was queued or
@@ -257,7 +256,6 @@ def process_feature_request(request: Request):
             )
         except CancelledException:
             delete_features(domain_id, feature_id)
-        return "OK", 200
 
     except Exception as e:
         logger.exception(f"Unexpected error: {e}", extra=ids)
@@ -276,7 +274,6 @@ def process_feature_request(request: Request):
             )
         except CancelledException:
             delete_features(domain_id, feature_id)
-        return "OK", 200
 
 
 if __name__ == "__main__":

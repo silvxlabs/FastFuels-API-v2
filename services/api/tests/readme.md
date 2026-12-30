@@ -28,11 +28,12 @@ tests/
     │       ├── test_router.py      # Topography endpoint tests
     │       └── test_schema.py      # Topography schema unit tests
     └── workflows/
-        ├── conftest.py             # workflow_env fixture + node/edge helpers
-        ├── data.py                 # The default QUIC-Fire workflow
+        ├── conftest.py             # workflow_env and chain fixtures + node/edge helpers
+        ├── data.py                 # The default QUIC-Fire workflow and its DUET switch
         ├── test_router.py          # Workflow endpoint tests
         ├── test_nodes_router.py    # Node endpoint tests
         ├── test_schema.py          # Pydantic model unit tests
+        ├── test_storage.py         # Node comparison unit tests
         ├── test_storage_integration.py  # Firestore storage tests
         └── test_validate.py        # Graph check unit tests
 ```

@@ -16,27 +16,6 @@ from tests.resources.workflows.data import for_domain
 from tests.resources.workflows.test_router import assert_no_resources
 
 
-@pytest.fixture
-def chain(workflow_env):
-    """A saved workflow A -> B -> C.
-
-    Yields ``(client, url, ids)``, with the URL of the workflow and the node IDs
-    by name.
-    """
-    client, domain_id, create = workflow_env
-    workflow = create(
-        {
-            "nodes": [
-                node(domain_id, "A", temp_id="a", body={"x": [[1]]}),
-                node(domain_id, "B", temp_id="b", edges=[edge("a")]),
-                node(domain_id, "C", temp_id="c", edges=[edge("b")]),
-            ]
-        }
-    ).json()
-    url = f"/domains/{domain_id}/workflows/{workflow['id']}"
-    return client, url, {n["name"]: n["id"] for n in workflow["nodes"]}
-
-
 def read_nodes(client, url) -> dict[str, dict]:
     return {n["id"]: n for n in client.get(url).json()["nodes"]}
 

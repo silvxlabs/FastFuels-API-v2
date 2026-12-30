@@ -29,6 +29,27 @@ def workflow_env(isolated_owner):
         client.delete(f"/domains/{workflow_domain_id}/workflows/{workflow_id}")
 
 
+@pytest.fixture
+def chain(workflow_env):
+    """A saved workflow A -> B -> C.
+
+    Yields ``(client, url, ids)``, with the URL of the workflow and the node IDs
+    by name.
+    """
+    client, domain_id, create = workflow_env
+    workflow = create(
+        {
+            "nodes": [
+                node(domain_id, "A", temp_id="a", body={"x": [[1]]}),
+                node(domain_id, "B", temp_id="b", edges=[edge("a")]),
+                node(domain_id, "C", temp_id="c", edges=[edge("b")]),
+            ]
+        }
+    ).json()
+    url = f"/domains/{domain_id}/workflows/{workflow['id']}"
+    return client, url, {n["name"]: n["id"] for n in workflow["nodes"]}
+
+
 def node(domain_id: str, name: str = "", **fields) -> dict:
     """A small valid node for a request."""
     return {

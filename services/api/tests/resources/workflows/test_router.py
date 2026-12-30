@@ -6,12 +6,18 @@ rules of the graph have their own unit tests in test_validate.py: here each one
 is checked once, to see that the endpoint applies it.
 """
 
+import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from api.resources.workflows.examples import EXAMPLE_EMPTY, EXAMPLE_TREE_LIST
+from api.resources.workflows.examples import (
+    EXAMPLE_EMPTY,
+    EXAMPLE_NEW_NODES,
+    EXAMPLE_TREE_LIST,
+)
 from api.resources.workflows.router import create_workflow
 from api.resources.workflows.schema import CreateWorkflowRequest
 from fastapi import HTTPException
@@ -33,7 +39,11 @@ from tests.fixtures import (
     make_workflow_data,
 )
 from tests.resources.workflows.conftest import edge, node
-from tests.resources.workflows.data import DEFAULT_QUICFIRE_WORKFLOW, for_domain
+from tests.resources.workflows.data import (
+    DEFAULT_QUICFIRE_WORKFLOW,
+    for_domain,
+    switch_to_duet,
+)
 
 NO_COUNTS = dict.fromkeys(
     ["waiting", "paused", "pending", "running", "completed", "failed"], 0
@@ -320,9 +330,232 @@ class TestUpdateWorkflow:
         workflow_id = create({}).json()["id"]
         response = client.patch(
             f"/domains/{domain_id}/workflows/{workflow_id}",
-            json={"status": "started", "owner_id": "x", "nodes": []},
+            json={"status": "started", "owner_id": "x"},
         )
         assert response.json()["status"] == "draft"
+
+
+class TestUpdateNodes:
+    """PATCH of a workflow with ``nodes``, the complete new list."""
+
+    @staticmethod
+    def finish(firestore_client, url) -> dict[str, dict]:
+        """Give every node a result, as a run does. Returns the node documents."""
+        nodes = nodes_ref(firestore_client, url)
+        for document in nodes.get():
+            document.reference.update(
+                {
+                    "status": "completed",
+                    "resource_id": f"result-of-{document.id}",
+                    "resource_type": "grid",
+                }
+            )
+        return read_documents(firestore_client, url)
+
+    def test_switch_from_landfire_to_duet(self, workflow_env, firestore_client):
+        """One request adds 1 node, changes 3 and removes 2. The rest stay."""
+        client, domain_id, create = workflow_env
+        workflow = create(for_domain(DEFAULT_QUICFIRE_WORKFLOW, domain_id)).json()
+        url = f"/domains/{domain_id}/workflows/{workflow['id']}"
+        before = self.finish(firestore_client, url)
+        ids = {n["name"]: n["id"] for n in workflow["nodes"]}
+        sent = switch_to_duet(workflow)
+
+        response = client.patch(url, json={"nodes": sent})
+        assert response.status_code == 200, response.text
+        saved = response.json()["nodes"]
+
+        # The nodes keep the order of the request, which maps the label to an ID.
+        assert [n["name"] for n in saved] == [n["name"] for n in sent]
+        litter = saved[-1]
+        assert litter["id"] not in before
+        assert (litter["status"], litter["resource_id"]) == ("waiting", None)
+        by_name = {n["name"]: n for n in saved}
+        assert by_name["Surface fuel"]["edges"][0]["source_node_id"] == litter["id"]
+        assert by_name.keys() - ids.keys() == {"Litter and grass"}
+        assert ids.keys() - by_name.keys() == {"Fuel models", "Fuel loads"}
+        for n in saved[:-1]:
+            assert n["id"] == ids[n["name"]]
+            assert n["resource_id"] == f"result-of-{n['id']}"
+
+        after = read_documents(firestore_client, url)
+        assert after.keys() == {n["id"] for n in saved}
+        changed = {n["name"] for i, n in after.items() if n != before.get(i)}
+        assert changed == {
+            "Litter and grass",
+            "Canopy fuel",
+            "Surface fuel",
+            "QUIC-Fire files",
+        }
+        assert by_id(client.get(url).json()["nodes"]) == by_id(saved)
+
+    def test_changes_the_workflow_too(self, chain):
+        client, url, ids = chain
+        before = client.get(url).json()
+        kept = [n for n in before["nodes"] if n["name"] == "A"]
+        response = client.patch(url, json={"name": "New", "tags": ["t"], "nodes": kept})
+        assert response.status_code == 200, response.text
+        after = response.json()
+        assert after["modified_on"] > before["modified_on"]
+        assert after == {
+            **before,
+            "name": "New",
+            "tags": ["t"],
+            "nodes": kept,
+            "node_counts": {**NO_COUNTS, "waiting": 1},
+            "modified_on": after["modified_on"],
+        }
+        assert client.get(url).json() == after
+
+    def test_a_changed_node_takes_the_values_of_the_request(
+        self, chain, workflow_env, firestore_client
+    ):
+        """A field that is left out gets its default, as in a create request."""
+        client, url, ids = chain
+        _, domain_id, _ = workflow_env
+        before = self.finish(firestore_client, url)[ids["A"]]
+        sent = node(domain_id, "A2", id=ids["A"], auto=False)
+        response = client.patch(url, json={"nodes": [sent]})
+        assert response.status_code == 200, response.text
+
+        after = read_documents(firestore_client, url)[ids["A"]]
+        assert after.pop("modified_on") > before.pop("modified_on")
+        assert after == {**before, "name": "A2", "auto": False, "body": "{}"}
+
+    def test_sending_the_nodes_back_changes_no_node(self, chain, firestore_client):
+        client, url, _ = chain
+        before = self.finish(firestore_client, url)
+        nodes = client.get(url).json()["nodes"]
+        response = client.patch(url, json={"nodes": nodes})
+        assert response.status_code == 200, response.text
+        assert response.json()["nodes"] == nodes
+        assert read_documents(firestore_client, url) == before
+
+    def test_an_empty_list_removes_every_node(self, chain, firestore_client):
+        client, url, _ = chain
+        response = client.patch(url, json={"nodes": []})
+        assert response.status_code == 200
+        assert response.json()["nodes"] == []
+        assert response.json()["node_counts"] == NO_COUNTS
+        assert read_documents(firestore_client, url) == {}
+
+    def test_null_leaves_the_nodes_alone(self, chain):
+        client, url, _ = chain
+        before = client.get(url).json()
+        response = client.patch(url, json={"nodes": None})
+        assert response.status_code == 200
+        assert by_id(response.json()["nodes"]) == by_id(before["nodes"])
+
+    def test_documented_example(self, workflow_env):
+        """The example edits the workflow of the create example."""
+        client, domain_id, create = workflow_env
+        workflow = create(for_domain(EXAMPLE_TREE_LIST, domain_id)).json()
+        ids = {n["name"]: n["id"] for n in workflow["nodes"]}
+        text = json.dumps(for_domain(EXAMPLE_NEW_NODES, domain_id))
+        for sent in EXAMPLE_NEW_NODES["nodes"]:
+            if "id" in sent:
+                text = text.replace(sent["id"], ids[sent["name"]])
+        url = f"/domains/{domain_id}/workflows/{workflow['id']}"
+        response = client.patch(url, json=json.loads(text))
+        assert response.status_code == 200, response.text
+        saved = {n["name"]: n["id"] for n in response.json()["nodes"]}
+        assert saved.keys() - ids.keys() == {"Species and size"}
+        assert ids.keys() - saved.keys() == {"Roads"}
+        assert all(saved[name] == ids[name] for name in saved.keys() & ids.keys())
+
+    @pytest.mark.parametrize(
+        "change,parts",
+        [
+            ({"path": "/v2/domains/0000/grids/uniform"}, ["0000"]),
+            ({"body": {"source_grid_id": "x"}}, ["source_grid_id"]),
+            ({"edges": [edge("nope")]}, ["'nope'"]),
+            ({"id": "0" * 32}, ["0" * 32, "not in this workflow"]),
+        ],
+    )
+    def test_one_rejected_node_saves_nothing(self, chain, workflow_env, change, parts):
+        client, url, ids = chain
+        _, domain_id, _ = workflow_env
+        before = client.get(url).json()
+        nodes = [
+            node(domain_id, "A2", id=ids["A"]),
+            node(domain_id, "New", temp_id="new"),
+            {**node(domain_id, "Bad", id=ids["B"], edges=[edge("new")]), **change},
+        ]
+        response = client.patch(url, json={"name": "New", "nodes": nodes})
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert detail.startswith("Node 'Bad'")
+        for part in parts:
+            assert part in detail
+        after = client.get(url).json()
+        assert {**after, "nodes": by_id(after["nodes"])} == {
+            **before,
+            "nodes": by_id(before["nodes"]),
+        }
+
+    def test_rejects_an_edge_to_a_node_that_is_left_out(self, chain):
+        client, url, ids = chain
+        nodes = [n for n in client.get(url).json()["nodes"] if n["name"] != "A"]
+        response = client.patch(url, json={"nodes": nodes})
+        assert response.status_code == 422
+        assert ids["A"] in response.json()["detail"]
+        assert "Node 'B'" in response.json()["detail"]
+
+    def test_rejects_a_repeated_id(self, chain, workflow_env):
+        client, url, ids = chain
+        _, domain_id, _ = workflow_env
+        nodes = [node(domain_id, name, id=ids["A"]) for name in ("A", "A again")]
+        response = client.patch(url, json={"nodes": nodes})
+        assert response.status_code == 422
+        assert ids["A"] in response.json()["detail"]
+        assert "A again" in response.json()["detail"]
+
+    def test_rejects_a_loop(self, chain, workflow_env):
+        client, url, ids = chain
+        _, domain_id, _ = workflow_env
+        nodes = [
+            node(domain_id, "A", id=ids["A"], edges=[edge("new")]),
+            node(domain_id, "New", temp_id="new", edges=[edge(ids["A"])]),
+        ]
+        response = client.patch(url, json={"nodes": nodes})
+        assert response.status_code == 422
+        assert "loop" in response.json()["detail"]
+
+    def test_the_node_of_another_workflow_is_rejected(self, chain, workflow_env):
+        client, url, ids = chain
+        _, domain_id, create = workflow_env
+        other = create({"nodes": [node(domain_id, "Other")]}).json()
+        response = client.patch(url, json={"nodes": other["nodes"]})
+        assert response.status_code == 422
+        assert other["nodes"][0]["id"] in response.json()["detail"]
+
+    def test_the_last_of_two_lists_wins_as_a_whole(self, chain, workflow_env):
+        """Parallel saves never mix: the workflow has the nodes of one of them."""
+        client, url, ids = chain
+        _, domain_id, _ = workflow_env
+        lists = [
+            [node(domain_id, f"A{i}", id=ids["A"]), node(domain_id, f"New {i}")]
+            for i in range(4)
+        ]
+        with ThreadPoolExecutor(len(lists)) as pool:
+            responses = list(
+                pool.map(lambda nodes: client.patch(url, json={"nodes": nodes}), lists)
+            )
+        assert [r.status_code for r in responses] == [200] * len(lists)
+        saved = client.get(url).json()
+        last = max(responses, key=lambda r: r.json()["modified_on"]).json()
+        assert by_id(saved["nodes"]) == by_id(last["nodes"])
+        assert len(saved["nodes"]) == 2
+
+
+def nodes_ref(firestore_client, url):
+    workflow_id = url.rsplit("/", 1)[-1]
+    workflow = firestore_client.collection(WORKFLOWS_COLLECTION).document(workflow_id)
+    return workflow.collection("nodes")
+
+
+def read_documents(firestore_client, url) -> dict[str, dict]:
+    return {d.id: d.to_dict() for d in nodes_ref(firestore_client, url).get()}
 
 
 class TestDeleteWorkflow:
@@ -352,6 +585,8 @@ def test_workflow_calls_create_no_resources(workflow_env, firestore_client):
     workflow = create(for_domain(DEFAULT_QUICFIRE_WORKFLOW, domain_id)).json()
     url = f"/domains/{domain_id}/workflows/{workflow['id']}"
     client.patch(url, json={"name": "New"})
+    switched = client.patch(url, json={"nodes": switch_to_duet(workflow)})
+    assert switched.status_code == 200, switched.text
 
     read = client.get(url).json()
     assert read["status"] == "draft"

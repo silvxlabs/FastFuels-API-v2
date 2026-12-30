@@ -1,8 +1,8 @@
 """Unit tests for treevox.dispatch — source routing only.
 
 The voxelization job itself (and its stages) is covered by
-tests/handlers/test_voxelize.py; here we only assert that the
-(operation, input, entity) triple routes to the right handler.
+tests/handlers/test_voxelize.py; here we only assert that each source
+routes to the right handler.
 """
 
 from __future__ import annotations
@@ -48,9 +48,8 @@ class TestDispatchHandler:
         mock_lfmc.return_value = "result"
         grid = {
             "source": {
-                "operation": "lfmc",
-                "input": "grid",
-                "entity": "canopy",
+                "name": "lfmc",
+                "product": "canopy",
             }
         }
         result = dispatch_handler(grid, MagicMock(), lambda *a, **k: None)
@@ -68,6 +67,13 @@ class TestDispatchHandler:
         with pytest.raises(ProcessingError) as exc:
             dispatch_handler(grid, MagicMock(), lambda *a, **k: None)
         assert exc.value.code == "UNKNOWN_SOURCE"
+
+    def test_unknown_product_of_a_named_source_is_not_a_route(self):
+        grid = {"source": {"name": "lfmc", "product": "surface"}}
+        with pytest.raises(ProcessingError) as exc:
+            dispatch_handler(grid, MagicMock(), lambda *a, **k: None)
+        assert exc.value.code == "UNKNOWN_SOURCE"
+        assert "('lfmc', 'surface')" in exc.value.message
 
     def test_duet_from_an_inventory_is_not_a_route(self):
         # DUET consumes a grid, not an inventory — the input leg of the triple

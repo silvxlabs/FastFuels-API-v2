@@ -1,7 +1,8 @@
 """Handler dispatch for treevox.
 
 Routes grid processing requests to the appropriate handler based on the source's
-(operation, input, entity) triple.
+(name, product), or its (operation, input, entity) for the grid types that have
+no name.
 """
 
 from __future__ import annotations
@@ -28,9 +29,12 @@ def dispatch_handler(
     domain_gdf,
     progress: Callable[[str, int | None], None],
 ) -> HandlerResult:
-    """Route on the source's (operation, input, entity) triple."""
+    """Route on the source's (name, product), else (operation, input, entity)."""
     source = grid["source"]
-    key = (source.get("operation"), source.get("input"), source.get("entity"))
+    fields = (
+        ("name", "product") if "name" in source else ("operation", "input", "entity")
+    )
+    key = tuple(source.get(field) for field in fields)
     match key:
         case ("voxelize", "inventory", "tree"):
             return voxelize.voxelize_inventory(grid, domain_gdf, progress)
@@ -38,7 +42,7 @@ def dispatch_handler(
             return duet.duet_grid(grid, domain_gdf, progress)
         case ("irradiance", "grid", "solar"):
             return leaflux.run_leaflux(grid, domain_gdf, progress)
-        case ("lfmc", "grid", "canopy"):
+        case ("lfmc", "canopy"):
             return lfmc.compute_lfmc(grid, domain_gdf, progress)
         case _:
             raise ProcessingError(
@@ -49,6 +53,6 @@ def dispatch_handler(
                     "(operation='voxelize', input='inventory', entity='tree'), "
                     "(operation='duet', input='grid', entity='tree'), "
                     "(operation='irradiance', input='grid', entity='solar'), and "
-                    "(operation='lfmc', input='grid', entity='canopy')."
+                    "(name='lfmc', product='canopy')."
                 ),
             )

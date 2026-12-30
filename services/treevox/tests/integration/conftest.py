@@ -542,9 +542,8 @@ def lfmc_runner():
         timeout: int = 600,
     ) -> TreevoxResult:
         source = {
-            "operation": "lfmc",
-            "input": "grid",
-            "entity": "canopy",
+            "name": "lfmc",
+            "product": "canopy",
             "source_canopy_grid_id": canopy.grid_id,
             "source_canopy_grid_checksum": uuid4().hex,
             "date": "2026-08-28",

@@ -1,7 +1,7 @@
 """Live fuel moisture handler: write a canopy grid's live fuel moisture.
 
 Routed to by `treevox.dispatch.dispatch_handler` on the
-(operation='lfmc', input='grid', entity='canopy') source triple.
+(name='lfmc', product='canopy') source.
 
 Reads a finished 3D canopy grid and writes a new grid with one band,
 `fuel_moisture.live`, on the same voxels. The canopy grid is only read. The

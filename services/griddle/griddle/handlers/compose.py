@@ -11,6 +11,7 @@ import rioxarray  # noqa: F401
 import xarray as xr
 
 from griddle.modifications import _evaluate_spatial_condition, _resolve_band
+from griddle.nodata import missing_cells
 from griddle.storage import load_zarr
 from lib.config import GRIDS_COLLECTION
 from lib.errors import ProcessingError
@@ -287,18 +288,6 @@ def _literal_numeric_value(value: dict, target_unit: str | None = None) -> int |
     return literal_value
 
 
-def _nodata_mask(da: xr.DataArray) -> np.ndarray:
-    arr = da.values
-    nodata = da.rio.nodata
-    if nodata is None:
-        if np.issubdtype(arr.dtype, np.floating):
-            return np.isnan(arr)
-        return np.zeros(arr.shape, dtype=bool)
-    if np.isnan(nodata):
-        return np.isnan(arr)
-    return arr == nodata
-
-
 def _template_da(base_ds: xr.Dataset) -> xr.DataArray:
     first_name = next(iter(base_ds.data_vars))
     return xr.zeros_like(base_ds[first_name], dtype=float)
@@ -350,7 +339,7 @@ def _attribute_condition_mask(condition: dict, inputs: dict[str, dict]) -> np.nd
             )
     else:
         result = COMPARISON_OPERATORS[op_name](arr, value)
-    return result & ~_nodata_mask(da)
+    return result & ~missing_cells(arr, da.rio.nodata)
 
 
 def _condition_value_items(value: Any) -> list[Any]:
@@ -423,8 +412,7 @@ def _evaluate_select(
     fallback = _evaluate_value(
         operation["else"], output_band, inputs, base_ds, used_mask=~mask
     )
-    mask_da = xr.DataArray(mask, dims=selected.dims, coords=selected.coords)
-    return xr.where(mask_da, selected, fallback)
+    return _join(mask, selected, fallback, output_band["key"])
 
 
 def _evaluate_compute(
@@ -450,8 +438,53 @@ def _evaluate_compute(
     fallback = _evaluate_value(
         operation["else"], output_band, inputs, base_ds, used_mask=~mask
     )
-    mask_da = xr.DataArray(mask, dims=computed.dims, coords=computed.coords)
-    return xr.where(mask_da, computed, fallback)
+    return _join(mask, computed, fallback, output_band["key"])
+
+
+def _join(
+    mask: np.ndarray,
+    first: xr.DataArray,
+    other: xr.DataArray | int | float,
+    output_key: str,
+) -> xr.DataArray:
+    """Take ``first`` where ``mask`` is True and ``other`` elsewhere.
+
+    The missing cells of both get one nodata value. When the two already use
+    the same one, the output keeps it. When they differ, a float output uses
+    NaN, and an integer output uses the first one declared.
+    """
+    first_nodata = first.rio.nodata
+    # A number declares no nodata value; read it as a value of ``first``.
+    other_nodata = other.rio.nodata if isinstance(other, xr.DataArray) else first_nodata
+    mask_da = xr.DataArray(mask, dims=first.dims, coords=first.coords)
+    joined = xr.where(mask_da, first, other)
+    missing = xr.where(
+        mask_da,
+        missing_cells(first, first_nodata),
+        missing_cells(other, other_nodata),
+    )
+
+    if first_nodata == other_nodata:
+        nodata = first_nodata
+    elif np.issubdtype(joined.dtype, np.floating):
+        nodata = np.nan
+    else:
+        nodata = first_nodata if first_nodata is not None else other_nodata
+        if ((joined == nodata) & ~missing).any():
+            raise ProcessingError(
+                code="COMPOSE_NODATA_CONFLICT",
+                message=(
+                    f"Compose output '{output_key}' marks missing cells with "
+                    f"{nodata}, but one of its sources holds {nodata} as data."
+                ),
+                suggestion=(
+                    "Use a source grid whose nodata value does not appear as "
+                    "data in the other source."
+                ),
+            )
+    if nodata is None:
+        return joined
+    return joined.where(~missing, joined.dtype.type(nodata)).rio.write_nodata(nodata)
 
 
 def _evaluate_inline_compute(
@@ -473,7 +506,7 @@ def _evaluate_inline_compute(
             # Read nodata from the band as loaded — before astype (which need
             # not preserve the nodata metadata) and before any unit scaling
             # (which would shift a sentinel past `== nodata` recognition).
-            valid_mask &= ~_nodata_mask(raw)
+            valid_mask &= ~missing_cells(raw.values, raw.rio.nodata)
             da = raw.astype(float)
             if op_name in {"add", "subtract", "average", "max", "min"}:
                 source_unit = _band_metadata(inputs, operand).get("unit")

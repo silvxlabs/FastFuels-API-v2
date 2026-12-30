@@ -900,6 +900,7 @@ def _stored_dataset(arr: np.ndarray, nodata, tmp_path) -> xr.Dataset:
         pytest.param(np.float64, -9999, -9999, id="float64-sentinel"),
         pytest.param(np.int16, -9999, -9999, id="int16-sentinel"),
         pytest.param(np.uint8, 255, 255, id="uint8-sentinel"),
+        pytest.param(np.float32, -9999, np.nan, id="float32-nan-cell-sentinel-nodata"),
     ],
 )
 def test_actions_keep_missing_cells_of_a_stored_band(
@@ -914,6 +915,18 @@ def test_actions_keep_missing_cells_of_a_stored_band(
     values = ds["fuel_load.1hr"].values
     assert values.dtype == dtype
     np.testing.assert_array_equal(values.ravel(), [*expected, missing])
+
+
+def test_replace_keeps_nan_cell_of_an_unsaved_band_without_nodata():
+    """The result is the same before and after the band is saved."""
+    ds = xr.Dataset(
+        {"fuel_load.1hr": (("y", "x"), np.array([[2, 4], [6, np.nan]], np.float32))}
+    ).rio.write_crs(GRID_CRS)
+    assert ds["fuel_load.1hr"].rio.nodata is None
+
+    apply_modifications(ds, [_whole_grid_rule("replace", 7)], "d")
+
+    np.testing.assert_array_equal(ds["fuel_load.1hr"].values, [[7, 7], [7, np.nan]])
 
 
 def test_replace_changes_every_cell_of_a_stored_band_without_nodata(tmp_path):

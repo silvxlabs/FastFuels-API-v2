@@ -24,6 +24,7 @@ import rasterio.features
 import xarray as xr
 from shapely.geometry import GeometryCollection, mapping, shape
 
+from griddle.nodata import missing_cells
 from griddle.storage import load_zarr
 from lib.config import FEATURES_BUCKET, FEATURES_COLLECTION
 from lib.domain_utils import buffer_gdf
@@ -366,12 +367,8 @@ def _apply_action(ds: xr.Dataset, action: dict, mask: np.ndarray) -> None:
         band_idx = list(da.coords["band"].values).index(band_coord_val)
         target = arr[band_idx]
 
-    # Missing cells are not data; leave them untouched. NaN never equals
-    # itself, so NaN nodata needs isnan.
-    nodata = da.rio.nodata
-    if nodata is not None:
-        missing = np.isnan(target) if np.isnan(nodata) else target == nodata
-        mask = mask & ~missing
+    # Missing cells are not data; leave them untouched.
+    mask = mask & ~missing_cells(target, da.rio.nodata)
 
     # Compute on a float copy of the selected cells so integer bands accept
     # non-integer values; the result is rounded back to the band dtype.

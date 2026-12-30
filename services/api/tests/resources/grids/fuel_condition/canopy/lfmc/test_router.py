@@ -206,9 +206,8 @@ class TestCreate:
 
         source = stored(GRIDS_COLLECTION, response.json()["id"])["source"]
         assert source == {
-            "operation": "lfmc",
-            "input": "grid",
-            "entity": "canopy",
+            "name": "lfmc",
+            "product": "canopy",
             "source_canopy_grid_id": canopy["id"],
             "source_canopy_grid_checksum": canopy["checksum"],
             "date": "2026-08-28",
@@ -228,9 +227,8 @@ class TestCreate:
         response = post(canopy["id"], INVENTORY_COLUMN)
         assert response.status_code == 201, response.text
         assert stored(GRIDS_COLLECTION, response.json()["id"])["source"] == {
-            "operation": "lfmc",
-            "input": "grid",
-            "entity": "canopy",
+            "name": "lfmc",
+            "product": "canopy",
             "source_canopy_grid_id": canopy["id"],
             "source_canopy_grid_checksum": canopy["checksum"],
             "source_inventory_id": inventory["id"],
@@ -291,9 +289,8 @@ class TestCanopyGrid:
         lfmc_grid = canopy_factory(
             bands=[MOISTURE],
             source={
-                "operation": "lfmc",
-                "input": "grid",
-                "entity": "canopy",
+                "name": "lfmc",
+                "product": "canopy",
                 "source_canopy_grid_id": "test-canopy",
                 "lfmc": UNIFORM,
             },

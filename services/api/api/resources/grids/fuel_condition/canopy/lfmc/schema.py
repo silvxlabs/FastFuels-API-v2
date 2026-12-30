@@ -97,9 +97,8 @@ class CanopyLfmcSource(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    operation: Literal["lfmc"] = "lfmc"
-    input: Literal["grid"] = "grid"
-    entity: Literal["canopy"] = "canopy"
+    name: Literal["lfmc"] = "lfmc"
+    product: Literal["canopy"] = "canopy"
 
     source_canopy_grid_id: str
     source_canopy_grid_checksum: str | None = Field(

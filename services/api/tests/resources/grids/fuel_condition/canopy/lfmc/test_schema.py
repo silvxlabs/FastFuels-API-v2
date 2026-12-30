@@ -191,9 +191,8 @@ class TestSource:
             lfmc=request.lfmc,
         )
         assert source.model_dump(mode="json", exclude_none=True) == {
-            "operation": "lfmc",
-            "input": "grid",
-            "entity": "canopy",
+            "name": "lfmc",
+            "product": "canopy",
             "source_canopy_grid_id": "canopy",
             "source_canopy_grid_checksum": "abc",
             "date": "2026-08-28",

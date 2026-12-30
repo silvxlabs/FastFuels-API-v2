@@ -133,7 +133,7 @@ def _check_lfmc_canopy(
     canopy_id = request.canopy_bulk_density.grid_id
     moisture_id = request.canopy_moisture.grid_id
     source = grid_cache[moisture_id].get("source") or {}
-    if source.get("operation") != "lfmc":
+    if source.get("name") != "lfmc":
         return
 
     source_id = source["source_canopy_grid_id"]

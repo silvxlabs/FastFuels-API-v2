@@ -566,7 +566,8 @@ class TestCheckLfmcCanopy:
     @staticmethod
     def _lfmc_source(**overrides) -> dict:
         return {
-            "operation": "lfmc",
+            "name": "lfmc",
+            "product": "canopy",
             "source_canopy_grid_id": "canopy",
             "source_canopy_grid_checksum": "abc",
         } | overrides

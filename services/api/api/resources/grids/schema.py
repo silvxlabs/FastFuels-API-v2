@@ -318,7 +318,12 @@ class Grid(BaseModel):
     )
 
     # Source and lineage (validated by source-specific routers)
-    source: dict
+    source: dict = Field(
+        description=(
+            "How this grid was made. `name` says what made it, for example "
+            "`landfire` or `voxelize`. The other fields are the inputs and settings."
+        ),
+    )
     modifications: list[GridModification] = Field(default_factory=list)
 
     # Data specification - bands known at creation, georeference set by backend

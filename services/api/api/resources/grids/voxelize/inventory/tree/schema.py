@@ -555,9 +555,7 @@ class TreeInventoryVoxelizationSource(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    operation: Literal["voxelize"] = "voxelize"
-    input: Literal["inventory"] = "inventory"
-    entity: Literal["tree"] = "tree"
+    name: Literal["voxelize"] = "voxelize"
 
     source_inventory_id: str
     source_inventory_checksum: str | None = Field(

@@ -348,9 +348,7 @@ class DuetSource(DuetSourceBase):
 
     model_config = ConfigDict(extra="forbid")
 
-    operation: Literal["duet"] = "duet"
-    input: Literal["grid"] = "grid"
-    entity: Literal["tree"] = "tree"
+    name: Literal["duet"] = "duet"
 
     source_grid_id: str
     source_grid_checksum: str | None = Field(

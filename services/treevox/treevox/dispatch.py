@@ -1,7 +1,7 @@
 """Handler dispatch for treevox.
 
 Routes grid processing requests to the appropriate handler based on the source's
-(operation, input, entity) triple.
+name.
 """
 
 from __future__ import annotations
@@ -28,27 +28,20 @@ def dispatch_handler(
     domain_gdf,
     progress: Callable[[str, int | None], None],
 ) -> HandlerResult:
-    """Route on the source's (operation, input, entity) triple."""
-    source = grid["source"]
-    key = (source.get("operation"), source.get("input"), source.get("entity"))
-    match key:
-        case ("voxelize", "inventory", "tree"):
+    """Route on the source's name."""
+    name = grid["source"].get("name")
+    match name:
+        case "voxelize":
             return voxelize.voxelize_inventory(grid, domain_gdf, progress)
-        case ("duet", "grid", "tree"):
+        case "duet":
             return duet.duet_grid(grid, domain_gdf, progress)
-        case ("irradiance", "grid", "solar"):
+        case "irradiance":
             return leaflux.run_leaflux(grid, domain_gdf, progress)
-        case ("lfmc", "grid", "canopy"):
+        case "lfmc":
             return lfmc.compute_lfmc(grid, domain_gdf, progress)
         case _:
             raise ProcessingError(
                 code="UNKNOWN_SOURCE",
-                message=f"Unknown tree grid source: {key!r}",
-                suggestion=(
-                    "Supported sources today: "
-                    "(operation='voxelize', input='inventory', entity='tree'), "
-                    "(operation='duet', input='grid', entity='tree'), "
-                    "(operation='irradiance', input='grid', entity='solar'), and "
-                    "(operation='lfmc', input='grid', entity='canopy')."
-                ),
+                message=f"Unknown source: {name!r}",
+                suggestion="Supported sources: voxelize, duet, irradiance, lfmc.",
             )

@@ -118,9 +118,7 @@ def _run(method: dict, **source) -> tuple[lfmc.LfmcResult, xr.Dataset]:
         "id": "lfmc",
         "domain_id": "domain",
         "source": {
-            "operation": "lfmc",
-            "input": "grid",
-            "entity": "canopy",
+            "name": "lfmc",
             "source_canopy_grid_id": "canopy",
             "lfmc": method,
             **source,

@@ -618,9 +618,7 @@ class TestDuetGrid:
 
     def _grid(self, bands=None, calibration=None):
         source = {
-            "operation": "duet",
-            "input": "grid",
-            "entity": "tree",
+            "name": "duet",
             "source_grid_id": "src",
             "years_since_burn": 25,
             "wind_direction": 270.0,

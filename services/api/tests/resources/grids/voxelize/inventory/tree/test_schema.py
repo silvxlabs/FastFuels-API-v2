@@ -735,9 +735,7 @@ class TestTreeInventoryVoxelizationSource:
             biomass_source=AllometryBiomassSource(),
             seed=42,
         )
-        assert source.operation == "voxelize"
-        assert source.input == "inventory"
-        assert source.entity == "tree"
+        assert source.name == "voxelize"
 
     def test_source_inventory_checksum_defaults_to_none(self):
         source = TreeInventoryVoxelizationSource(
@@ -807,9 +805,7 @@ class TestTreeInventoryVoxelizationSource:
             seed=42,
         )
         data = source.model_dump(mode="json", exclude_none=True)
-        assert data["operation"] == "voxelize"
-        assert data["input"] == "inventory"
-        assert data["entity"] == "tree"
+        assert data["name"] == "voxelize"
         assert data["source_inventory_id"] == "inv123"
         assert data["resolution"] == {"horizontal": 2.0, "vertical": 1.0}
         assert data["bands"] == ["bulk_density.foliage.live", "fuel_moisture.live"]

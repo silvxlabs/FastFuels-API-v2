@@ -16,6 +16,8 @@ dependencies = [
     "gcsfs",
     "numexpr>=2.14.1",
     "httpx>=0.27",
+    # 1.78.1 was withdrawn: calls can stall under gunicorn on Cloud Run (grpc/grpc#41725).
+    "grpcio>=1.80.0",
 ]
 
 [project.optional-dependencies]

@@ -13,6 +13,7 @@ import math
 import numpy as np
 import xarray as xr
 
+from griddle.nodata import missing_cells
 from lib.errors import ProcessingError
 from lib.layerset_bands import split_legacy_layerset_key
 
@@ -77,23 +78,6 @@ def _has_legacy_layerset_band(ds: xr.Dataset, key: str) -> bool:
     return band_coord in ds[var].coords["band"].values.tolist()
 
 
-def _nodata_mask(arr: np.ndarray, nodata) -> np.ndarray:
-    """Return a boolean mask of nodata cells.
-
-    Args:
-        arr:    Numpy array of pixel values.
-        nodata: Nodata value from da.rio.nodata, or None.
-
-    Returns:
-        Boolean array, True where cells are nodata.
-    """
-    if nodata is None:
-        return np.zeros(arr.shape, dtype=bool)
-    if np.isnan(float(nodata)):
-        return np.isnan(arr.astype(np.float64))
-    return arr == nodata
-
-
 def _summarize_continuous(da: xr.DataArray, chunk_shape) -> dict:
     """Single-pass accumulation of continuous stats over all chunks."""
     nodata = da.rio.nodata
@@ -107,7 +91,7 @@ def _summarize_continuous(da: xr.DataArray, chunk_shape) -> dict:
 
     for chunk in _iter_chunks(da, chunk_shape):
         arr = np.asarray(chunk, dtype=np.float64)
-        mask = _nodata_mask(arr, nodata)
+        mask = missing_cells(arr, nodata)
         valid = arr[~mask]
 
         n_valid = valid.size
@@ -158,7 +142,7 @@ def _summarize_categorical(da: xr.DataArray, chunk_shape) -> dict:
 
     for chunk in _iter_chunks(da, chunk_shape):
         arr = np.asarray(chunk)
-        mask = _nodata_mask(arr, nodata)
+        mask = missing_cells(arr, nodata)
         valid = arr[~mask]
 
         count += valid.size

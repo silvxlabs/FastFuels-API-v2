@@ -9,8 +9,8 @@ import pytest
 import rioxarray  # noqa: F401
 import xarray as xr
 from affine import Affine
+from griddle.nodata import missing_cells
 from griddle.summarize import (
-    _nodata_mask,
     _summarize_categorical,
     _summarize_continuous,
     summarize_dataset,
@@ -56,25 +56,25 @@ class TestNodataMask:
 
     def test_none_nodata_returns_all_false(self):
         arr = np.array([[1.0, 2.0], [3.0, 4.0]])
-        mask = _nodata_mask(arr, None)
+        mask = missing_cells(arr, None)
         assert not mask.any()
 
     def test_nan_nodata_masks_nan_cells(self):
         arr = np.array([[1.0, np.nan], [3.0, 4.0]])
-        mask = _nodata_mask(arr, np.nan)
+        mask = missing_cells(arr, np.nan)
         assert mask[0, 1]
         assert not mask[0, 0]
 
     def test_integer_sentinel_masks_matching_cells(self):
         arr = np.array([[101, 32767], [103, 32767]], dtype=np.int16)
-        mask = _nodata_mask(arr, 32767)
+        mask = missing_cells(arr, 32767)
         assert mask[0, 1]
         assert mask[1, 1]
         assert not mask[0, 0]
 
     def test_float_sentinel_masks_matching_cells(self):
         arr = np.array([[1.0, -999999.0], [3.0, 4.0]])
-        mask = _nodata_mask(arr, -999999.0)
+        mask = missing_cells(arr, -999999.0)
         assert mask[0, 1]
         assert not mask[0, 0]
 
@@ -127,6 +127,17 @@ class TestSummarizeContinuous:
         assert result["count"] == 3
         assert result["nodata_count"] == 1
         assert result["min"] == 100.0
+
+    @pytest.mark.parametrize("nodata", [None, -9999.0])
+    def test_nan_cell_excluded_whatever_the_nodata(self, nodata):
+        data = np.array([[1.0, np.nan], [3.0, 5.0]], dtype=np.float32)
+        da = _make_da(data, nodata=nodata)
+        result = _summarize_continuous(da, chunk_shape=(512, 512))
+
+        assert result["count"] == 3
+        assert result["nodata_count"] == 1
+        assert (result["min"], result["max"], result["mean"]) == (1.0, 5.0, 3.0)
+        assert math.isclose(result["std"], math.sqrt(8 / 3))
 
     def test_all_nodata_returns_none_scalars(self):
         data = np.array([[np.nan, np.nan], [np.nan, np.nan]], dtype=np.float32)
@@ -186,6 +197,16 @@ class TestSummarizeCategorical:
     def test_zero_sentinel_excluded(self):
         data = np.array([[1, 0], [2, 0]], dtype=np.int64)
         da = _make_da(data, nodata=0)
+        result = _summarize_categorical(da, chunk_shape=(512, 512))
+
+        assert result["count"] == 2
+        assert result["nodata_count"] == 2
+        assert result["unique_count"] == 2
+
+    @pytest.mark.parametrize("nodata", [None, -9999.0])
+    def test_nan_cell_excluded_whatever_the_nodata(self, nodata):
+        data = np.array([[101, np.nan], [103, np.nan]], dtype=np.float32)
+        da = _make_da(data, nodata=nodata)
         result = _summarize_categorical(da, chunk_shape=(512, 512))
 
         assert result["count"] == 2

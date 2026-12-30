@@ -10,7 +10,11 @@ import pint
 import rioxarray  # noqa: F401
 import xarray as xr
 
-from griddle.modifications import _evaluate_spatial_condition, _resolve_band
+from griddle.modifications import (
+    _evaluate_spatial_condition,
+    _resolve_band,
+    check_band_range,
+)
 from griddle.nodata import missing_cells
 from griddle.storage import load_zarr
 from lib.config import GRIDS_COLLECTION
@@ -453,6 +457,10 @@ def _join(
     the same one, the output keeps it. When they differ, a float output uses
     NaN, and an integer output uses the first one declared.
     """
+    # A whole number takes the type of ``first``; a float makes the output float.
+    if isinstance(other, int) and np.issubdtype(first.dtype, np.integer):
+        check_band_range(other, first.dtype, output_key)
+
     first_nodata = first.rio.nodata
     # A number declares no nodata value; read it as a value of ``first``.
     other_nodata = other.rio.nodata if isinstance(other, xr.DataArray) else first_nodata

@@ -940,6 +940,62 @@ def test_replace_changes_every_cell_of_a_stored_band_without_nodata(tmp_path):
     assert (ds["fuel_load.1hr"].values == 7).all()
 
 
+@pytest.mark.parametrize(
+    ("dtype", "cell", "modifier", "value", "result"),
+    [
+        (np.uint8, 1, "replace", 300, "300"),
+        (np.uint8, 1, "replace", -9999, "-9999"),
+        (np.uint8, 200, "add", 100, "300"),
+        (np.uint8, 200, "multiply", 2, "400"),
+        (np.uint8, 200, "divide", 0, "inf"),
+        (np.int16, 1, "replace", 32768, "32768"),
+        (np.int16, 100, "multiply", 400, "40000"),
+    ],
+)
+def test_result_outside_the_band_range_raises(dtype, cell, modifier, value, result):
+    """A result an integer band cannot hold fails; it must not wrap."""
+    ds = xr.Dataset({"b": (("y", "x"), np.array([[cell, 7]], dtype=dtype))})
+    rule = {
+        "conditions": [{"band": "b", "operator": "eq", "value": cell}],
+        "actions": [{"band": "b", "modifier": modifier, "value": value}],
+    }
+
+    with pytest.raises(ProcessingError) as exc_info:
+        apply_modifications(ds, [rule], "d")
+
+    error = exc_info.value
+    limits = np.iinfo(dtype)
+    assert error.code == "BAND_VALUE_OUT_OF_RANGE"
+    assert error.message == (
+        f"Band 'b' holds whole numbers from {limits.min} to {limits.max}, "
+        f"so it cannot store {result}."
+    )
+    np.testing.assert_array_equal(ds["b"].values, [[cell, 7]])
+
+
+@pytest.mark.parametrize(
+    ("dtype", "cell", "modifier", "value", "expected"),
+    [
+        (np.uint8, 1, "replace", 255, 255),
+        (np.uint8, 1, "replace", 0, 0),
+        (np.uint8, 1, "replace", 255.4, 255),
+        (np.uint8, 20, "subtract", 50, 0),
+        (np.int16, 1, "replace", -32768, -32768),
+        (np.int16, 1, "replace", -9999, -9999),
+        (np.float32, 1, "replace", -9999, -9999),
+    ],
+)
+def test_result_inside_the_band_range_is_stored(dtype, cell, modifier, value, expected):
+    ds = xr.Dataset({"b": (("y", "x"), np.array([[cell, 7]], dtype=dtype))})
+    rule = {
+        "conditions": [{"band": "b", "operator": "eq", "value": cell}],
+        "actions": [{"band": "b", "modifier": modifier, "value": value}],
+    }
+    apply_modifications(ds, [rule], "d")
+    np.testing.assert_array_equal(ds["b"].values, [[expected, 7]])
+    assert ds["b"].dtype == dtype
+
+
 def test_empty_actions_skips_rule():
     ds = _flat_dataset(1.0)
     mods = [

@@ -790,11 +790,11 @@ class TestApplyModificationsInPlace:
     @pytest.mark.parametrize(
         "action",
         [
-            {"modifier": "replace", "value": 0},
-            {"modifier": "replace", "value": 1e39},
+            {"modifier": "replace", "value": 0.9},
+            {"modifier": "replace", "value": 1001},
             {"modifier": "multiply", "value": 0.9},
         ],
-        ids=["zero", "over_float32", "multiply"],
+        ids=["fraction", "too_high", "multiply"],
     )
     def test_invalid_live_fuel_moisture_returns_422_and_queues_nothing(
         self, client, domain_for_testing, source_inventory, firestore_client, action

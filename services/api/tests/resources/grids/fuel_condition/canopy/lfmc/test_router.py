@@ -357,13 +357,13 @@ class TestRequestBody:
     @pytest.mark.parametrize(
         "lfmc",
         [
-            {"method": "uniform", "value": 0},
-            {"method": "uniform", "value": 1e39},
+            {"method": "uniform", "value": 0.9},
+            {"method": "uniform", "value": 1001},
             {**SPECIES, "default": None},
             {**SPECIES, "values": SPECIES["values"] * 2},
             {"method": "inventory_column", "column": "dbh"},
         ],
-        ids=["zero", "over_float32", "null_default", "repeated_species", "column"],
+        ids=["fraction", "too_high", "null_default", "repeated_species", "column"],
     )
     def test_invalid_lfmc_returns_422(self, post, canopy, lfmc):
         assert post(canopy["id"], lfmc).status_code == 422

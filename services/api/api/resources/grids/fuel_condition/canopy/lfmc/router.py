@@ -138,8 +138,8 @@ async def create_canopy_lfmc_grid(
     - **source_canopy_grid_id**: (required) ID of a completed 3D canopy grid with
       a `bulk_density.foliage.live` band. It can be a voxelized tree inventory or
       an uploaded grid.
-    - **lfmc**: (required) How to set the values. All values are in % and must be
-      above 0. Set `method` to one of:
+    - **lfmc**: (required) How to set the values. All values are in %, from 10 to
+      1000. For example, 90 means 90 %. Set `method` to one of:
       - `uniform`: one `value` for all live foliage.
       - `species`: a list of `values`, one for each `fia_species_code`. A species
         that is not in the list gets `default`, which is 100 if you omit it. The

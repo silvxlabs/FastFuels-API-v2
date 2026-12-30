@@ -66,8 +66,9 @@ MAX_TREE_ID = 2_147_483_647
 # Species codes are stored as 64-bit integers.
 MAX_SPECIES_CODE = 2**63 - 1
 
-# Grids store moisture as 32-bit floats. A larger value becomes infinity.
-MAX_LIVE_FUEL_MOISTURE = 3.4028234663852886e38
+# In percent. The minimum rejects a fraction such as 0.9, meant as 90 %.
+MIN_LIVE_FUEL_MOISTURE = 10
+MAX_LIVE_FUEL_MOISTURE = 1000
 
 
 class InventoryModificationCondition(BaseModel):
@@ -254,7 +255,7 @@ class InventoryModificationAction(BaseModel):
         ...,
         description=(
             "The value to use with the modifier. Must be a number: a whole "
-            "number for `fia_species_code`, and a percent above 0 for "
+            "number for `fia_species_code`, and a percent from 10 to 1000 for "
             "`live_fuel_moisture`."
         ),
     )
@@ -304,18 +305,18 @@ class InventoryModificationAction(BaseModel):
 
     @model_validator(mode="after")
     def validate_live_fuel_moisture(self):
-        """live_fuel_moisture can only be set, to a value that is above 0 and
-        that a grid can store."""
+        """live_fuel_moisture can only be set, to a value in its range."""
         if self.attribute != InventoryAttribute.live_fuel_moisture:
             return self
         if self.modifier != Modifier.replace:
             raise ValueError(
                 f"live_fuel_moisture supports only 'replace', got '{self.modifier}'"
             )
-        if not 0 < self.value <= MAX_LIVE_FUEL_MOISTURE:
+        if not MIN_LIVE_FUEL_MOISTURE <= self.value <= MAX_LIVE_FUEL_MOISTURE:
             raise ValueError(
-                "live_fuel_moisture must be above 0 and at most "
-                f"{MAX_LIVE_FUEL_MOISTURE}"
+                f"live_fuel_moisture is a percent and must be from "
+                f"{MIN_LIVE_FUEL_MOISTURE} to {MAX_LIVE_FUEL_MOISTURE}, "
+                f"got {self.value}"
             )
         return self
 

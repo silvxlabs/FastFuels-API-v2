@@ -134,7 +134,7 @@ async def apply_modifications(
     - `{"modifier": "remove"}` — remove matching trees (must be sole action)
     - `{"attribute": "...", "modifier": "multiply|divide|add|subtract|replace", "value": ...}`
       (`fia_species_code` and `live_fuel_moisture` only support `replace`, and
-      `live_fuel_moisture` must be above 0)
+      `live_fuel_moisture` must be from 10 to 1000 %)
     - `unit` on actions converts the value before applying
 
     ## Missing columns

@@ -8,7 +8,6 @@ InventoryModificationAction, RemoveAction, and InventoryModification.
 import pytest
 from api.resources.inventories.modification_models import (
     ATTRIBUTE_UNITS,
-    MAX_LIVE_FUEL_MOISTURE,
     InventoryAttribute,
     InventoryExpressionCondition,
     InventoryFeatureSpatialCondition,
@@ -830,10 +829,10 @@ class TestSpeciesCodeActions:
 
 
 class TestLiveFuelMoisture:
-    """Edits set `live_fuel_moisture` to a value above 0, and nothing else (#870)."""
+    """Edits set `live_fuel_moisture` from 10 to 1000 %, and nothing else (#870)."""
 
     @pytest.mark.parametrize("request_name", REQUEST_BUILDERS)
-    @pytest.mark.parametrize("value", [90, 87.5, 250, MAX_LIVE_FUEL_MOISTURE])
+    @pytest.mark.parametrize("value", [10, 90, 87.5, 1000])
     def test_replace_accepted(self, request_name, value):
         action = {
             "attribute": "live_fuel_moisture",
@@ -852,12 +851,12 @@ class TestLiveFuelMoisture:
 
     @pytest.mark.parametrize(
         "value",
-        [0, -5, 1e39, 10**400, float("inf"), float("nan")],
-        ids=["zero", "negative", "over_float32", "huge_integer", "infinity", "nan"],
+        [0.9, 9.99, 1000.1, 2**63, float("inf"), float("nan")],
+        ids=["fraction", "too_low", "too_high", "huge_integer", "infinity", "nan"],
     )
     def test_value_out_of_range_rejected(self, value):
-        """Grids store moisture as 32-bit floats, where 1e39 is infinity."""
-        with pytest.raises(ValidationError, match="live_fuel_moisture must be above 0"):
+        """0.9 is most likely meant as 90 %."""
+        with pytest.raises(ValidationError, match="must be from 10 to 1000"):
             InventoryModificationAction(
                 attribute="live_fuel_moisture", modifier="replace", value=value
             )

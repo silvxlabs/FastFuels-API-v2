@@ -13,7 +13,6 @@ from api.resources.grids.fuel_condition.canopy.lfmc.schema import (
     CreateCanopyLfmcRequest,
 )
 from api.resources.input_requirements import requirements_for
-from api.resources.inventories.modification_models import MAX_LIVE_FUEL_MOISTURE
 from pydantic import ValidationError
 
 UNIFORM = {"method": "uniform", "value": 90}
@@ -28,8 +27,8 @@ INVENTORY_COLUMN = {"method": "inventory_column", "column": "live_fuel_moisture"
 
 BAD_VALUES = pytest.mark.parametrize(
     "value",
-    [0, -5, 1e39, float("inf"), float("nan"), None, "wet"],
-    ids=["zero", "negative", "over_float32", "infinity", "nan", "null", "text"],
+    [0.9, 9.99, 1000.1, float("inf"), float("nan"), None, "wet"],
+    ids=["fraction", "too_low", "too_high", "infinity", "nan", "null", "text"],
 )
 
 
@@ -38,7 +37,7 @@ def _request(lfmc, **fields) -> CreateCanopyLfmcRequest:
 
 
 class TestMethods:
-    @pytest.mark.parametrize("value", [0.5, 90, 250, MAX_LIVE_FUEL_MOISTURE])
+    @pytest.mark.parametrize("value", [10, 90, 87.5, 1000])
     def test_uniform(self, value):
         lfmc = _request({"method": "uniform", "value": value}).lfmc
         assert lfmc.model_dump() == {"method": "uniform", "value": value}

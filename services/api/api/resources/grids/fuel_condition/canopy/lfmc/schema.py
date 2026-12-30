@@ -17,10 +17,11 @@ from api.resources.input_requirements import grid, input_requirements
 from api.resources.inventories.modification_models import (
     MAX_LIVE_FUEL_MOISTURE,
     MAX_SPECIES_CODE,
+    MIN_LIVE_FUEL_MOISTURE,
 )
 
 LfmcValue = Annotated[
-    float, Field(gt=0, le=MAX_LIVE_FUEL_MOISTURE, allow_inf_nan=False)
+    float, Field(ge=MIN_LIVE_FUEL_MOISTURE, le=MAX_LIVE_FUEL_MOISTURE)
 ]
 
 
@@ -30,7 +31,9 @@ class UniformLfmc(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     method: Literal["uniform"]
-    value: LfmcValue = Field(description="Live fuel moisture content (%), above 0.")
+    value: LfmcValue = Field(
+        description="Live fuel moisture content (%), from 10 to 1000."
+    )
 
 
 class SpeciesLfmcValue(BaseModel):
@@ -41,7 +44,9 @@ class SpeciesLfmcValue(BaseModel):
     fia_species_code: int = Field(
         ge=1, le=MAX_SPECIES_CODE, description="FIA species code (SPCD)."
     )
-    value: LfmcValue = Field(description="Live fuel moisture content (%), above 0.")
+    value: LfmcValue = Field(
+        description="Live fuel moisture content (%), from 10 to 1000."
+    )
 
 
 class SpeciesLfmc(BaseModel):
@@ -57,8 +62,8 @@ class SpeciesLfmc(BaseModel):
     default: LfmcValue = Field(
         default=100.0,
         description=(
-            "Live fuel moisture content (%), above 0, of the species that are not "
-            "in `values`."
+            "Live fuel moisture content (%), from 10 to 1000, of the species that "
+            "are not in `values`."
         ),
     )
 

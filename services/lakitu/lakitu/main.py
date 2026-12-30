@@ -281,18 +281,17 @@ def run_point_cloud_job(point_cloud_id: str, point_cloud: dict, ids: dict) -> No
     except ProcessingError as e:
         # Expected, handled terminal outcome — log at WARNING, not ERROR.
         logger.warning(f"Processing failed: {e.code} - {e.message}", extra=ids)
-        delete_cloud(point_cloud_id)
         try:
             update_status(point_cloud_id, "failed", error=e.to_dict())
         except CancelledException:
             pass
+        delete_cloud(point_cloud_id)
 
     except FileNotFoundError as e:
         # A referenced input was deleted while this job was queued or running —
         # a benign race, not a system fault. Record a terminal failure and
         # return 200: the object will never reappear, so a retry is wasted.
         logger.warning(f"Input not found (deleted during processing?): {e}", extra=ids)
-        delete_cloud(point_cloud_id)
         try:
             update_status(
                 point_cloud_id,
@@ -304,6 +303,7 @@ def run_point_cloud_job(point_cloud_id: str, point_cloud: dict, ids: dict) -> No
             )
         except CancelledException:
             pass
+        delete_cloud(point_cloud_id)
 
     except Exception as e:
         logger.exception(f"Unexpected error: {e}", extra=ids)
@@ -311,7 +311,6 @@ def run_point_cloud_job(point_cloud_id: str, point_cloud: dict, ids: dict) -> No
         # exists only while attempts remain, and without one the resource
         # would stay "running" forever (#664). If this write itself fails,
         # the exception escapes as a 500 and the retry marks it failed.
-        delete_cloud(point_cloud_id)
         try:
             update_status(
                 point_cloud_id,
@@ -323,6 +322,7 @@ def run_point_cloud_job(point_cloud_id: str, point_cloud: dict, ids: dict) -> No
             )
         except CancelledException:
             pass
+        delete_cloud(point_cloud_id)
 
 
 if __name__ == "__main__":

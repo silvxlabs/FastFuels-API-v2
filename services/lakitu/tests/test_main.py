@@ -278,3 +278,34 @@ class TestFailurePaths:
         assert mock_status.call_args[0] == ("pc-1", "failed")
         assert mock_status.call_args[1]["error"]["code"] == "UNEXPECTED_FAILURE"
         mock_delete.assert_called_once_with("pc-1")
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ProcessingError(code="COVERAGE_ERROR", message="no coverage"),
+            FileNotFoundError("gone"),
+            RuntimeError("boom"),
+        ],
+    )
+    @patch("lakitu.main.delete_cloud", side_effect=OSError("storage down"))
+    @patch("lakitu.main.dispatch_handler")
+    @patch("lakitu.main._load_domain")
+    @patch("lakitu.main.update_status")
+    @patch("lakitu.main.load_point_cloud")
+    def test_failure_is_recorded_before_cleanup(
+        self,
+        mock_load,
+        mock_status,
+        _mock_domain,
+        mock_dispatch,
+        _mock_delete,
+        error,
+        point_cloud,
+    ):
+        """A cleanup that raises must not leave the point cloud "running"."""
+        mock_load.return_value = point_cloud
+        mock_dispatch.side_effect = error
+
+        with pytest.raises(OSError):
+            process_point_cloud_request(MockRequest({"id": "pc-1"}))
+        assert mock_status.call_args[0][:2] == ("pc-1", "failed")

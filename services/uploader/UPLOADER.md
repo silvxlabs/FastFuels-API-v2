@@ -23,6 +23,24 @@ All files in the uploads bucket must follow this path structure:
 
 Objects that don't match this structure are silently ignored.
 
+## Retries
+
+Eventarc sends an event again when `process_upload` raises, for up to 24 hours. It
+gives no retry count, so `main.py` uses the resource document instead: a run
+claims the resource by setting `claimed_on`, and another run can take over only
+after `CLAIM_LEASE` (11 minutes).
+
+| What happens | Result |
+|---|---|
+| `ProcessingError` or a missing input | Marked `failed`; no retry |
+| Unexpected error, first attempt | Raised; Eventarc retries |
+| Unexpected error, later attempt | Marked `failed` with `UNEXPECTED_FAILURE`; no retry |
+| Run killed (out of memory) | Stays `running`; a retry takes over after the lease |
+| Resource deleted, or already `completed` or `failed` | Skipped |
+
+A file that kills every run is never marked `failed`: the resource stays
+`running` after Eventarc stops retrying.
+
 ## Supported Resource Types
 
 | Type | Handler | Status |

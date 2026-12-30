@@ -57,6 +57,7 @@ class SpeciesLfmc(BaseModel):
     method: Literal["species"]
     values: list[SpeciesLfmcValue] = Field(
         min_length=1,
+        max_length=5000,
         description="The value of each species. List each species once.",
     )
     default: LfmcValue = Field(

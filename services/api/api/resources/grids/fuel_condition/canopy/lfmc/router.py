@@ -141,9 +141,9 @@ async def create_canopy_lfmc_grid(
     - **lfmc**: (required) How to set the values. All values are in %, from 10 to
       1000. For example, 90 means 90 %. Set `method` to one of:
       - `uniform`: one `value` for all live foliage.
-      - `species`: a list of `values`, one for each `fia_species_code`. A species
-        that is not in the list gets `default`, which is 100 if you omit it. The
-        canopy grid needs a `spcd` band.
+      - `species`: a list of `values`, one for each `fia_species_code`, at most
+        5000. A species that is not in the list gets `default`, which is 100 if
+        you omit it. The canopy grid needs a `spcd` band.
       - `inventory_column`: one value for each tree, from the
         `live_fuel_moisture` column of the inventory that the canopy grid was
         made from. A tree with no value gets 100, and so does a tree that is no

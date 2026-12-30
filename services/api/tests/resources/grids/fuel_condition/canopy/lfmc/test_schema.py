@@ -116,6 +116,12 @@ class TestSpeciesList:
         with pytest.raises(ValidationError, match="at least 1 item"):
             _request({"method": "species", "values": []})
 
+    def test_list_is_limited_to_5000_species(self):
+        values = [{"fia_species_code": i, "value": 95} for i in range(1, 5002)]
+        assert _request({"method": "species", "values": values[:5000]})
+        with pytest.raises(ValidationError, match="at most 5000 items"):
+            _request({"method": "species", "values": values})
+
     def test_repeated_species_rejected(self):
         values = [
             {"fia_species_code": 122, "value": 95},

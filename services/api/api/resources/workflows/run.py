@@ -199,12 +199,15 @@ def _run_changes(nodes: list[dict], gone: set[str]) -> dict[str, dict]:
     again = gone | nodes_after(lost, nodes)
     changes = {}
     for node in nodes:
+        # Run never removes a mark. It cannot tell a call in progress from a
+        # call that was cut off, and a removed mark lets the node start twice.
+        if _call_in_progress(node):
+            continue
         # A job in progress and a finished result stay. So does a node that
-        # Run already accepted and that has no mark.
-        stays = (
-            node.get("job_resource_id")
-            or node["status"] == WorkflowNodeStatus.completed
-            or _not_started(node)
+        # Run already accepted.
+        stays = node.get("job_resource_id") or node["status"] in (
+            WorkflowNodeStatus.completed,
+            WorkflowNodeStatus.pending,
         )
         if node["id"] in again or not stays:
             changes[node["id"]] = {

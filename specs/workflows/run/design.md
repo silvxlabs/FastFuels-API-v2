@@ -92,13 +92,13 @@ These cases stop the workflow until Run is pressed:
 |---|---|
 | A signal fails for more than 1 hour, because of "too many jobs" or because the API has an error | The queue stops sending it. The ready nodes stay `pending` and do not start. |
 | A worker cannot add the signal in any of its 4 calls | The result is finished, but its node is not updated, and the nodes after it stay `pending` and do not start. |
-| The API stops after it marks a node as started and before it saves the ID of the result | The node stays `pending` and does not start. There is no repair code. The next Run removes the mark, and the node starts. If the first call made a result, no node points to it, and the user deletes it by hand. |
 
-Run does not repair this case:
+Run does not repair these cases:
 
 | Case | What happens |
 |---|---|
 | A worker dies on its fourth call (#688) | The result and its node stay `running`. The user must delete the result and press Run. |
+| The API stops after it marks a node as started and before it saves the ID of the result | The node keeps its mark, stays `pending` and does not start. Run never removes a mark: it cannot tell this case from a call in progress, and a removed mark lets a second press of Run start the node twice. The user must change the node, which sets it back to `waiting`, and press Run. If the first call made a result, no node points to it, and the user deletes it by hand. |
 
 ## Changes outside the API code
 

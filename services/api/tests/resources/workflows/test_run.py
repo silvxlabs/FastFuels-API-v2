@@ -314,10 +314,11 @@ class TestGoneResults:
 
 
 class TestNodesInProgress:
-    def test_cut_off_call_loses_the_mark_and_a_job_stays(self, env):
+    def test_run_removes_no_mark_and_a_job_stays(self, env):
         workflow_id = env.create(env.grid_node("cut off"), env.grid_node("job"))
         run(env, workflow_id)
-        # What the API leaves if it stops between the mark and the answer.
+        # What a call in progress looks like. A call that was cut off looks
+        # the same, so Run changes neither.
         ref = env.db.collection(WORKFLOWS_COLLECTION).document(workflow_id)
         nodes = env.nodes(workflow_id)
         cut_off = ref.collection("nodes").document(nodes["cut off"]["id"])
@@ -331,15 +332,13 @@ class TestNodesInProgress:
 
         assert run(env, workflow_id).status_code == 200
 
-        after = env.nodes(workflow_id)
-        assert after["job"] == before["job"]
-        assert after["cut off"]["status"] == "pending"
-        assert_not_started(after["cut off"])
+        assert env.nodes(workflow_id) == before
 
+        # The node with the mark does not start a second time.
         assert env.advance(workflow_id).status_code == 204
 
-        assert env.nodes(workflow_id)["cut off"]["job_resource_id"] is not None
-        assert len(env.results(workflow_id)) == 2
+        assert env.nodes(workflow_id)["cut off"] == before["cut off"]
+        assert len(env.results(workflow_id)) == 1
 
     @pytest.mark.parametrize("status", ["pending", "running"])
     def test_run_is_accepted_during_a_hand_edit(self, env, status):

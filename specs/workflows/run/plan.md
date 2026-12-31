@@ -22,20 +22,20 @@ The spec says what the server does. These five points say how the code does it. 
 
 ### Task 0: queue and environment values (FastFuels-IaC)
 
-One new queue for signals: retry for 1 hour, waits from 60 s to 5 minutes. The queue module gets `max_retry_duration`. Two new values on the API and on the six workers: `WORKFLOWS_QUEUE` and `API_URL`.
+FastFuels-IaC#44. One new queue for signals, `workflows-v2-queue`: 15 tries, with waits from 60 s to 5 minutes, which is about 1 hour. Two new values on every v2 service: `WORKFLOWS_QUEUE` and `API_URL`.
 
 - [ ] The queue exists with these values.
 - [ ] The seven services have the two values.
 
-Check: `gcloud tasks queues describe` shows the retry values. Needs the maintainer, who applies Terraform.
+Check: `gcloud tasks queues describe` shows the retry values. The maintainer merges the PR, and the merge applies it.
 
 ### Task 1: a create call as the owner, inside the API
 
 This is the part with the most risk, so it is first. Add the two context values of choices 1 and 2, and one function that makes a call inside the process as a given owner. List `httpx` in the run-time dependencies. It is already installed, because `firebase-admin` needs it, so no new package enters the image.
 
-- [ ] A test makes one grid with no key. The grid has the right `owner_id` and the `workflow_id`.
-- [ ] The call counts toward the quotas of the owner, and answers 429 when the owner is over a job limit.
-- [ ] A request from outside with no key still gets 401.
+- [x] A test makes one grid with no key. The grid has the right `owner_id` and the `workflow_id`.
+- [x] The call counts toward the quotas of the owner, and answers 429 when the owner is over a job limit.
+- [x] A request from outside with no key still gets 401.
 
 Check: `uv run pytest tests/resources/workflows/test_calls.py -v`
 Files: `api/auth.py`, `api/db/documents.py`, `api/resources/workflows/calls.py` (new), `pyproject.toml`, tests. Size: M.
@@ -44,11 +44,13 @@ Files: `api/auth.py`, `api/db/documents.py`, `api/resources/workflows/calls.py` 
 
 `signal_workflow(result)` in `services/lib/lib/jobs.py`, next to `retry_action`. If the result has no `workflow_id`, it does nothing. If it has one, it adds one task to the queue. The task calls `POST {API_URL}/v2/workflows/{workflow_id}/advance`. Two new names in `lib/config.py`. No worker calls it yet.
 
-- [ ] No workflow ID: no task. A workflow ID: one task with the right address.
-- [ ] An error from Cloud Tasks leaves the function as an error.
+- [x] No workflow ID: no task. A workflow ID: one task with the right address.
+- [x] An error from Cloud Tasks leaves the function as an error.
 
 Check: `cd services/lib && uv run pytest tests/test_jobs.py -v`
-Files: `lib/jobs.py`, `lib/config.py`, `.env.example`, tests. Size: S.
+The six worker images do not have `google-cloud-tasks` today: each worker lists it only for tests. So `lib` gets an extra named `tasks`, and each worker adds it to its `lib[...]` line.
+
+Files: `lib/jobs.py`, `lib/config.py`, `.env.example`, tests, and `pyproject.toml` with `uv.lock` of `lib` and of the six workers. Size: M.
 
 ### Task 3: the start code and the `advance` path
 

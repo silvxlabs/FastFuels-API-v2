@@ -30,6 +30,7 @@ tests/
     └── workflows/
         ├── conftest.py             # workflow_env and chain fixtures + node/edge helpers
         ├── data.py                 # The default QUIC-Fire workflow and its DUET switch
+        ├── test_calls.py           # Calls that the API makes to itself (no server needed)
         ├── test_router.py          # Workflow endpoint tests
         ├── test_nodes_router.py    # Node endpoint tests
         ├── test_schema.py          # Pydantic model unit tests

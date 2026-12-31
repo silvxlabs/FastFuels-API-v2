@@ -185,6 +185,7 @@ dependencies = [
     { name = "google-cloud-tasks" },
     { name = "grpcio" },
     { name = "gunicorn" },
+    { name = "httpx" },
     { name = "lib", extra = ["entwine", "inventory", "pointcloud", "threedep"] },
     { name = "orjson" },
     { name = "pandas" },
@@ -226,6 +227,7 @@ requires-dist = [
     { name = "google-cloud-tasks", specifier = ">=2.21.0" },
     { name = "grpcio", specifier = ">=1.80.0" },
     { name = "gunicorn", specifier = ">=25.0.1" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "lib", extras = ["threedep", "entwine", "pointcloud", "inventory"], editable = "../lib" },
     { name = "orjson", specifier = ">=3.13.0" },
     { name = "pandas", specifier = ">=3.0.0" },
@@ -1327,6 +1329,7 @@ requires-dist = [
     { name = "google-cloud-firestore", marker = "extra == 'firestore'", specifier = ">=2.23.0" },
     { name = "google-cloud-storage", marker = "extra == 'gcs'", specifier = ">=3.9.0" },
     { name = "google-cloud-storage", marker = "extra == 'pointcloud'", specifier = ">=3.9.0" },
+    { name = "google-cloud-tasks", marker = "extra == 'tasks'", specifier = ">=2.16.0" },
     { name = "laspy", extras = ["lazrs"], marker = "extra == 'pointcloud'", specifier = ">=2.7.0" },
     { name = "numpy", marker = "extra == 'inventory'", specifier = ">=2.0.0" },
     { name = "numpy", marker = "extra == 'pointcloud'", specifier = ">=2.0.0" },
@@ -1351,10 +1354,13 @@ requires-dist = [
     { name = "xarray", marker = "extra == 'zarr'", specifier = ">=2025.1.0" },
     { name = "zarr", marker = "extra == 'zarr'", specifier = ">=3.1.5" },
 ]
-provides-extras = ["firestore", "gcs", "zarr", "raster", "threedep", "inventory", "entwine", "pointcloud", "landfire"]
+provides-extras = ["firestore", "gcs", "zarr", "raster", "threedep", "inventory", "entwine", "pointcloud", "landfire", "tasks"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8.0.0" }]
+dev = [
+    { name = "google-cloud-tasks", specifier = ">=2.16.0" },
+    { name = "pytest", specifier = ">=8.0.0" },
+]
 
 [[package]]
 name = "locket"

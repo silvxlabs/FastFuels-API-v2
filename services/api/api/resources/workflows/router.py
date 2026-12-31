@@ -1,8 +1,8 @@
 """
 api/v2/resources/workflows/router.py
 
-Router for the Workflow resource. These endpoints only save: nothing here starts
-a job.
+Router for the Workflow resource. The workflow and node endpoints only save. The
+signal path starts the nodes that are ready.
 """
 
 import asyncio
@@ -26,6 +26,7 @@ from api.resources.workflows.examples import (
     CREATE_WORKFLOW_OPENAPI_EXAMPLES,
     UPDATE_WORKFLOW_OPENAPI_EXAMPLES,
 )
+from api.resources.workflows.run import advance
 from api.resources.workflows.schema import (
     MAX_NODES,
     CreateWorkflowNodeRequest,
@@ -66,6 +67,8 @@ from lib.config import WORKFLOWS_COLLECTION
 
 router = APIRouter()
 wildcard_router = APIRouter()
+# The signal path. The app includes this router with no key check.
+signal_router = APIRouter()
 
 
 def _new_node(node: dict, now: datetime) -> dict:
@@ -731,3 +734,25 @@ async def delete_workflow_node(
         delete_node(ref, node_id, transaction)
 
     await edit_nodes(ref, remove)
+
+
+@signal_router.post(
+    "/{workflow_id}/advance",
+    status_code=status.HTTP_204_NO_CONTENT,
+    include_in_schema=False,
+)
+async def advance_workflow(request: Request, workflow_id: str):
+    """Start the nodes of a workflow that are ready.
+
+    A worker adds this call to the signal queue when a job of the workflow ends.
+    A worker has no key, so the path checks none. An unknown ID does nothing.
+    A 429 makes the queue send the signal again.
+    """
+    if await advance(request.app, workflow_id):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                "The owner of the workflow has too many jobs in progress. Send "
+                "the signal again."
+            ),
+        )

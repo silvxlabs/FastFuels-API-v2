@@ -182,6 +182,33 @@ async def edit_nodes[T](
     return await _run_transaction(_edit)
 
 
+async def update_node_if(
+    ref: AsyncDocumentReference,
+    node_id: str,
+    condition: Callable[[dict], bool],
+    changes: dict,
+) -> bool:
+    """Change a node if it still exists and ``condition`` holds for it.
+
+    The read and the write are one transaction. If two callers test the same
+    condition, and the change ends that condition, only one of them makes the
+    change. The transaction does not lock the workflow. Returns whether the
+    change was made.
+
+    ``condition`` gets the saved document, in which the body is still text.
+    """
+    document = ref.collection(NODES_COLLECTION).document(node_id)
+
+    async def _update(transaction: AsyncTransaction) -> bool:
+        snapshot = await document.get(transaction=transaction)
+        if not snapshot.exists or not condition(snapshot.to_dict()):
+            return False
+        transaction.update(document, _encode_node(changes))
+        return True
+
+    return await _run_transaction(_update)
+
+
 async def delete_workflow_documents(ref: AsyncDocumentReference) -> None:
     """Delete a workflow and its nodes, and keep the results of the nodes."""
 

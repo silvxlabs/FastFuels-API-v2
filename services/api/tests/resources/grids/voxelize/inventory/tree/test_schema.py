@@ -550,6 +550,23 @@ class TestCreateTreeInventoryRequest:
         )
         assert req.moisture_model is None
 
+    def test_only_live_moisture_is_deprecated(self):
+        """Replaced by the live fuel moisture endpoint (#870)."""
+        properties = MoistureModel.model_json_schema()["properties"]
+        assert properties["live"]["deprecated"] is True
+        assert "deprecated" not in properties["dead"]
+
+    def test_deprecated_live_moisture_still_works(self, recwarn):
+        req = CreateTreeInventoryRequest(
+            **self._minimal(
+                bands=["bulk_density.foliage.live", "fuel_moisture.live"],
+                moisture_model={"live": {"value": 80}},
+            )
+        )
+        assert req.moisture_model.live.method == "uniform"
+        assert req.moisture_model.live.value == 80
+        assert not recwarn.list
+
     def test_moisture_model_invalid_method_rejected(self):
         with pytest.raises(ValidationError):
             CreateTreeInventoryRequest(
@@ -735,9 +752,7 @@ class TestTreeInventoryVoxelizationSource:
             biomass_source=AllometryBiomassSource(),
             seed=42,
         )
-        assert source.operation == "voxelize"
-        assert source.input == "inventory"
-        assert source.entity == "tree"
+        assert source.name == "voxelize"
 
     def test_source_inventory_checksum_defaults_to_none(self):
         source = TreeInventoryVoxelizationSource(
@@ -807,9 +822,7 @@ class TestTreeInventoryVoxelizationSource:
             seed=42,
         )
         data = source.model_dump(mode="json", exclude_none=True)
-        assert data["operation"] == "voxelize"
-        assert data["input"] == "inventory"
-        assert data["entity"] == "tree"
+        assert data["name"] == "voxelize"
         assert data["source_inventory_id"] == "inv123"
         assert data["resolution"] == {"horizontal": 2.0, "vertical": 1.0}
         assert data["bands"] == ["bulk_density.foliage.live", "fuel_moisture.live"]

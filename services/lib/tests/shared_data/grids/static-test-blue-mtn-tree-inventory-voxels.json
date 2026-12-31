@@ -101,8 +101,6 @@
       "type": "allometry"
     },
     "crown_profile_model": "purves",
-    "entity": "tree",
-    "input": "inventory",
     "max_crown_radius_source": {
       "type": "allometry"
     },
@@ -112,7 +110,7 @@
         "value": 100.0
       }
     },
-    "operation": "voxelize",
+    "name": "voxelize",
     "resolution": {
       "horizontal": 2.0,
       "vertical": 1.0

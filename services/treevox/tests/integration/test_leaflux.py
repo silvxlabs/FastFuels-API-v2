@@ -189,9 +189,7 @@ def test_handler_matches_unchunked_leaflux(treevox_runner, monkeypatch):
         grid = {
             "id": leaflux_id,
             "source": {
-                "operation": "irradiance",
-                "input": "grid",
-                "entity": "solar",
+                "name": "irradiance",
                 "source_lad_grid_id": lad_grid_id,
                 "source_terrain_grid_id": dem_id,
                 "date_time": DATE_TIME,
@@ -221,9 +219,7 @@ def test_handler_matches_unchunked_leaflux(treevox_runner, monkeypatch):
         surface_grid = {
             "id": surface_id,
             "source": {
-                "operation": "irradiance",
-                "input": "grid",
-                "entity": "solar",
+                "name": "irradiance",
                 "source_lad_grid_id": lad_grid_id,
                 "source_terrain_grid_id": dem_id,
                 "date_time": DATE_TIME,

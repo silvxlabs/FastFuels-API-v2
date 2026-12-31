@@ -78,9 +78,7 @@ class IrradianceLeafluxSource(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    operation: Literal["irradiance"] = "irradiance"
-    input: Literal["grid"] = "grid"
-    entity: Literal["solar"] = "solar"
+    name: Literal["irradiance"] = "irradiance"
 
     source_lad_grid_id: str
     source_lad_grid_checksum: str | None = Field(

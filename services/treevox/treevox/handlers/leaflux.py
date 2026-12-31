@@ -1,8 +1,7 @@
 """
 services/treevox/treevox/handlers/leaflux.py
 
-LeafLux irradiance handler. Routed to by dispatch on
-(operation="irradiance", input="grid", entity="solar").
+LeafLux irradiance handler. Routed to by dispatch on the source name `irradiance`.
 
 The domain is split into a grid of core tiles. Each tile is read with an up-sun
 halo so shadows fall correctly into its core; leaflux runs on that padded window,

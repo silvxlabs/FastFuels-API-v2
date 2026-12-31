@@ -1,8 +1,8 @@
 """Unit tests for treevox.dispatch — source routing only.
 
 The voxelization job itself (and its stages) is covered by
-tests/handlers/test_voxelize.py; here we only assert that the
-(operation, input, entity) triple routes to the right handler.
+tests/handlers/test_voxelize.py; here we only assert that each source
+routes to the right handler.
 """
 
 from __future__ import annotations
@@ -15,70 +15,24 @@ from treevox.errors import ProcessingError
 
 
 class TestDispatchHandler:
-    @patch("treevox.handlers.voxelize.voxelize_inventory")
-    def test_inventory_routes_to_voxelize(self, mock_voxelize):
-        mock_voxelize.return_value = "result"
-        grid = {
-            "source": {
-                "operation": "voxelize",
-                "input": "inventory",
-                "entity": "tree",
-            }
-        }
-        result = dispatch_handler(grid, MagicMock(), lambda *a, **k: None)
+    @pytest.mark.parametrize(
+        ("name", "handler"),
+        [
+            ("voxelize", "treevox.handlers.voxelize.voxelize_inventory"),
+            ("duet", "treevox.handlers.duet.duet_grid"),
+            ("irradiance", "treevox.handlers.leaflux.run_leaflux"),
+            ("lfmc", "treevox.handlers.lfmc.compute_lfmc"),
+        ],
+    )
+    def test_source_name_routes_to_its_handler(self, name, handler):
+        grid = {"source": {"name": name}}
+        with patch(handler, return_value="result") as mock_handler:
+            result = dispatch_handler(grid, MagicMock(), lambda *a, **k: None)
         assert result == "result"
-        mock_voxelize.assert_called_once()
+        mock_handler.assert_called_once()
 
-    @patch("treevox.handlers.duet.duet_grid")
-    def test_duet_grid_routes_to_duet(self, mock_duet):
-        mock_duet.return_value = "result"
-        grid = {
-            "source": {
-                "operation": "duet",
-                "input": "grid",
-                "entity": "tree",
-            }
-        }
-        result = dispatch_handler(grid, MagicMock(), lambda *a, **k: None)
-        assert result == "result"
-        mock_duet.assert_called_once()
-
-    @patch("treevox.handlers.lfmc.compute_lfmc")
-    def test_lfmc_routes_to_lfmc(self, mock_lfmc):
-        mock_lfmc.return_value = "result"
-        grid = {
-            "source": {
-                "operation": "lfmc",
-                "input": "grid",
-                "entity": "canopy",
-            }
-        }
-        result = dispatch_handler(grid, MagicMock(), lambda *a, **k: None)
-        assert result == "result"
-        mock_lfmc.assert_called_once()
-
-    def test_unknown_source_raises_processing_error(self):
-        grid = {
-            "source": {
-                "operation": "voxelize",
-                "input": "inventory",
-                "entity": "lidar",
-            }
-        }
+    @pytest.mark.parametrize("source", [{"name": "lidar"}, {"operation": "voxelize"}])
+    def test_unknown_source_raises_processing_error(self, source):
         with pytest.raises(ProcessingError) as exc:
-            dispatch_handler(grid, MagicMock(), lambda *a, **k: None)
-        assert exc.value.code == "UNKNOWN_SOURCE"
-
-    def test_duet_from_an_inventory_is_not_a_route(self):
-        # DUET consumes a grid, not an inventory — the input leg of the triple
-        # is what distinguishes it from voxelize.
-        grid = {
-            "source": {
-                "operation": "duet",
-                "input": "inventory",
-                "entity": "tree",
-            }
-        }
-        with pytest.raises(ProcessingError) as exc:
-            dispatch_handler(grid, MagicMock(), lambda *a, **k: None)
+            dispatch_handler({"source": source}, MagicMock(), lambda *a, **k: None)
         assert exc.value.code == "UNKNOWN_SOURCE"

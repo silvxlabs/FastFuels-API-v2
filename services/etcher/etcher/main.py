@@ -21,6 +21,7 @@ from etcher.storage import delete_features, feature_size
 from lib.config import DOMAINS_COLLECTION, FEATURES_COLLECTION
 from lib.domain_utils import EmptyDomainError, InvalidGeometryError, parse_domain_gdf
 from lib.firestore import DocumentNotFoundError, get_document, update_document
+from lib.jobs import retry_action
 
 
 class StructuredLogHandler(logging.Handler):
@@ -163,27 +164,6 @@ def process_feature_request(request: Request):
         logger.error("No id in request body")
         return "Missing id", 400
 
-    # Check if we've already tried to process this task before (Cloud Tasks sets X-CloudTasks-TaskRetryCount header)
-    retry_count = int(request.headers.get("X-CloudTasks-TaskRetryCount", 0))
-    if retry_count > 0:
-        logger.error(
-            "Failed on previous attempt, marking as failed",
-            extra={"feature_id": feature_id},
-        )
-        try:
-            update_status(
-                feature_id,
-                "failed",
-                error={
-                    "code": "UNEXPECTED_FAILURE",
-                    "message": UNEXPECTED_FAILURE_MESSAGE,
-                },
-            )
-        except (CancelledException, DocumentNotFoundError):
-            pass
-        return "OK", 200
-
-    logger.info("Processing started", extra={"feature_id": feature_id})
     try:
         feature = load_feature(feature_id)
     except DocumentNotFoundError:
@@ -196,11 +176,41 @@ def process_feature_request(request: Request):
     domain_id = feature.get("domain_id")
     ids = {"feature_id": feature_id, "domain_id": domain_id}
 
+    action = retry_action(request, feature.get("status"))
+    if action == "run":
+        run_feature_job(feature_id, feature, domain_id, ids)
+    elif action == "fail":
+        fail_feature_job(feature_id, ids)
+    else:
+        logger.info("Retry of a finished job, nothing to do", extra=ids)
+    return "OK", 200
+
+
+def fail_feature_job(feature_id: str, ids: dict) -> None:
+    """Mark a feature failed whose earlier attempt died."""
+    logger.warning("Failed on previous attempt, marking as failed", extra=ids)
+    try:
+        update_status(
+            feature_id,
+            "failed",
+            error={
+                "code": "UNEXPECTED_FAILURE",
+                "message": UNEXPECTED_FAILURE_MESSAGE,
+            },
+        )
+    except (CancelledException, DocumentNotFoundError):
+        pass
+
+
+def run_feature_job(feature_id: str, feature: dict, domain_id: str, ids: dict) -> None:
+    """Make the feature. When this returns, it is completed, failed or deleted."""
+    logger.info("Processing started", extra=ids)
+
     try:
         update_status(feature_id, "running")
     except CancelledException:
         logger.info("Cancelled before processing started", extra=ids)
-        return "OK", 200
+        return
 
     # This is where the main processing happens.
     # Handlers will call the progress callback to update progress and check for cancellation.
@@ -217,12 +227,10 @@ def process_feature_request(request: Request):
             release=result.get("release"),
         )
         logger.info("Processing complete", extra=ids)
-        return "OK", 200
 
     except CancelledException:
         logger.info("Cancelled during processing", extra=ids)
         delete_features(domain_id, feature_id)
-        return "OK", 200
 
     except ProcessingError as e:
         # Expected, handled terminal outcome — log at WARNING, not ERROR.
@@ -231,7 +239,6 @@ def process_feature_request(request: Request):
             update_status(feature_id, "failed", error=e.to_dict())
         except CancelledException:
             delete_features(domain_id, feature_id)
-        return "OK", 200
 
     except FileNotFoundError as e:
         # A referenced input was deleted while this job was queued or
@@ -249,11 +256,24 @@ def process_feature_request(request: Request):
             )
         except CancelledException:
             delete_features(domain_id, feature_id)
-        return "OK", 200
 
     except Exception as e:
         logger.exception(f"Unexpected error: {e}", extra=ids)
-        return "Internal error", 500
+        # Record the failure now instead of leaving it to a retry: a retry
+        # exists only while attempts remain, and without one the resource
+        # would stay "running" forever (#664). If this write itself fails,
+        # the exception escapes as a 500 and the retry marks it failed.
+        try:
+            update_status(
+                feature_id,
+                "failed",
+                error={
+                    "code": "UNEXPECTED_FAILURE",
+                    "message": UNEXPECTED_FAILURE_MESSAGE,
+                },
+            )
+        except CancelledException:
+            delete_features(domain_id, feature_id)
 
 
 if __name__ == "__main__":

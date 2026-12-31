@@ -1,7 +1,6 @@
 """DUET surface fuel handler: run the DUET binary over a 3D tree grid.
 
-Routed to by `treevox.dispatch.dispatch_handler` on the
-(operation='duet', input='grid', entity='tree') source triple.
+Routed to by `treevox.dispatch.dispatch_handler` on the source name `duet`.
 
 DUET (McDanold et al. 2023) drops leaf and needle litter from each tree crown
 along wind-driven elliptical trajectories, then grows grass as a function of

@@ -46,9 +46,7 @@ def _base_grid(bands=None, seed=42):
         "id": "g1",
         "domain_id": "d1",
         "source": {
-            "operation": "voxelize",
-            "input": "inventory",
-            "entity": "tree",
+            "name": "voxelize",
             "source_inventory_id": "inv1",
             "resolution": (1.0, 1.0, 1.0),
             "crown_profile_model": "purves",

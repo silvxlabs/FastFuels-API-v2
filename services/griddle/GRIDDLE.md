@@ -216,7 +216,7 @@ Griddle processes, updates status to complete/failed
 
 Benefits:
 - API stays fast (always returns 201 immediately)
-- Built-in retry with exponential backoff (max attempts: 2)
+- Built-in retry with exponential backoff (max attempts: 4)
 - Task deduplication via task name (grid_id)
 - Explicit invocation pattern (command, not broadcast)
 - Warm instances handle subsequent requests in ~2-3 seconds
@@ -565,6 +565,7 @@ from griddle.dispatch import dispatch_handler
 from griddle.errors import CancelledException, ProcessingError
 from griddle.storage import save_zarr, delete_zarr
 from lib.firestore import get_document, update_document, DocumentNotFoundError
+from lib.jobs import retry_action
 
 GRIDS_COLLECTION = "grids-v2"
 
@@ -576,8 +577,8 @@ def process_grid_request(request: Request):
     Triggered by Cloud Tasks HTTP request containing {"id": "..."}.
 
     Cloud Tasks retry behavior:
-    - max_attempts=2: First attempt processes normally, second attempt marks as failed
     - X-CloudTasks-TaskRetryCount header indicates retry count (0 on first attempt)
+    - lib.jobs.retry_action decides what a retry does from the grid's status
     """
     data = request.get_json(silent=True)
     grid_id = data.get("id") if data else None
@@ -585,29 +586,26 @@ def process_grid_request(request: Request):
     if not grid_id:
         return "Missing id", 400
 
-    # Check if this is a retry (previous attempt crashed)
-    retry_count = int(request.headers.get("X-CloudTasks-TaskRetryCount", 0))
-    if retry_count > 0:
-        try:
-            update_status(grid_id, "failed", error={
-                "code": "UNEXPECTED_FAILURE",
-                "message": "Job failed unexpectedly. Please try again.",
-            })
-        except (CancelledException, DocumentNotFoundError):
-            pass
-        return "OK", 200  # Return 200 to prevent further retries
-
     # Load grid document
     try:
         grid = load_grid(grid_id)
     except DocumentNotFoundError:
         return "OK", 200  # Grid was deleted, nothing to do
 
+    action = retry_action(request, grid.get("status"))
+    if action == "run":
+        run_grid_job(grid_id, grid)
+    elif action == "fail":
+        fail_grid_job(grid_id)  # The earlier attempt died: mark the grid failed
+    return "OK", 200
+
+
+def run_grid_job(grid_id, grid):
     # Update status to running
     try:
         update_status(grid_id, "running")
     except CancelledException:
-        return "OK", 200
+        return
 
     try:
         # Dispatch to handler
@@ -629,26 +627,30 @@ def process_grid_request(request: Request):
                 "shape": [result.rio.height, result.rio.width],
             },
         )
-        return "OK", 200
 
     except CancelledException:
         delete_zarr(grid_id)
-        return "OK", 200
 
     except ProcessingError as e:
         try:
             update_status(grid_id, "failed", error=e.to_dict())
         except CancelledException:
             delete_zarr(grid_id)
-        return "OK", 200  # Return 200 - error is recorded
 
     except Exception:
-        return "Internal error", 500  # Return 500 to trigger retry
+        # Record the failure now: a retry exists only while attempts remain
+        try:
+            update_status(grid_id, "failed", error={
+                "code": "UNEXPECTED_FAILURE",
+                "message": "Job failed unexpectedly. Please try again.",
+            })
+        except CancelledException:
+            delete_zarr(grid_id)
 ```
 
 Key behaviors:
 - **Cancellation detection**: If a document update fails with `DocumentNotFoundError`, the grid was deleted (cancelled)
-- **Retry handling**: On retry (crashed first attempt), marks as failed immediately
+- **Retry handling**: A retry of a grid still `pending` runs the job, a retry of a grid in `running` marks it failed, and a retry of a finished grid does nothing (`lib.jobs.retry_action`)
 - **Georeference**: Stores CRS, affine transform (6 elements), and shape after processing
 - **Progress tracking**: Updates Firestore with message and percent during processing
 
@@ -880,7 +882,7 @@ gcloud run deploy griddle \
 ```
 
 Cloud Tasks uses the Cloud Run service URL for invocation. The task queue is configured with:
-- Max attempts: 2
+- Max attempts: 4, at least 60 s apart
 - Task name: grid_id (for deduplication)
 
 ### Local Development

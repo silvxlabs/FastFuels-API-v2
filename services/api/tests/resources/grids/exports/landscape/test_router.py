@@ -130,7 +130,7 @@ def three_d_topo_shaped_grid(firestore_client, domain_for_testing):
         domain_id=domain_for_testing["id"],
         name="Landscape 3D topo-shaped grid",
         status="completed",
-        source={"operation": "voxelize", "input": "inventory", "entity": "tree"},
+        source={"name": "voxelize"},
         bands=[{"key": "elevation", "type": "continuous", "unit": "m", "index": 0}],
         georeference={
             "crs": "EPSG:32611",

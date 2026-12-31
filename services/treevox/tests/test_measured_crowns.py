@@ -735,9 +735,7 @@ def _grid(source):
         "id": "g-measured",
         "domain_id": "d1",
         "source": {
-            "operation": "voxelize",
-            "input": "inventory",
-            "entity": "tree",
+            "name": "voxelize",
             "source_inventory_id": "inv1",
             "resolution": {"horizontal": 1.0, "vertical": 1.0},
             **source,

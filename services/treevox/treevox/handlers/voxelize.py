@@ -1,7 +1,6 @@
 """Tree-inventory voxelization handler: the 3D gridding job treevox runs.
 
-Routed to by `treevox.dispatch.dispatch_handler` on the
-(operation='voxelize', input='inventory', entity='tree') source triple.
+Routed to by `treevox.dispatch.dispatch_handler` on the source name `voxelize`.
 
 Distinguishes carefully between:
 - *inventory* (tabular tree data — a parquet of rows); handled by

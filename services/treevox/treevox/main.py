@@ -7,8 +7,11 @@ error types in `treevox.errors`.
 
 Retry semantics (via `X-CloudTasks-TaskRetryCount`):
 - First attempt processes normally.
-- Any retry attempt marks the grid as failed and returns 200 so Cloud Tasks
-  stops retrying.
+- A retry of a grid still "pending" processes it: the first attempt never ran.
+- A retry of a grid in "running" marks it failed: the first attempt died.
+- A retry of a finished grid does nothing.
+
+The rule is `lib.jobs.retry_action`.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from flask import Request
 
 from lib.firestore import DocumentNotFoundError
 from lib.grids import compute_chunks_doc
+from lib.jobs import retry_action
 from treevox import storage
 from treevox.dispatch import dispatch_handler
 from treevox.errors import CancelledException, ProcessingError
@@ -92,28 +96,6 @@ def process_grid_request(request: Request):
         logger.error("No id in request body")
         return "Missing id", 400
 
-    retry_count = int(request.headers.get("X-CloudTasks-TaskRetryCount", 0))
-    if retry_count > 0:
-        logger.error(
-            "Failed on previous attempt, marking as failed",
-            extra={"grid_id": grid_id},
-        )
-        try:
-            update_status(
-                grid_id,
-                "failed",
-                error={
-                    "code": "UNEXPECTED_FAILURE",
-                    "message": UNEXPECTED_FAILURE_MESSAGE,
-                },
-            )
-            storage.delete_zarr(storage.gcs_path(grid_id))
-        except (CancelledException, DocumentNotFoundError):
-            pass
-        return "OK", 200
-
-    logger.info("Processing started", extra={"grid_id": grid_id})
-
     try:
         grid = load_grid(grid_id)
     except DocumentNotFoundError:
@@ -123,11 +105,42 @@ def process_grid_request(request: Request):
     domain_id = grid.get("domain_id")
     ids = {"grid_id": grid_id, "domain_id": domain_id}
 
+    action = retry_action(request, grid.get("status"))
+    if action == "run":
+        run_grid_job(grid_id, grid, ids)
+    elif action == "fail":
+        fail_grid_job(grid_id, ids)
+    else:
+        logger.info("Retry of a finished job, nothing to do", extra=ids)
+    return "OK", 200
+
+
+def fail_grid_job(grid_id: str, ids: dict) -> None:
+    """Mark a grid failed whose earlier attempt died."""
+    logger.warning("Failed on previous attempt, marking as failed", extra=ids)
+    try:
+        update_status(
+            grid_id,
+            "failed",
+            error={
+                "code": "UNEXPECTED_FAILURE",
+                "message": UNEXPECTED_FAILURE_MESSAGE,
+            },
+        )
+        storage.delete_zarr(storage.gcs_path(grid_id))
+    except (CancelledException, DocumentNotFoundError):
+        pass
+
+
+def run_grid_job(grid_id: str, grid: dict, ids: dict) -> None:
+    """Make the grid. When this returns, the grid is completed, failed or deleted."""
+    logger.info("Processing started", extra=ids)
+
     try:
         update_status(grid_id, "running")
     except CancelledException:
         logger.info("Cancelled before processing started", extra=ids)
-        return "OK", 200
+        return
 
     try:
         domain_gdf = load_domain(grid["domain_id"])
@@ -147,12 +160,10 @@ def process_grid_request(request: Request):
         update_status(grid_id, "completed", georeference=result.georeference)
 
         logger.info("Processing complete", extra=ids)
-        return "OK", 200
 
     except CancelledException:
         logger.info("Cancelled during processing", extra=ids)
         storage.delete_zarr(storage.gcs_path(grid_id))
-        return "OK", 200
 
     except ProcessingError as e:
         # Expected, handled terminal outcome — log at WARNING, not ERROR.
@@ -162,7 +173,6 @@ def process_grid_request(request: Request):
             update_status(grid_id, "failed", error=e.to_dict())
         except CancelledException:
             pass
-        return "OK", 200
 
     except FileNotFoundError as e:
         # A referenced input was deleted while this job was queued or
@@ -181,12 +191,25 @@ def process_grid_request(request: Request):
             )
         except CancelledException:
             pass
-        return "OK", 200
 
     except Exception as e:
         logger.exception(f"Unexpected error: {e}", extra=ids)
+        # Record the failure now instead of leaving it to a retry: a retry
+        # exists only while attempts remain, and without one the resource
+        # would stay "running" forever (#664). If this write itself fails,
+        # the exception escapes as a 500 and the retry marks it failed.
         storage.delete_zarr(storage.gcs_path(grid_id))
-        return "Internal error", 500
+        try:
+            update_status(
+                grid_id,
+                "failed",
+                error={
+                    "code": "UNEXPECTED_FAILURE",
+                    "message": UNEXPECTED_FAILURE_MESSAGE,
+                },
+            )
+        except CancelledException:
+            pass
 
 
 class MockRequest:

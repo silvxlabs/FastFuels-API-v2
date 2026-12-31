@@ -117,9 +117,9 @@ Files: `run.py`, `router.py`, `schema.py`, the three edit routers, tests. Size: 
 
 One function deletes a result as the owner, through the delete endpoint of its type. Three uses: the old result when the new one is ready (unless `keep_old_results`), the result of a job that did not end when its node is removed or goes back to `waiting`, and the same when the workflow is deleted.
 
-- [ ] Each of the three uses has a test.
-- [ ] A finished result is kept in every case, and so is a result under a hand edit.
-- [ ] A delete that fails does not fail the request.
+- [x] Each of the three uses has a test.
+- [x] A finished result is kept in every case, and so is a result under a hand edit.
+- [x] A delete that fails does not fail the request.
 
 Check: `uv run pytest tests/resources/workflows -v`
 Files: `calls.py`, `run.py`, `router.py`, tests. Size: M. Needs: 6.
@@ -138,7 +138,7 @@ Files: six `main.py` files and their tests. Size: M (the same two lines six time
 
 - [x] Saving a workflow with a copy node is rejected. The copy code does not carry the `workflow_id` of its source to the copy.
 - [x] A forced domain delete deletes the workflows first.
-- [ ] The API docs say the new meaning of `waiting` and `pending`, describe Run, and say that a removed node or a deleted workflow keeps finished results only. The README of the workflow code has the reasons.
+- [x] The API docs say the new meaning of `waiting` and `pending`, describe Run, and say that a removed node or a deleted workflow keeps finished results only. The README of the workflow code has the reasons.
 
 Check: `uv run pytest tests/resources/workflows tests/resources/domains -v`
 Files: `validate.py`, the two copy routers, `domains/router.py`, `schema.py`, `README.md`. Size: M.

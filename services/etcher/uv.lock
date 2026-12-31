@@ -511,7 +511,7 @@ dependencies = [
     { name = "flask" },
     { name = "functions-framework" },
     { name = "geopandas" },
-    { name = "lib", extra = ["firestore", "gcs", "raster", "zarr"] },
+    { name = "lib", extra = ["firestore", "gcs", "raster", "tasks", "zarr"] },
     { name = "pyarrow" },
     { name = "pyogrio" },
 ]
@@ -536,7 +536,7 @@ requires-dist = [
     { name = "geopandas", specifier = ">=1.1.3" },
     { name = "google-cloud-run", marker = "extra == 'test'", specifier = ">=0.10.0" },
     { name = "google-cloud-tasks", marker = "extra == 'test'", specifier = ">=2.14.0" },
-    { name = "lib", extras = ["firestore", "gcs", "zarr", "raster"], editable = "../lib" },
+    { name = "lib", extras = ["firestore", "gcs", "zarr", "raster", "tasks"], editable = "../lib" },
     { name = "osmnx", marker = "extra == 'parity'", specifier = ">=2.1.0" },
     { name = "pyarrow", specifier = ">=18.0.0" },
     { name = "pyogrio", specifier = ">=0.12.0" },
@@ -1136,6 +1136,9 @@ raster = [
     { name = "rioxarray" },
     { name = "xarray" },
 ]
+tasks = [
+    { name = "google-cloud-tasks" },
+]
 zarr = [
     { name = "dask" },
     { name = "gcsfs" },
@@ -1159,6 +1162,7 @@ requires-dist = [
     { name = "google-cloud-firestore", marker = "extra == 'firestore'", specifier = ">=2.23.0" },
     { name = "google-cloud-storage", marker = "extra == 'gcs'", specifier = ">=3.9.0" },
     { name = "google-cloud-storage", marker = "extra == 'pointcloud'", specifier = ">=3.9.0" },
+    { name = "google-cloud-tasks", marker = "extra == 'tasks'", specifier = ">=2.16.0" },
     { name = "laspy", extras = ["lazrs"], marker = "extra == 'pointcloud'", specifier = ">=2.7.0" },
     { name = "numpy", marker = "extra == 'inventory'", specifier = ">=2.0.0" },
     { name = "numpy", marker = "extra == 'pointcloud'", specifier = ">=2.0.0" },
@@ -1183,10 +1187,13 @@ requires-dist = [
     { name = "xarray", marker = "extra == 'zarr'", specifier = ">=2025.1.0" },
     { name = "zarr", marker = "extra == 'zarr'", specifier = ">=3.1.5" },
 ]
-provides-extras = ["firestore", "gcs", "zarr", "raster", "threedep", "inventory", "entwine", "pointcloud", "landfire"]
+provides-extras = ["firestore", "gcs", "zarr", "raster", "threedep", "inventory", "entwine", "pointcloud", "landfire", "tasks"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8.0.0" }]
+dev = [
+    { name = "google-cloud-tasks", specifier = ">=2.16.0" },
+    { name = "pytest", specifier = ">=8.0.0" },
+]
 
 [[package]]
 name = "locket"

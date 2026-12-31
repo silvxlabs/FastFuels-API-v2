@@ -20,6 +20,7 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 8. A copy of a grid or of an inventory cannot be a node in the first version. No worker makes a copy, so nothing sends a signal when it ends. Saving a workflow with a copy node is rejected. This changes what #871 accepts today.
 9. A finished result is always kept. A result that is still being made is deleted when its node is removed or edited, or when its workflow is deleted. Deleting the result stops its job.
 10. A run continues when the key that pressed Run is revoked or expires. The server acts for the owner, not for the key.
+11. When Run finds problems, it lists all of them in the list format that every endpoint already uses for a bad request: `detail` is a list, and each problem has `loc`, `msg` and `type`. The `loc` starts with `"nodes"` and the ID of the node. The rest is the `loc` that the endpoint of the node gives, for example `["nodes", "<node id>", "body", "resolution"]`.
 
 ## How it works
 
@@ -123,6 +124,5 @@ The maintainer did not decide these.
 
 | # | Question | Recommended answer |
 |---|---|---|
-| 6 | What is the format of the list of problems that Run returns? | The list format of FastAPI (`loc`, `msg`, `type`). The webapp reads it today. |
 | 7 | How does a client tell a `waiting` node that needs Run from one that starts by itself? | Show the "Run asked for this node" value on each node. |
 | 9 | The API stops after it marks a node `pending` and before it saves the ID of the result. Is there repair code? | No. The node stays `pending` until the next Run puts it back to `waiting`. |

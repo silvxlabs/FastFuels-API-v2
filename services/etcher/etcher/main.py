@@ -21,7 +21,7 @@ from etcher.storage import delete_features, feature_size
 from lib.config import DOMAINS_COLLECTION, FEATURES_COLLECTION
 from lib.domain_utils import EmptyDomainError, InvalidGeometryError, parse_domain_gdf
 from lib.firestore import DocumentNotFoundError, get_document, update_document
-from lib.jobs import retry_action
+from lib.jobs import retry_action, signal_workflow
 
 
 class StructuredLogHandler(logging.Handler):
@@ -183,6 +183,8 @@ def process_feature_request(request: Request):
         fail_feature_job(feature_id, ids)
     else:
         logger.info("Retry of a finished job, nothing to do", extra=ids)
+    # An error here is not caught, so that Cloud Tasks delivers the job again.
+    signal_workflow(feature)
     return "OK", 200
 
 

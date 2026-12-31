@@ -27,7 +27,7 @@ from flask import Request
 
 from lib.firestore import DocumentNotFoundError
 from lib.grids import compute_chunks_doc
-from lib.jobs import retry_action
+from lib.jobs import retry_action, signal_workflow
 from treevox import storage
 from treevox.dispatch import dispatch_handler
 from treevox.errors import CancelledException, ProcessingError
@@ -112,6 +112,8 @@ def process_grid_request(request: Request):
         fail_grid_job(grid_id, ids)
     else:
         logger.info("Retry of a finished job, nothing to do", extra=ids)
+    # An error here is not caught, so that Cloud Tasks delivers the job again.
+    signal_workflow(grid)
     return "OK", 200
 
 

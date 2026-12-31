@@ -325,3 +325,93 @@ def test_update_status_merges_source_extra_into_source(mock_update):
     # A dotted key merges into the stored source map instead of replacing it.
     assert data["source.gdam_model"] == model
     assert "source" not in data
+
+
+@patch("standgen.main.signal_workflow")
+@patch("standgen.main._load_domain")
+@patch("standgen.main.dispatch_handler", side_effect=RuntimeError("boom"))
+@patch("standgen.main.update_status")
+@patch("standgen.main.load_inventory")
+def test_run_signals_workflow_after_final_status(
+    mock_load, mock_status, _mock_dispatch, _mock_load_domain, mock_signal
+):
+    """A job of a workflow sends one signal, after it writes its final status."""
+    from standgen.main import process_inventory_request
+
+    inventory = {"status": "pending", "domain_id": "d", "workflow_id": "w1"}
+    mock_load.return_value = inventory
+    events = []
+    mock_status.side_effect = lambda _id, status, **_: events.append(status)
+    mock_signal.side_effect = lambda _doc: events.append("signal")
+
+    response, status_code = process_inventory_request(MockRequest({"id": "test-123"}))
+
+    assert status_code == 200
+    assert events == ["running", "failed", "signal"]
+    mock_signal.assert_called_once_with(inventory)
+
+
+@patch("standgen.main.signal_workflow")
+@patch("standgen.main.update_status")
+@patch("standgen.main.load_inventory")
+def test_retry_of_running_inventory_signals_workflow(
+    mock_load, mock_status, mock_signal
+):
+    """The retry that marks a dead job failed also sends the signal."""
+    from standgen.main import process_inventory_request
+
+    inventory = {"status": "running", "domain_id": "d", "workflow_id": "w1"}
+    mock_load.return_value = inventory
+    request = MockRequest(
+        {"id": "test-123"},
+        headers={"X-CloudTasks-TaskRetryCount": "1"},
+    )
+    response, status_code = process_inventory_request(request)
+
+    assert status_code == 200
+    assert mock_status.call_args[0][:2] == ("test-123", "failed")
+    mock_signal.assert_called_once_with(inventory)
+
+
+@patch("standgen.main.signal_workflow")
+@patch("standgen.main.update_status")
+@patch("standgen.main.load_inventory")
+def test_retry_of_finished_inventory_signals_workflow(
+    mock_load, mock_status, mock_signal
+):
+    """A retry of a finished job sends the signal again: the earlier attempt
+    possibly failed to send it."""
+    from standgen.main import process_inventory_request
+
+    inventory = {"status": "completed", "domain_id": "d", "workflow_id": "w1"}
+    mock_load.return_value = inventory
+    request = MockRequest(
+        {"id": "test-123"},
+        headers={"X-CloudTasks-TaskRetryCount": "1"},
+    )
+    response, status_code = process_inventory_request(request)
+
+    assert status_code == 200
+    mock_status.assert_not_called()
+    mock_signal.assert_called_once_with(inventory)
+
+
+@patch("standgen.main.signal_workflow", side_effect=ConnectionError("queue down"))
+@patch("standgen.main.update_status")
+@patch("standgen.main.load_inventory")
+def test_signal_error_escapes(mock_load, _mock_status, _mock_signal):
+    """A signal that fails escapes as a 500, so Cloud Tasks delivers the job
+    again."""
+    from standgen.main import process_inventory_request
+
+    mock_load.return_value = {
+        "status": "completed",
+        "domain_id": "d",
+        "workflow_id": "w1",
+    }
+    request = MockRequest(
+        {"id": "test-123"},
+        headers={"X-CloudTasks-TaskRetryCount": "1"},
+    )
+    with pytest.raises(ConnectionError):
+        process_inventory_request(request)

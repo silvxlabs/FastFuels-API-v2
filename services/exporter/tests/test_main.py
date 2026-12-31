@@ -117,3 +117,72 @@ def test_unexpected_error_records_failure(mock_load, mock_status, _mock_dispatch
     assert code == 200
     assert mock_status.call_args[0] == ("e1", "failed")
     assert mock_status.call_args[1]["error"]["code"] == "UNEXPECTED_FAILURE"
+
+
+@patch("exporter.main.signal_workflow")
+@patch("exporter.main.dispatch_handler", side_effect=RuntimeError("boom"))
+@patch("exporter.main.update_status")
+@patch("exporter.main.load_export")
+def test_run_signals_workflow_after_final_status(
+    mock_load, mock_status, _mock_dispatch, mock_signal
+):
+    """A job of a workflow sends one signal, after it writes its final status."""
+    export = {"status": "pending", "domain_id": "d", "workflow_id": "w1"}
+    mock_load.return_value = export
+    events = []
+    mock_status.side_effect = lambda _id, status, **_: events.append(status)
+    mock_signal.side_effect = lambda _doc: events.append("signal")
+
+    response, code = process_export_request(MockRequest({"id": "e1"}))
+
+    assert code == 200
+    assert events == ["running", "failed", "signal"]
+    mock_signal.assert_called_once_with(export)
+
+
+@patch("exporter.main.signal_workflow")
+@patch("exporter.main.update_status")
+@patch("exporter.main.load_export")
+def test_retry_of_running_export_signals_workflow(mock_load, mock_status, mock_signal):
+    """The retry that marks a dead job failed also sends the signal."""
+    export = {"status": "running", "domain_id": "d", "workflow_id": "w1"}
+    mock_load.return_value = export
+    response, code = process_export_request(
+        MockRequest({"id": "e1"}, {"X-CloudTasks-TaskRetryCount": "1"})
+    )
+    assert code == 200
+    assert mock_status.call_args[0][:2] == ("e1", "failed")
+    mock_signal.assert_called_once_with(export)
+
+
+@patch("exporter.main.signal_workflow")
+@patch("exporter.main.update_status")
+@patch("exporter.main.load_export")
+def test_retry_of_finished_export_signals_workflow(mock_load, mock_status, mock_signal):
+    """A retry of a finished job sends the signal again: the earlier attempt
+    possibly failed to send it."""
+    export = {"status": "completed", "domain_id": "d", "workflow_id": "w1"}
+    mock_load.return_value = export
+    response, code = process_export_request(
+        MockRequest({"id": "e1"}, {"X-CloudTasks-TaskRetryCount": "1"})
+    )
+    assert code == 200
+    mock_status.assert_not_called()
+    mock_signal.assert_called_once_with(export)
+
+
+@patch("exporter.main.signal_workflow", side_effect=ConnectionError("queue down"))
+@patch("exporter.main.update_status")
+@patch("exporter.main.load_export")
+def test_signal_error_escapes(mock_load, _mock_status, _mock_signal):
+    """A signal that fails escapes as a 500, so Cloud Tasks delivers the job
+    again."""
+    mock_load.return_value = {
+        "status": "completed",
+        "domain_id": "d",
+        "workflow_id": "w1",
+    }
+    with pytest.raises(ConnectionError):
+        process_export_request(
+            MockRequest({"id": "e1"}, {"X-CloudTasks-TaskRetryCount": "1"})
+        )

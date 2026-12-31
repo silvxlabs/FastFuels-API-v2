@@ -11,6 +11,14 @@ import pytest
 from lib.config import DOMAINS_COLLECTION, POINT_CLOUDS_COLLECTION
 from tests.fixtures import make_domain_data, make_point_cloud_data
 
+# Each list filter alone, then all of them together.
+POINT_CLOUD_FILTERS = [
+    "type=als",
+    "source=3dep",
+    "tag=list-test",
+    "type=als&source=3dep&tag=list-test",
+]
+
 # GET /domains/{domain_id}/pointclouds/{point_cloud_id} Tests
 
 
@@ -106,7 +114,10 @@ class TestListPointCloudsWildcard:
                 seed(
                     POINT_CLOUDS_COLLECTION,
                     make_point_cloud_data(
-                        domain_id=domain["id"], owner_id=owner_id, name=f"PC {i}"
+                        domain_id=domain["id"],
+                        owner_id=owner_id,
+                        name=f"PC {i}",
+                        tags=["list-test"],
                     ),
                 )
             )
@@ -164,6 +175,21 @@ class TestListPointCloudsWildcard:
             url += f"&sort_order={sort_order}"
         response = client.get(url)
         assert response.status_code == 200
+
+    @pytest.mark.parametrize("filters", POINT_CLOUD_FILTERS)
+    @pytest.mark.parametrize("sort_by", ["created_on", "modified_on", "name"])
+    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    def test_wildcard_filter_and_sort(
+        self, owner_with_point_clouds, filters, sort_by, sort_order
+    ):
+        """A filtered list can be sorted (issue #925)."""
+        client, point_clouds = owner_with_point_clouds
+        url = f"{self.route()}?{filters}&sort_by={sort_by}&sort_order={sort_order}"
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        assert point_clouds[0]["id"] in [
+            r["id"] for r in response.json()["point_clouds"]
+        ]
 
 
 # GET /domains/{domain_id}/pointclouds (List) Tests
@@ -311,6 +337,29 @@ class TestListPointClouds:
             url += f"&sort_order={sort_order}"
         response = client.get(url)
         assert response.status_code == 200
+
+    @pytest.mark.parametrize("filters", POINT_CLOUD_FILTERS)
+    @pytest.mark.parametrize("sort_by", ["created_on", "modified_on", "name"])
+    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    def test_list_filter_and_sort(
+        self,
+        client,
+        point_clouds_for_listing,
+        domain_for_testing,
+        filters,
+        sort_by,
+        sort_order,
+    ):
+        """A filtered list can be sorted (issue #925)."""
+        # size=1000 keeps other tests' documents from pushing ours off the page.
+        url = (
+            f"{self.route(domain_for_testing['id'])}?{filters}"
+            f"&sort_by={sort_by}&sort_order={sort_order}&size=1000"
+        )
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        ids = [r["id"] for r in response.json()["point_clouds"]]
+        assert point_clouds_for_listing[0]["id"] in ids
 
     def test_list_filter_by_type(
         self, client, point_clouds_for_listing, domain_for_testing

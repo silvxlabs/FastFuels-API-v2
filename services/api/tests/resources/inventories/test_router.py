@@ -14,6 +14,14 @@ from lib.config import (
 )
 from tests.fixtures import make_domain_data, make_grid_data, make_inventory_data
 
+# Each list filter alone, then all of them together.
+INVENTORY_FILTERS = [
+    "type=tree",
+    "source=pim",
+    "tag=list-test",
+    "type=tree&source=pim&tag=list-test",
+]
+
 # Fixtures
 
 
@@ -472,7 +480,10 @@ class TestListInventoriesWildcard:
                 seed(
                     INVENTORIES_COLLECTION,
                     make_inventory_data(
-                        domain_id=domain["id"], owner_id=owner_id, name=f"Inv {i}"
+                        domain_id=domain["id"],
+                        owner_id=owner_id,
+                        name=f"Inv {i}",
+                        tags=["list-test"],
                     ),
                 )
             )
@@ -530,6 +541,19 @@ class TestListInventoriesWildcard:
             url += f"&sort_order={sort_order}"
         response = client.get(url)
         assert response.status_code == 200
+
+    @pytest.mark.parametrize("filters", INVENTORY_FILTERS)
+    @pytest.mark.parametrize("sort_by", ["created_on", "modified_on", "name"])
+    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    def test_wildcard_filter_and_sort(
+        self, owner_with_inventories, filters, sort_by, sort_order
+    ):
+        """A filtered list can be sorted (issue #925)."""
+        client, inventories = owner_with_inventories
+        url = f"{self.route()}?{filters}&sort_by={sort_by}&sort_order={sort_order}"
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        assert inventories[0]["id"] in [r["id"] for r in response.json()["inventories"]]
 
 
 # GET /domains/{domain_id}/inventories (List) Tests
@@ -686,6 +710,29 @@ class TestListInventories:
             url += f"&sort_order={sort_order}"
         response = client.get(url)
         assert response.status_code == 200
+
+    @pytest.mark.parametrize("filters", INVENTORY_FILTERS)
+    @pytest.mark.parametrize("sort_by", ["created_on", "modified_on", "name"])
+    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    def test_list_filter_and_sort(
+        self,
+        client,
+        inventories_for_listing,
+        domain_for_testing,
+        filters,
+        sort_by,
+        sort_order,
+    ):
+        """A filtered list can be sorted (issue #925)."""
+        # size=1000 keeps other tests' documents from pushing ours off the page.
+        url = (
+            f"{self.route(domain_for_testing['id'])}?{filters}"
+            f"&sort_by={sort_by}&sort_order={sort_order}&size=1000"
+        )
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        ids = [r["id"] for r in response.json()["inventories"]]
+        assert inventories_for_listing[0]["id"] in ids
 
     def test_list_filter_by_source(
         self, client, inventories_for_listing, domain_for_testing

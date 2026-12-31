@@ -14,6 +14,14 @@ import pytest
 from lib.config import DOMAINS_COLLECTION, GRIDS_COLLECTION
 from tests.fixtures import make_domain_data, make_grid_data
 
+# Each list filter alone, then all of them together.
+GRID_FILTERS = [
+    "source=landfire",
+    "product=fbfm40",
+    "tag=list-test",
+    "source=landfire&product=fbfm40&tag=list-test",
+]
+
 # Fixtures
 
 
@@ -146,7 +154,10 @@ class TestListGridsWildcard:
                 seed(
                     GRIDS_COLLECTION,
                     make_grid_data(
-                        domain_id=domain["id"], owner_id=owner_id, name=f"Grid {i}"
+                        domain_id=domain["id"],
+                        owner_id=owner_id,
+                        name=f"Grid {i}",
+                        tags=["list-test"],
                     ),
                 )
             )
@@ -202,6 +213,19 @@ class TestListGridsWildcard:
             url += f"&sort_order={sort_order}"
         response = client.get(url)
         assert response.status_code == 200
+
+    @pytest.mark.parametrize("filters", GRID_FILTERS)
+    @pytest.mark.parametrize("sort_by", ["created_on", "modified_on", "name"])
+    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    def test_wildcard_filter_and_sort(
+        self, owner_with_grids, filters, sort_by, sort_order
+    ):
+        """A filtered list can be sorted (issue #925)."""
+        client, grids = owner_with_grids
+        url = f"{self.route()}?{filters}&sort_by={sort_by}&sort_order={sort_order}"
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        assert grids[0]["id"] in [r["id"] for r in response.json()["grids"]]
 
 
 # GET /domains/{domain_id}/grids (List) Tests
@@ -353,6 +377,29 @@ class TestListGrids:
             url += f"&sort_order={sort_order}"
         response = client.get(url)
         assert response.status_code == 200
+
+    @pytest.mark.parametrize("filters", GRID_FILTERS)
+    @pytest.mark.parametrize("sort_by", ["created_on", "modified_on", "name"])
+    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    def test_list_filter_and_sort(
+        self,
+        client,
+        grids_for_listing,
+        domain_for_testing,
+        filters,
+        sort_by,
+        sort_order,
+    ):
+        """A filtered list can be sorted (issue #925)."""
+        # size=1000 keeps other tests' documents from pushing ours off the page.
+        url = (
+            f"{self.route(domain_for_testing['id'])}?{filters}"
+            f"&sort_by={sort_by}&sort_order={sort_order}&size=1000"
+        )
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        ids = [r["id"] for r in response.json()["grids"]]
+        assert grids_for_listing[0]["id"] in ids
 
     def test_list_invalid_page_returns_422(self, client, domain_for_testing):
         """Negative page number returns 422."""

@@ -31,7 +31,7 @@ Check: `gcloud tasks queues describe` shows the retry values. Needs the maintain
 
 ### Task 1: a create call as the owner, inside the API
 
-This is the part with the most risk, so it is first. Add the two context values of choices 1 and 2, and one function that makes a call inside the process as a given owner. Add `httpx` to the run-time dependencies.
+This is the part with the most risk, so it is first. Add the two context values of choices 1 and 2, and one function that makes a call inside the process as a given owner. List `httpx` in the run-time dependencies. It is already installed, because `firebase-admin` needs it, so no new package enters the image.
 
 - [ ] A test makes one grid with no key. The grid has the right `owner_id` and the `workflow_id`.
 - [ ] The call counts toward the quotas of the owner, and answers 429 when the owner is over a job limit.

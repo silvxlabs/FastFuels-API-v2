@@ -103,7 +103,7 @@ Run does not repair this case:
 
 - FastFuels-IaC: one new queue. It sends a failed signal again for 1 hour, with waits from 60 s to 5 minutes. The queue module needs one new value for this, `max_retry_duration`. Two new environment values: the name of the queue, and the address of the API for the workers.
 - The six workers: each calls `signal_workflow` one time, before the last `return` of its entry function. The function is in `services/lib/lib/jobs.py`, next to `retry_action`.
-- The API: one new run-time dependency, `httpx`, for the calls inside the process.
+- The API: `httpx` is listed as a run-time dependency, for the calls inside the process. It is already installed, because `firebase-admin` needs it.
 
 ## Depends on
 

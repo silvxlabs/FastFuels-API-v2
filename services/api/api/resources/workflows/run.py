@@ -1,8 +1,12 @@
 """
 The start code of a workflow run.
 
+``start_run`` does the work of the Run endpoint: it accepts the nodes and adds
+the first signal.
+
 ``advance`` reads one workflow and starts every node that is ready. The signal
-path calls it each time that a job of the workflow ends.
+path calls it each time that a job of the workflow ends. ``show_jobs`` shows
+the state of the jobs in progress when a client reads the workflow.
 
 Three values of a node are only for this code, and no response has them:
 
@@ -13,17 +17,21 @@ Three values of a node are only for this code, and no response has them:
 
 ``advance`` writes to the node documents only, each one in a small transaction
 of its own. It does not lock the workflow, so a user can edit a node while a
-call is in progress. Each write tests the saved node first.
+call is in progress. Each write tests the saved node first. ``start_run``
+locks the workflow, as an edit of a user does.
 """
 
+import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import FastAPI
-from google.cloud.firestore import AsyncDocumentReference
+from fastapi import FastAPI, HTTPException
+from google.cloud.firestore import AsyncDocumentReference, AsyncTransaction
 from httpx import Response
+from starlette.routing import BaseRoute
+from starlette.status import HTTP_422_UNPROCESSABLE_CONTENT
 
 from api.auth import Owner
 from api.db.documents import firestore_client
@@ -34,14 +42,26 @@ from api.resources.inventories.schema import Inventory
 from api.resources.keys.schema import Access
 from api.resources.point_clouds.schema import PointCloud
 from api.resources.workflows.calls import call_as_owner
-from api.resources.workflows.schema import WorkflowNodeStatus, WorkflowResourceType
-from api.resources.workflows.storage import read_nodes, update_node_if, workflow_ref
+from api.resources.workflows.check import check_workflow
+from api.resources.workflows.schema import (
+    WorkflowNodeStatus,
+    WorkflowResourceType,
+    WorkflowStatus,
+)
+from api.resources.workflows.storage import (
+    edit_nodes,
+    read_nodes,
+    update_node,
+    update_node_if,
+    workflow_ref,
+)
 from api.resources.workflows.validate import (
     check_edge_fields,
     match_route,
     node_label,
 )
 from api.schema import JobError, JobStatus
+from api.tasks import skip_dispatch
 from lib.config import (
     EXPORTS_COLLECTION,
     FEATURES_COLLECTION,
@@ -49,6 +69,7 @@ from lib.config import (
     INVENTORIES_COLLECTION,
     POINT_CLOUDS_COLLECTION,
 )
+from lib.jobs import signal_workflow
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +96,124 @@ _COLLECTIONS = {
     WorkflowResourceType.export: EXPORTS_COLLECTION,
 }
 _FINAL_STATUSES = (JobStatus.completed, JobStatus.failed)
+
+
+async def start_run(
+    ref: AsyncDocumentReference,
+    domain_id: str,
+    routes: Sequence[BaseRoute],
+    owner_access: str,
+) -> tuple[dict, list[dict]]:
+    """Accept a run of a workflow, and add the signal that starts its nodes.
+
+    If the check finds problems, this raises a 422 with all of them and changes
+    nothing. Returns the changes of the workflow document, and all its nodes.
+
+    One transaction reads the nodes and writes them, so a write of ``advance``
+    to a node in between is not lost: Firestore lets only one of the two finish
+    first, and the other one reads the node again.
+    """
+
+    async def accept(
+        transaction: AsyncTransaction, now: datetime
+    ) -> tuple[datetime, list[dict]]:
+        nodes = await read_nodes(ref, transaction=transaction)
+        problems = await check_workflow(nodes, domain_id, routes)
+        if problems:
+            raise HTTPException(
+                status_code=HTTP_422_UNPROCESSABLE_CONTENT, detail=problems
+            )
+        changes = _run_changes(nodes, await _gone_results(nodes))
+        for node in nodes:
+            if node["id"] in changes:
+                update_node(ref, node["id"], changes[node["id"]], transaction)
+                node.update(changes[node["id"]])
+        return now, nodes
+
+    # advance acts for the owner, and the quotas need the kind of owner.
+    workflow = {"status": WorkflowStatus.started, "owner_access": owner_access}
+    workflow["modified_on"], nodes = await edit_nodes(ref, accept, workflow)
+
+    # The tests send the skip header and call the signal path themselves.
+    if not skip_dispatch.get():
+        await asyncio.to_thread(signal_workflow, {"workflow_id": ref.id})
+    return workflow, nodes
+
+
+def nodes_after(node_ids: Collection[str], nodes: list[dict]) -> set[str]:
+    """The IDs of every node that needs one of ``node_ids``.
+
+    A node needs another one directly, with an edge, or through other nodes.
+    """
+    after: set[str] = set()
+    found = set(node_ids)
+    while found:
+        found = {
+            node["id"]
+            for node in nodes
+            if node["id"] not in after
+            and any(edge["source_node_id"] in found for edge in node["edges"])
+        }
+        after |= found
+    return after
+
+
+async def _gone_results(nodes: list[dict]) -> set[str]:
+    """The IDs of the nodes whose result, or whose job, has no document.
+
+    One Firestore request reads all the documents. The read is not in the
+    transaction of Run, because that locks each result against its worker.
+    """
+    refs = {}
+    for node in nodes:
+        if node.get("job_resource_id"):
+            result = node["job_resource_type"], node["job_resource_id"]
+        elif node["status"] == WorkflowNodeStatus.completed:
+            result = node["resource_type"], node["resource_id"]
+        else:
+            continue
+        resource_type, resource_id = result
+        collection = firestore_client.collection(_COLLECTIONS[resource_type])
+        refs[node["id"]] = collection.document(resource_id)
+    if not refs:
+        return set()
+    existing = {
+        snapshot.reference.path
+        async for snapshot in firestore_client.get_all(list(refs.values()))
+        if snapshot.exists
+    }
+    return {node_id for node_id, ref in refs.items() if ref.path not in existing}
+
+
+def _run_changes(nodes: list[dict], gone: set[str]) -> dict[str, dict]:
+    """What Run changes on each node, by node ID. A node that stays is left out.
+
+    ``gone`` has the nodes whose result or job has no document. Run makes them
+    again. For a completed node, it also makes every node after it again.
+    """
+    lost = {
+        node["id"]
+        for node in nodes
+        if node["id"] in gone and node["status"] == WorkflowNodeStatus.completed
+    }
+    again = gone | nodes_after(lost, nodes)
+    changes = {}
+    for node in nodes:
+        # A job in progress and a finished result stay. So does a node that
+        # Run already accepted and that has no mark.
+        stays = (
+            node.get("job_resource_id")
+            or node["status"] == WorkflowNodeStatus.completed
+            or _not_started(node)
+        )
+        if node["id"] in again or not stays:
+            changes[node["id"]] = {
+                **NOT_STARTED,
+                **_status(WorkflowNodeStatus.pending),
+            }
+        if node["id"] in lost:
+            changes[node["id"]] |= {"resource_id": None, "resource_type": None}
+    return changes
 
 
 async def advance(app: FastAPI, workflow_id: str) -> bool:
@@ -116,6 +255,41 @@ async def advance(app: FastAPI, workflow_id: str) -> bool:
             elif await _change(ref, node, _not_started, {"call_started": True}):
                 over_job_limit |= await _start(app, ref, owner, node, nodes)
     return over_job_limit
+
+
+async def show_jobs(nodes: list[dict]) -> None:
+    """Show the state of each job in progress on its node. Nothing is saved.
+
+    A saved node stays ``pending`` while its job works. One Firestore request
+    reads the results of all the jobs. A job that ended shows what ``advance``
+    will save on its node.
+    """
+    with_job = [node for node in nodes if node.get("job_resource_id")]
+    if not with_job:
+        return
+    refs = [
+        firestore_client.collection(_COLLECTIONS[node["job_resource_type"]]).document(
+            node["job_resource_id"]
+        )
+        for node in with_job
+    ]
+    results = {
+        snapshot.reference.path: snapshot.to_dict() or {}
+        async for snapshot in firestore_client.get_all(refs)
+    }
+    for node, ref in zip(with_job, refs):
+        # A result that is gone, or still in the queue, changes nothing.
+        result = results.get(ref.path, {})
+        status = result.get("status")
+        if status == JobStatus.running:
+            node.update(status=status, progress=result.get("progress"))
+        elif status in _FINAL_STATUSES:
+            node.update(status=status, error=result.get("error"))
+            if status == JobStatus.completed:
+                node.update(
+                    resource_id=node["job_resource_id"],
+                    resource_type=node["job_resource_type"],
+                )
 
 
 def _not_started(node: dict) -> bool:

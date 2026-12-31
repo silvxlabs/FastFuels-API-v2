@@ -233,7 +233,9 @@ class WorkflowNode(CreateWorkflowNodeRequest):
             "not run since the last change. `paused`: it is ready, but `auto` "
             "is off. `pending`: its job is in the queue. `running`: its job is "
             "working. `completed`: its result is ready. `failed`: its call or "
-            "its job failed."
+            "its job failed. Only the response to a `GET` of one workflow "
+            "shows `running`. In the other responses, the node stays `pending` "
+            "until its job ends."
         ),
     )
     progress: JobProgress | None = Field(

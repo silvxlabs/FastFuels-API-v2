@@ -1,8 +1,8 @@
 """
 api/v2/resources/workflows/router.py
 
-Router for the Workflow resource. The workflow and node endpoints only save. The
-signal path starts the nodes that are ready.
+Router for the Workflow resource. The workflow and node endpoints only save. Run
+accepts the nodes, and the signal path starts the nodes that are ready.
 """
 
 import asyncio
@@ -26,7 +26,7 @@ from api.resources.workflows.examples import (
     CREATE_WORKFLOW_OPENAPI_EXAMPLES,
     UPDATE_WORKFLOW_OPENAPI_EXAMPLES,
 )
-from api.resources.workflows.run import advance
+from api.resources.workflows.run import advance, show_jobs, start_run
 from api.resources.workflows.schema import (
     MAX_NODES,
     CreateWorkflowNodeRequest,
@@ -360,7 +360,8 @@ async def get_workflow(
     """
     # Get Workflow Endpoint
 
-    Retrieves a workflow with all its nodes.
+    Retrieves a workflow with all its nodes. A node whose job is in progress
+    shows the status and the progress of that job at the time of the request.
 
     ## Path Parameters
 
@@ -378,6 +379,7 @@ async def get_workflow(
         domain_id=domain["id"],
     )
     nodes = await read_nodes(ref)
+    await show_jobs(nodes)
     return Workflow(**snapshot.to_dict(), node_counts=_count_nodes(nodes), nodes=nodes)
 
 
@@ -540,6 +542,74 @@ async def delete_workflow(
         domain_id=domain["id"],
     )
     await delete_workflow_documents(ref)
+
+
+@router.post(
+    "/{workflow_id}/run",
+    response_model=Workflow,
+    status_code=status.HTTP_200_OK,
+    summary="Run a workflow (preview)",
+)
+async def run_workflow(
+    request: Request,
+    domain: VerifiedDomain,
+    workflow_id: str,
+) -> Workflow:
+    """
+    # Run Workflow Endpoint
+
+    Starts the work of a workflow. The server makes the result of each node,
+    and a node starts when the results that it needs are ready. You do not have
+    to stay connected. The request has no body.
+
+    ## What Run Does
+
+    1. It checks every node. If it finds a problem, it starts nothing.
+    2. It sets each node that is `waiting`, `paused` or `failed` to `pending`.
+       A `pending` node starts by itself when its turn comes.
+    3. It answers at once. To follow the work, get the workflow again.
+
+    A `completed` node is not made again. The exception is a node whose result
+    was deleted: Run makes that result again, and then the result of each node
+    that needs it.
+
+    When the turn of a node with `auto` off comes, the node becomes `paused`.
+    To continue, set `auto` to true and run the workflow again.
+
+    You can run a workflow again at any time. A node that already started does
+    not start a second time.
+
+    ## Path Parameters
+
+    - **domain_id**: (string) The domain the workflow belongs to.
+    - **workflow_id**: (string) The unique identifier of the workflow.
+
+    ## Response
+
+    Returns the workflow with the status `started` and all its nodes.
+
+    ## Error Responses
+
+    - **404 Not Found**: The workflow does not exist or you do not have access.
+    - **422 Unprocessable Entity**: The check found problems, and nothing
+      started. `detail` is a list of all the problems. Each problem has `loc`,
+      `msg` and `type`. The `loc` starts with `"nodes"` and the ID of the node.
+      The rest says where the problem is in the node. For a problem of the path
+      or the body, it is the `loc` that the endpoint of the node gives, for
+      example `["nodes", "<node id>", "body", "resolution"]`. For a problem of
+      an edge, it is `"edges"` and the position of the edge.
+    """
+    ref, snapshot = await get_document_async(
+        WORKFLOWS_COLLECTION,
+        workflow_id,
+        owner_id=request.state.id,
+        domain_id=domain["id"],
+    )
+    changes, nodes = await start_run(
+        ref, domain["id"], request.app.routes, request.state.access
+    )
+    workflow = {**snapshot.to_dict(), **changes}
+    return Workflow(**workflow, node_counts=_count_nodes(nodes), nodes=nodes)
 
 
 @router.post(

@@ -70,6 +70,7 @@ class TestCanBeNode:
             # Workflows themselves
             "workflows",
             "workflows/{workflow_id}/nodes",
+            "workflows/{workflow_id}/run",
         }
 
 

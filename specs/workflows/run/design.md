@@ -21,6 +21,7 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 9. A finished result is always kept. A result that is still being made is deleted when its node is removed or edited, or when its workflow is deleted. Deleting the result stops its job.
 10. A run continues when the key that pressed Run is revoked or expires. The server acts for the owner, not for the key.
 11. When Run finds problems, it lists all of them in the list format that every endpoint already uses for a bad request: `detail` is a list, and each problem has `loc`, `msg` and `type`. The `loc` starts with `"nodes"` and the ID of the node. The rest is the `loc` that the endpoint of the node gives, for example `["nodes", "<node id>", "body", "resolution"]`.
+12. `waiting` means that the node waits for Run. `pending` means that Run accepted the node, and it starts by itself: its turn did not come yet, or its job is in the queue. No field and no status is added. This changes the meaning of the two statuses in #872 and in the API docs.
 
 ## How it works
 
@@ -29,7 +30,7 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 `POST /v2/domains/{domain_id}/workflows/{workflow_id}/run`, with no body.
 
 1. The API checks the workflow. If it finds problems, it answers 422 with the list and changes nothing.
-2. The API sets the workflow to `started` and marks every node that is not `completed` as "Run asked for this node".
+2. The API sets the workflow to `started` and sets every node that is `waiting`, `paused` or `failed` to `pending`.
 3. The API adds one signal to the queue and answers with the workflow.
 
 ### The signal
@@ -38,11 +39,11 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 
 1. The API reads the workflow and its nodes.
 2. For each node with a job in progress, the API reads the result. If the job ended, it copies the final status to the node.
-3. A node is ready when Run asked for it, it is `waiting`, and every node that it needs is `completed`. If its auto is off, it becomes `paused`.
-4. For each ready node, one Firestore transaction changes it from `waiting` to `pending`. If two signals arrive together, only one of them makes the change.
+3. A node is ready when it is `pending`, its call was not started yet, and every node that it needs is `completed`. If its auto is off, it becomes `paused`.
+4. For each ready node, one Firestore transaction marks the node as started. If two signals arrive together, only one of them makes the mark.
 5. The API fills the edges with the IDs of the needed results. Then it makes the create call inside its own process, as the owner.
 6. The API saves the ID of the new result on the node. If the endpoint rejects the call, the node is `failed` with the reason.
-7. If a create call answers "too many jobs", the node goes back to `waiting` and the path answers 429. The queue then sends the signal again. The first wait is 60 s, and the waits grow to 5 minutes. After 1 hour the queue stops.
+7. If a create call answers "too many jobs", the API removes the mark, the node stays `pending`, and the path answers 429. The queue then sends the signal again. The first wait is 60 s, and the waits grow to 5 minutes. After 1 hour the queue stops.
 
 ### When a job ends
 
@@ -67,7 +68,7 @@ These four values are new. None of them is in an API response.
 |---|---|
 | Result | The ID of the workflow that made it |
 | Workflow | Whether the owner is a user or an application. Quotas need it. It is saved at Run. |
-| Node | Whether Run asked for this node |
+| Node | The mark that the call of this node was started |
 | Node | The ID of the result that is still being made |
 
 ## When things go wrong
@@ -86,8 +87,8 @@ These cases stop the workflow until Run is pressed:
 
 | Case | What happens |
 |---|---|
-| A signal fails for more than 1 hour, because of "too many jobs" or because the API has an error | The queue stops sending it. The ready nodes stay `waiting`. |
-| A worker cannot add the signal in any of its 4 calls | The result is finished, but its node is not updated, and the nodes after it stay `waiting`. |
+| A signal fails for more than 1 hour, because of "too many jobs" or because the API has an error | The queue stops sending it. The ready nodes stay `pending` and do not start. |
+| A worker cannot add the signal in any of its 4 calls | The result is finished, but its node is not updated, and the nodes after it stay `pending` and do not start. |
 
 Run does not repair this case:
 
@@ -124,5 +125,4 @@ The maintainer did not decide these.
 
 | # | Question | Recommended answer |
 |---|---|---|
-| 7 | How does a client tell a `waiting` node that needs Run from one that starts by itself? | Show the "Run asked for this node" value on each node. |
-| 9 | The API stops after it marks a node `pending` and before it saves the ID of the result. Is there repair code? | No. The node stays `pending` until the next Run puts it back to `waiting`. |
+| 9 | The API stops after it marks a node as started and before it saves the ID of the result. Is there repair code? | No. The node stays `pending` and does not start. The next Run removes the mark, and the node starts. |

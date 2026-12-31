@@ -100,8 +100,8 @@ class _InventorySchema(DataFrameModel):
     crown_radius: Series[float] | None = Field(
         gt=0, le=MAX_CROWN_RADIUS_M, nullable=True
     )
-    # No upper limit; `lt` rejects infinity.
-    live_fuel_moisture: Series[float] | None = Field(gt=0, lt=math.inf, nullable=True)
+    # Percent of dry weight. Same range as the API's modification rules.
+    live_fuel_moisture: Series[float] | None = Field(ge=10, le=1000, nullable=True)
 
     @dataframe_check(error="crown_base_height must not exceed height")
     def crown_base_height_at_most_height(cls, df: pd.DataFrame) -> pd.Series:

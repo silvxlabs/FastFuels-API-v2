@@ -125,8 +125,13 @@ async def create_canopy_lfmc_grid(
     """
     # Create Canopy Live Fuel Moisture Grid
 
-    Sets the live fuel moisture content of the canopy, in percent: the mass of
-    water in live foliage divided by the dry mass of that foliage.
+    Sets the live fuel moisture content of the canopy: the mass of water in live
+    foliage, as a percent of the oven-dry mass of that foliage.
+
+    `(wet weight - dry weight) / dry weight * 100`
+
+    For example, foliage that weighs 220 g wet and 100 g dry has a live fuel
+    moisture of 120 %.
 
     Reads a completed 3D canopy grid and creates a new 3D grid on the same
     voxels, with one band: `fuel_moisture.live` (%). The canopy grid does not

@@ -58,7 +58,7 @@ def can_be_node(route: APIRoute) -> bool:
     )
 
 
-def _match_route(
+def match_route(
     path: str, routes: Iterable[BaseRoute]
 ) -> tuple[APIRoute, dict[str, str]] | None:
     """The route that a ``POST`` to ``path`` reaches, and its path parameters."""
@@ -83,7 +83,7 @@ def check_path(
             f"{node}: the path {path!r} can hold only letters, digits, '-', '_', "
             "'/' and names in braces."
         )
-    match = _match_route(path, routes)
+    match = match_route(path, routes)
     if match is None or not can_be_node(match[0]):
         _reject(
             f"{node}: the path {path!r} cannot be a node. A node must be a POST "
@@ -157,13 +157,20 @@ def _is_position(part: str) -> bool:
 
 
 def check_edge_fields(
-    node: str, parameters: dict[str, str], body: dict, edges: list[dict]
-) -> None:
-    """Check that each edge has a free place to fill.
+    node: str,
+    parameters: dict[str, str],
+    body: dict,
+    edges: list[dict],
+    values: dict[str, Any] | None = None,
+) -> dict:
+    """Check that each edge has a free place to fill, and return the filled body.
 
     Fills a copy of the body in field order, so edges that build a list together
     are accepted in any order. An edge that names a path parameter fills the path
     instead, so the path must hold that name in braces.
+
+    ``values`` gives the value that fills each field. A field that is not in it
+    gets a stand-in.
     """
     fields = [edge["field"] for edge in edges]
     for field in fields:
@@ -176,13 +183,15 @@ def check_edge_fields(
                 "name in braces in the path."
             )
 
+    values = values or {}
     filled = deepcopy(body)
     for field in sorted(set(fields) - parameters.keys(), key=_field_order):
-        _fill(node, filled, field)
+        _fill(node, filled, field, values.get(field, _FILLED))
+    return filled
 
 
-def _fill(node: str, body: dict, field: str) -> None:
-    """Put a stand-in value at the dotted path ``field``, or reject the field."""
+def _fill(node: str, body: dict, field: str, value: Any) -> None:
+    """Put ``value`` at the dotted path ``field``, or reject the field."""
     parts = field.split(".")
     if "" in parts:
         _reject(f"{node}: the edge field {field!r} has an empty name.")
@@ -193,7 +202,7 @@ def _fill(node: str, body: dict, field: str) -> None:
         is_last = i == len(parts) - 1
         # The value that fills a new place: what the rest of the field needs.
         if is_last:
-            new = _FILLED
+            new = value
         else:
             new = [] if _is_position(parts[i + 1]) else {}
 

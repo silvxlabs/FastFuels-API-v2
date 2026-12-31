@@ -218,6 +218,16 @@ class TestCheckEdgeFields:
         self.check(body, ["modifications.0.conditions.0.feature_id"])
         assert body == {"modifications": [{"conditions": [{}]}]}
 
+    def test_returns_the_body_with_the_given_values(self):
+        body = {"topography": {"band": "elevation"}}
+        edges = [edge("topography.grid_id"), edge("ids.0"), edge("inventory_id")]
+        values = {"topography.grid_id": "5d0c", "ids.0": "77ab"}
+        parameters = {"inventory_id": "{inventory_id}"}
+        assert check_edge_fields(NODE, parameters, body, edges, values) == {
+            "topography": {"band": "elevation", "grid_id": "5d0c"},
+            "ids": ["77ab"],
+        }
+
     @pytest.mark.parametrize("value", ["x", None, {}, []])
     def test_rejects_a_field_that_the_body_has(self, value):
         detail = self.reject({"source_grid_id": value}, ["source_grid_id"])

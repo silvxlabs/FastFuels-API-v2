@@ -157,6 +157,17 @@ class TestDuetCalibration:
         assert calibration.fuel_depth is None
         assert calibration.fuel_moisture is None
 
+    @pytest.mark.parametrize("fuel_type", ["litter", "all"])
+    def test_moisture_target_for_combined_fuel_types_is_refused(self, fuel_type):
+        target = {fuel_type: {"method": "constant", "value": 8.0}}
+        with pytest.raises(ValidationError, match="fuel_moisture has no target for"):
+            DuetCalibration(fuel_moisture=target)
+        DuetCalibration(fuel_load=target, fuel_depth=target)
+
+    @pytest.mark.parametrize("fuel_type", ["grass", "coniferous", "deciduous"])
+    def test_moisture_target_for_one_fuel_type_is_accepted(self, fuel_type):
+        DuetCalibration(fuel_moisture={fuel_type: {"method": "constant", "value": 8.0}})
+
 
 class TestCreateDuetRequest:
     def test_minimal_request(self):

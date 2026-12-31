@@ -7,8 +7,11 @@ error types in `treevox.errors`.
 
 Retry semantics (via `X-CloudTasks-TaskRetryCount`):
 - First attempt processes normally.
-- Any retry attempt marks the grid as failed and returns 200 so Cloud Tasks
-  stops retrying.
+- A retry of a grid still "pending" processes it: the first attempt never ran.
+- A retry of a grid in "running" marks it failed: the first attempt died.
+- A retry of a finished grid does nothing.
+
+The rule is `lib.jobs.retry_action`.
 """
 
 from __future__ import annotations

@@ -17,6 +17,7 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 5. There is no timer. When the API answers "too many jobs", the queue sends the signal again, for 1 hour at most.
 6. Run is accepted while a hand edit of a result is still in progress. The nodes after that result wait for the edit, then start. If the edit fails, the node of that result is `failed`. This replaces the last item of "The check before a run" in #872.
 7. A rerun that replaces a result that was edited by hand has no special rule. The setting `keep_old_results` decides whether the old result is kept.
+8. A copy of a grid or of an inventory cannot be a node in the first version. No worker makes a copy, so nothing sends a signal when it ends. Saving a workflow with a copy node is rejected. This changes what #871 accepts today.
 
 ## How it works
 
@@ -120,7 +121,6 @@ The maintainer did not decide these.
 
 | # | Question | Recommended answer |
 |---|---|---|
-| 3 | Can a grid copy or an inventory copy be a node? #871 allows it today. | Leave copies out of the first version. |
 | 4 | A node is removed while its job runs. What happens to the job? | Nothing. The job finishes, and the result is kept, as the API docs say today. |
 | 5 | The owner's API key is revoked or expires during a run. Does the run continue? | Yes, like any job that is already queued. |
 | 6 | What is the format of the list of problems that Run returns? | The list format of FastAPI (`loc`, `msg`, `type`). The webapp reads it today. |

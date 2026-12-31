@@ -247,7 +247,7 @@ async def apply_modifications(
         return {**inventory_data, **update}
 
     inventory_data = await _append_pending(firestore_client.transaction())
-    await note_hand_edit(inventory_data)
+    await note_hand_edit(request, inventory_data)
 
     # The task name embeds the fresh checksum: Cloud Tasks tombstones reused
     # task names, so re-using the bare inventory_id (the create task's name)

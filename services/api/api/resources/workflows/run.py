@@ -9,6 +9,8 @@ path calls it each time that a job of the workflow ends. ``show_jobs`` shows
 the state of the jobs in progress when a client reads the workflow.
 
 ``set_back`` and ``note_hand_edit`` are for what a user changes after a run.
+``delete_result`` and ``delete_unfinished`` delete the results that a workflow
+does not keep.
 
 Three values of a node are only for this code, and no response has them:
 
@@ -25,18 +27,19 @@ locks the workflow, as an edit of a user does.
 
 import asyncio
 import logging
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from google.cloud.firestore import AsyncDocumentReference, AsyncTransaction
 from httpx import Response
 from starlette.routing import BaseRoute
-from starlette.status import HTTP_422_UNPROCESSABLE_CONTENT
+from starlette.status import HTTP_404_NOT_FOUND, HTTP_422_UNPROCESSABLE_CONTENT
 
 from api.auth import Owner
 from api.db.documents import firestore_client
+from api.dependencies import API_PREFIX
 from api.resources.exports.schema import Export
 from api.resources.features.schema import Feature
 from api.resources.grids.schema import Grid
@@ -99,7 +102,80 @@ _COLLECTIONS = {
     WorkflowResourceType.pointcloud: POINT_CLOUDS_COLLECTION,
     WorkflowResourceType.export: EXPORTS_COLLECTION,
 }
+# The path of each type, after the prefix, for one result. An export has no
+# domain in its path.
+_RESULT_PATHS = {
+    WorkflowResourceType.grid: "domains/{domain_id}/grids/{resource_id}",
+    WorkflowResourceType.inventory: "domains/{domain_id}/inventories/{resource_id}",
+    WorkflowResourceType.feature: "domains/{domain_id}/features/{resource_id}",
+    WorkflowResourceType.pointcloud: "domains/{domain_id}/pointclouds/{resource_id}",
+    WorkflowResourceType.export: "exports/{resource_id}",
+}
 _FINAL_STATUSES = (JobStatus.completed, JobStatus.failed)
+_IN_PROGRESS_STATUSES = (JobStatus.pending, JobStatus.running)
+
+
+def request_owner(request: Request) -> Owner:
+    """The owner that a request of a user acts for."""
+    return Owner(request.state.id, request.state.access, request.state.is_guest)
+
+
+def jobs_of(nodes: Iterable[dict]) -> list[tuple[str, str]]:
+    """The type and the ID of the result of each job in progress of ``nodes``."""
+    return [
+        (node["job_resource_type"], node["job_resource_id"])
+        for node in nodes
+        if node.get("job_resource_id")
+    ]
+
+
+async def delete_result(
+    app: FastAPI, owner: Owner, domain_id: str, resource_type: str, resource_id: str
+) -> None:
+    """Delete one result as ``owner``, with the delete endpoint of its type.
+
+    No error leaves this function, because the change that made the result
+    unwanted is already saved. A failed delete is logged, and the result stays.
+    A result that is already gone is not an error.
+    """
+    try:
+        path = _RESULT_PATHS[resource_type].format(
+            domain_id=domain_id, resource_id=resource_id
+        )
+        response = await call_as_owner(
+            app, "DELETE", f"{API_PREFIX}/{path}", owner=owner
+        )
+    except Exception:
+        logger.exception("Could not delete the %s %s", resource_type, resource_id)
+        return
+    if not response.is_success and response.status_code != HTTP_404_NOT_FOUND:
+        logger.error(
+            "Could not delete the %s %s: %s %s",
+            resource_type,
+            resource_id,
+            response.status_code,
+            response.text,
+        )
+
+
+async def delete_unfinished(
+    app: FastAPI, owner: Owner, domain_id: str, jobs: Iterable[tuple[str, str]]
+) -> None:
+    """Delete the result of each job in ``jobs`` that did not end.
+
+    ``jobs`` are jobs that no node points to now. A result that is still
+    ``pending`` or ``running`` is deleted, and its worker then stops. A result
+    that is ``completed`` or ``failed`` is finished, so it is kept. No error
+    leaves this function.
+    """
+    for resource_type, resource_id in jobs:
+        try:
+            result = await _read_result(resource_type, resource_id)
+        except Exception:
+            logger.exception("Could not read the %s %s", resource_type, resource_id)
+            continue
+        if result.get("status") in _IN_PROGRESS_STATUSES:
+            await delete_result(app, owner, domain_id, resource_type, resource_id)
 
 
 async def start_run(
@@ -107,11 +183,12 @@ async def start_run(
     domain_id: str,
     routes: Sequence[BaseRoute],
     owner_access: str,
-) -> tuple[dict, list[dict]]:
+) -> tuple[dict, list[dict], list[tuple[str, str]]]:
     """Accept a run of a workflow, and add the signal that starts its nodes.
 
     If the check finds problems, this raises a 422 with all of them and changes
-    nothing. Returns the changes of the workflow document, and all its nodes.
+    nothing. Returns the changes of the workflow document, all its nodes, and
+    the jobs that Run dropped (see ``_run_changes``).
 
     One transaction reads the nodes and writes them, so a write of ``advance``
     to a node in between is not lost: Firestore lets only one of the two finish
@@ -120,7 +197,7 @@ async def start_run(
 
     async def accept(
         transaction: AsyncTransaction, now: datetime
-    ) -> tuple[datetime, list[dict]]:
+    ) -> tuple[datetime, list[dict], list[tuple[str, str]]]:
         nodes = await read_nodes(ref, transaction=transaction)
         problems = await check_workflow(nodes, domain_id, routes)
         if problems:
@@ -128,20 +205,21 @@ async def start_run(
                 status_code=HTTP_422_UNPROCESSABLE_CONTENT, detail=problems
             )
         changes = _run_changes(nodes, await _gone_results(nodes))
+        dropped = jobs_of(node for node in nodes if node["id"] in changes)
         for node in nodes:
             if node["id"] in changes:
                 update_node(ref, node["id"], changes[node["id"]], transaction)
                 node.update(changes[node["id"]])
-        return now, nodes
+        return now, nodes, dropped
 
     # advance acts for the owner, and the quotas need the kind of owner.
     workflow = {"status": WorkflowStatus.started, "owner_access": owner_access}
-    workflow["modified_on"], nodes = await edit_nodes(ref, accept, workflow)
+    workflow["modified_on"], nodes, dropped = await edit_nodes(ref, accept, workflow)
 
     # The tests send the skip header and call the signal path themselves.
     if not skip_dispatch.get():
         await asyncio.to_thread(signal_workflow, {"workflow_id": ref.id})
-    return workflow, nodes
+    return workflow, nodes, dropped
 
 
 def nodes_after(node_ids: Collection[str], nodes: list[dict]) -> set[str]:
@@ -175,8 +253,9 @@ def set_back(
     as the transaction read them, and each changed one is updated in place.
 
     Returns the type and the ID of the result of each job that was in progress.
-    No node points to these results now. If the transaction runs again, only
-    the list of the last time is true.
+    No node points to these results now, so the caller gives them to
+    ``delete_unfinished`` after the transaction. If the transaction runs again,
+    only the list of the last time is true.
     """
     dropped = []
     for node in nodes:
@@ -204,11 +283,12 @@ def set_back(
     return dropped
 
 
-async def note_hand_edit(result: dict) -> None:
+async def note_hand_edit(request: Request, result: dict) -> None:
     """Tell the workflow that made ``result`` that a user edited it by hand.
 
     The node of the result gets ``edited``, and the nodes after it go back to
     ``waiting``. The edit is already saved, so no error leaves this function.
+    ``request`` is the request of the edit.
     """
     workflow_id = result.get("workflow_id")
     if not workflow_id:
@@ -219,19 +299,25 @@ async def note_hand_edit(result: dict) -> None:
     def made_by(nodes: list[dict]) -> set[str]:
         return {node["id"] for node in nodes if node.get("resource_id") == result["id"]}
 
-    async def mark(transaction: AsyncTransaction, now: datetime) -> None:
+    async def mark(
+        transaction: AsyncTransaction, now: datetime
+    ) -> list[tuple[str, str]]:
         nodes = await read_nodes(ref, fields, transaction)
         edited = made_by(nodes)
         for node_id in edited:
             changes = {"edited": True, "modified_on": now}
             update_node(ref, node_id, changes, transaction)
-        set_back(ref, nodes, nodes_after(edited, nodes), transaction, now)
+        return set_back(ref, nodes, nodes_after(edited, nodes), transaction, now)
 
     try:
         # An edit locks the workflow, so first look without one. Most of the
         # old results have no node.
         if made_by(await read_nodes(ref, ["id", "resource_id"])):
-            await edit_nodes(ref, mark)
+            dropped = await edit_nodes(ref, mark)
+            # The workflow is in the domain of the result that its node made.
+            await delete_unfinished(
+                request.app, request_owner(request), result["domain_id"], dropped
+            )
     except Exception:
         logger.exception(
             "Workflow %s: could not save the hand edit of %s", workflow_id, result["id"]
@@ -269,7 +355,9 @@ def _run_changes(nodes: list[dict], gone: set[str]) -> dict[str, dict]:
     """What Run changes on each node, by node ID. A node that stays is left out.
 
     ``gone`` has the nodes whose result or job has no document. Run makes them
-    again. For a completed node, it also makes every node after it again.
+    again. For a completed node, it also makes every node after it again. A
+    node that is made again loses its job, and the caller deletes the result of
+    that job if it did not end.
     """
     lost = {
         node["id"]
@@ -319,7 +407,7 @@ async def advance(app: FastAPI, workflow_id: str) -> bool:
     nodes = {node["id"]: node for node in await read_nodes(ref)}
 
     for node in nodes.values():
-        await _end_job(ref, node)
+        await _end_job(app, ref, owner, workflow, node)
 
     over_job_limit = False
     tried: set[str] = set()
@@ -340,7 +428,7 @@ async def advance(app: FastAPI, workflow_id: str) -> bool:
                 )
             # Of two signals that arrive together, only one makes the mark.
             elif await _change(ref, node, _not_started, {"call_started": True}):
-                over_job_limit |= await _start(app, ref, owner, node, nodes)
+                over_job_limit |= await _start(app, ref, owner, workflow, node, nodes)
     return over_job_limit
 
 
@@ -449,35 +537,41 @@ async def _read_result(resource_type: str | None, resource_id: str | None) -> di
 
 
 async def _take_result(
+    app: FastAPI,
     ref: AsyncDocumentReference,
+    owner: Owner,
+    workflow: dict,
     node: dict,
     condition: Callable[[dict], bool],
     resource_type: str,
     result: dict,
 ) -> None:
-    """Give a node the final status of its job, and its result if it completed."""
+    """Give a node the final status of its job, and its result if it completed.
+
+    The old result of the node stays until the node has the new one. Then it
+    is deleted, unless the workflow keeps its old results.
+    """
     changes = {**NOT_STARTED, **_status(result["status"], result.get("error"))}
-    # Task 7 decides what happens to the result that the new one replaces.
-    replaced_resource_id = None
+    old_type, old_id = None, None
     if result["status"] == JobStatus.completed:
-        replaced_resource_id = node["resource_id"]
+        old_type, old_id = node["resource_type"], node["resource_id"]
         changes |= {
             "resource_id": result["id"],
             "resource_type": resource_type,
             "edited": False,
         }
-    if await _change(ref, node, condition, changes) and replaced_resource_id:
-        logger.info(
-            "Workflow %s, node %s: the %s %s replaced %s",
-            ref.id,
-            node["id"],
-            resource_type,
-            result["id"],
-            replaced_resource_id,
-        )
+    took = await _change(ref, node, condition, changes)
+    if took and old_id and not workflow.get("keep_old_results"):
+        await delete_result(app, owner, workflow["domain_id"], old_type, old_id)
 
 
-async def _end_job(ref: AsyncDocumentReference, node: dict) -> None:
+async def _end_job(
+    app: FastAPI,
+    ref: AsyncDocumentReference,
+    owner: Owner,
+    workflow: dict,
+    node: dict,
+) -> None:
     """If the job of a node ended, copy its final status to the node."""
     job_id = node.get("job_resource_id")
     if not job_id:
@@ -485,7 +579,9 @@ async def _end_job(ref: AsyncDocumentReference, node: dict) -> None:
     resource_type = node["job_resource_type"]
     result = await _read_result(resource_type, job_id)
     if result.get("status") in _FINAL_STATUSES:
-        await _take_result(ref, node, _has_job(job_id), resource_type, result)
+        await _take_result(
+            app, ref, owner, workflow, node, _has_job(job_id), resource_type, result
+        )
 
 
 async def _results_completed(
@@ -518,6 +614,7 @@ async def _start(
     app: FastAPI,
     ref: AsyncDocumentReference,
     owner: Owner,
+    workflow: dict,
     node: dict,
     nodes: dict[str, dict],
 ) -> bool:
@@ -559,20 +656,24 @@ async def _start(
     result = response.json()
     resource_type = _RESULT_TYPES[route.response_model]
     if result["status"] in _FINAL_STATUSES:
-        await _take_result(ref, node, _call_in_progress, resource_type, result)
+        await _take_result(
+            app, ref, owner, workflow, node, _call_in_progress, resource_type, result
+        )
     elif not await _change(
         ref,
         node,
         _call_in_progress,
         {"job_resource_id": result["id"], "job_resource_type": resource_type},
     ):
-        logger.warning(
-            "Workflow %s, node %s: the node changed during its create call, so "
-            "no node points to the %s %s",
+        # A user removed the node, or set it back, during its create call. No
+        # node points to the new job.
+        logger.info(
+            "Workflow %s, node %s: the node changed during its create call",
             ref.id,
             node["id"],
-            resource_type,
-            result["id"],
+        )
+        await delete_unfinished(
+            app, owner, workflow["domain_id"], [(resource_type, result["id"])]
         )
     return False
 

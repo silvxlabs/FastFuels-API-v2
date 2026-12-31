@@ -258,7 +258,7 @@ async def apply_grid_modifications(
         return {**grid_data, **update}
 
     grid_data = await _append_pending(firestore_client.transaction())
-    await note_hand_edit(grid_data)
+    await note_hand_edit(request, grid_data)
 
     # The task name embeds the fresh checksum: Cloud Tasks tombstones reused
     # task names, so re-using the bare grid_id (the create task's name) would

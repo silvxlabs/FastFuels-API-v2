@@ -259,13 +259,9 @@ class TestGoneResults:
         grids = {grid["id"] for grid in env.results(workflow_id)}
         assert grids == {new["grid"]["resource_id"], old["other"]["resource_id"]}
         assert new["export"]["resource_id"] != old["export"]["resource_id"]
-        exports = {e["id"]: e for e in env.results(workflow_id, "export")}
-        # This task deletes no result, so the old export is still there.
-        assert exports.keys() == {
-            old["export"]["resource_id"],
-            new["export"]["resource_id"],
-        }
-        new_export = exports[new["export"]["resource_id"]]
+        # The new export replaced the old one, which is deleted.
+        [new_export] = env.results(workflow_id, "export")
+        assert new_export["id"] == new["export"]["resource_id"]
         assert new_export["source"]["grid_id"] == new["grid"]["resource_id"]
 
     def test_job_of_a_node_after_a_deleted_result_is_dropped(self, env):

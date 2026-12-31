@@ -29,7 +29,10 @@ from api.resources.workflows.examples import (
 from api.resources.workflows.run import (
     SET_BACK_FIELDS,
     advance,
+    delete_unfinished,
+    jobs_of,
     nodes_after,
+    request_owner,
     set_back,
     show_jobs,
     start_run,
@@ -308,9 +311,9 @@ async def create_workflow(
     ## Which Calls Can Be Nodes
 
     Any `POST` that makes one new resource in this domain. File uploads,
-    GeoJSON uploads, creating a domain, and calls that change an existing
-    resource (such as modifications) cannot be nodes. Upload files first, and
-    use the ID of the uploaded resource.
+    GeoJSON uploads, copies (`duplicate`), creating a domain, and calls that
+    change an existing resource (such as modifications) cannot be nodes. Upload
+    files first, and use the ID of the uploaded resource.
 
     ## Response
 
@@ -443,8 +446,8 @@ async def update_workflow(
     - **A node with an `id`** stays. It keeps its `id` and its result, and takes
       the values in the request.
     - **A node without an `id`** is new. It can have a `temp_id`.
-    - **A saved node that is not in the list** is removed. The resource that it
-      made is kept.
+    - **A saved node that is not in the list** is removed. Its finished result
+      is kept.
 
     Write each node in full, with the same fields as in
     `POST /v2/domains/{domain_id}/workflows`. A field that you leave out gets
@@ -464,6 +467,9 @@ async def update_workflow(
     and each node that needs it go back to `waiting`. A change of the other
     fields, such as `name`, sets no node back. A node that goes back keeps its
     result until a new one is ready. To make the new results, run the workflow.
+
+    Finished results are kept. If a node that goes back or is removed has a job
+    in progress, the result of that job is deleted, which stops the job.
 
     ## Response
 
@@ -500,7 +506,7 @@ async def update_workflow(
 
         async def replace(
             transaction: AsyncTransaction, now: datetime
-        ) -> tuple[datetime, list[dict]]:
+        ) -> tuple[datetime, list[dict], list[tuple[str, str]]]:
             saved = {
                 node["id"]: node
                 for node in await read_nodes(ref, transaction=transaction)
@@ -522,15 +528,23 @@ async def update_workflow(
                     node = _new_node(node, now)
                     create_node(ref, node, transaction)
                 nodes.append(node)
-            for node_id in saved.keys() - sent_ids:
+            removed = saved.keys() - sent_ids
+            for node_id in removed:
                 delete_node(ref, node_id, transaction)
             # A node that needed a removed node has new edges, so it is in
             # made_differently too.
             again = made_differently | nodes_after(made_differently, nodes)
-            set_back(ref, nodes, again, transaction, now)
-            return now, nodes
+            dropped = set_back(ref, nodes, again, transaction, now)
+            # A removed node is not set back, so its job is not in that list.
+            dropped += jobs_of(saved[node_id] for node_id in removed)
+            return now, nodes, dropped
 
-        update_data["modified_on"], nodes = await edit_nodes(ref, replace, update_data)
+        update_data["modified_on"], nodes, dropped = await edit_nodes(
+            ref, replace, update_data
+        )
+        await delete_unfinished(
+            request.app, request_owner(request), domain["id"], dropped
+        )
 
     workflow = {**snapshot.to_dict(), **update_data}
     return Workflow(**workflow, node_counts=_count_nodes(nodes), nodes=nodes)
@@ -549,8 +563,9 @@ async def delete_workflow(
     """
     # Delete Workflow Endpoint
 
-    Permanently deletes a workflow and its nodes. The resources that the nodes
-    made are kept: delete them separately.
+    Permanently deletes a workflow and its nodes. The finished results of the
+    nodes are kept: delete them separately. The result of a job that is still
+    in progress is deleted, which stops the job.
 
     ## Path Parameters
 
@@ -567,7 +582,10 @@ async def delete_workflow(
         owner_id=request.state.id,
         domain_id=domain["id"],
     )
-    await delete_workflow_documents(ref)
+    nodes = await delete_workflow_documents(ref)
+    await delete_unfinished(
+        request.app, request_owner(request), domain["id"], jobs_of(nodes)
+    )
 
 
 @router.post(
@@ -598,6 +616,8 @@ async def run_workflow(
     A `completed` node is not made again. The exception is a node whose result
     was deleted: Run makes that result again, and then the result of each node
     that needs it.
+    If one of those nodes has a job in progress, the result of that job is
+    deleted, which stops the job.
 
     When the turn of a node with `auto` off comes, the node becomes `paused`.
     To continue, set `auto` to true and run the workflow again.
@@ -631,9 +651,10 @@ async def run_workflow(
         owner_id=request.state.id,
         domain_id=domain["id"],
     )
-    changes, nodes = await start_run(
+    changes, nodes, dropped = await start_run(
         ref, domain["id"], request.app.routes, request.state.access
     )
+    await delete_unfinished(request.app, request_owner(request), domain["id"], dropped)
     workflow = {**snapshot.to_dict(), **changes}
     return Workflow(**workflow, node_counts=_count_nodes(nodes), nodes=nodes)
 
@@ -732,6 +753,9 @@ async def update_workflow_node(
     `name`, sets no node back. A node that goes back keeps its result until a
     new one is ready. To make the new results, run the workflow.
 
+    Finished results are kept. If a node that goes back has a job in progress,
+    the result of that job is deleted, which stops the job.
+
     ## Path Parameters
 
     - **domain_id**: (string) The domain the workflow belongs to.
@@ -773,7 +797,9 @@ async def update_workflow_node(
     )
     update_data = body.model_dump(exclude_none=True)
 
-    async def change(transaction: AsyncTransaction, now: datetime) -> dict:
+    async def change(
+        transaction: AsyncTransaction, now: datetime
+    ) -> tuple[dict, list[tuple[str, str]]]:
         old = await read_node(ref, node_id, transaction)
         node = {**old, **update_data, "modified_on": now}
         label = node_label(node)
@@ -789,12 +815,15 @@ async def update_workflow_node(
             check_sources(label, node["edges"], {other["id"] for other in nodes})
             check_loops(nodes, [node_label(other) for other in nodes])
         update_node(ref, node_id, {**update_data, "modified_on": now}, transaction)
+        dropped = []
         if made_differently:
             again = {node_id} | nodes_after({node_id}, nodes)
-            set_back(ref, nodes, again, transaction, now)
-        return node
+            dropped = set_back(ref, nodes, again, transaction, now)
+        return node, dropped
 
-    return WorkflowNode(**await edit_nodes(ref, change))
+    node, dropped = await edit_nodes(ref, change)
+    await delete_unfinished(request.app, request_owner(request), domain["id"], dropped)
+    return WorkflowNode(**node)
 
 
 @router.delete(
@@ -811,12 +840,15 @@ async def delete_workflow_node(
     """
     # Delete Workflow Node Endpoint
 
-    Removes one node from a workflow. The resource that the node made is kept:
+    Removes one node from a workflow. The finished result of the node is kept:
     delete it separately.
 
     You can remove a node that other nodes need. Those nodes keep their edges to
     the removed node until you change them. Each node that needs the removed
     node goes back to `waiting`, and keeps its result.
+
+    If the removed node, or a node that goes back, has a job in progress, the
+    result of that job is deleted, which stops the job.
 
     ## Path Parameters
 
@@ -836,13 +868,18 @@ async def delete_workflow_node(
         domain_id=domain["id"],
     )
 
-    async def remove(transaction: AsyncTransaction, now: datetime) -> None:
-        await read_node(ref, node_id, transaction)
+    async def remove(
+        transaction: AsyncTransaction, now: datetime
+    ) -> list[tuple[str, str]]:
+        removed = await read_node(ref, node_id, transaction)
         nodes = await read_nodes(ref, SET_BACK_FIELDS, transaction)
         delete_node(ref, node_id, transaction)
-        set_back(ref, nodes, nodes_after({node_id}, nodes), transaction, now)
+        after = nodes_after({node_id}, nodes)
+        # The removed node is not set back, so its job is not in that list.
+        return jobs_of([removed]) + set_back(ref, nodes, after, transaction, now)
 
-    await edit_nodes(ref, remove)
+    dropped = await edit_nodes(ref, remove)
+    await delete_unfinished(request.app, request_owner(request), domain["id"], dropped)
 
 
 @signal_router.post(

@@ -21,8 +21,9 @@ behind the code.
 - **A list of nodes replaces the saved nodes.** `PATCH` of a workflow takes the complete new list, so one change of the
   user that touches several nodes is one request, and it is saved as a whole or not at all. Nodes are matched by `id`.
   Only the fields that differ are written (`node_changes` in `storage.py`), so a node that is sent again with no change
-  keeps its document, its status and its result. The last of two lists wins: there is no check that the client read the
-  newest version.
+  gets no write. There is one exception. If a node before it is removed, or gets another `path`, `body` or `edges`, the
+  node goes back to `waiting` (see "Changes after a run"). The last of two lists wins: there is no check that the
+  client read the newest version.
 - **A lost transaction is tried again.** When changes arrive together, Firestore stops some of them. The client library
   repeats only the ones that lose at the commit, and without a pause, so `_run_transaction` adds a retry with a pause.
 - **The routes of the app decide which calls can be nodes** (`can_be_node` in `validate.py`), not a list. A new `POST`
@@ -115,8 +116,9 @@ other answers do not make this read, so they show `pending`.
 
 `advance` writes each node in a small transaction of its own, not through `edit_nodes`. A user can thus change a node
 while a create call is in progress. Each write tests the saved node first, so a node that the user removed or set back
-to `waiting` is not written. Run locks the workflow, as an edit of a user does. It reads and writes the nodes in one
-transaction, so a write of `advance` in between is not lost.
+to `waiting` is not written. If that happens during the create call of the node, `advance` deletes the new job. Run
+locks the workflow, as an edit of a user does. It reads and writes the nodes in one transaction, so a write of
+`advance` in between is not lost.
 
 ### Run never removes a mark
 
@@ -133,6 +135,74 @@ before a run.
 
 The copy code also drops `workflow_id`. A direct call makes the copy, so the copy belongs to no workflow. With the
 ID, each hand edit of the copy sends a signal to a workflow that does not use the copy.
+
+### Changes after a run
+
+A change of the `path`, the `body` or the `edges` of a node gives the node another result. So the node and each node
+after it (`nodes_after`) go back to `waiting`. A removed node sets the nodes after it back. A change of the other
+fields, such as the name, sets nothing back. A field that is sent with its saved value is not a change.
+
+`set_back` in `run.py` does this for four callers: `PATCH` of a node, `PATCH` of a workflow, `DELETE` of a node and
+`note_hand_edit`. It runs in the edit transaction of the caller, which locks the workflow. It sets the status to
+`waiting`, and it removes the error, the mark, the job and `edited`. The node keeps `resource_id`, so its old result
+stays usable until a new one is ready. A node that already waits gets no write. `set_back` returns the jobs that the
+nodes lost.
+
+`edited` on a node says that a user changed the result of the node in place, after the node made it. Three calls do
+that: grid modifications, inventory modifications and inventory treatments. Each of them calls `note_hand_edit` after
+it saves the edit. The node of the result gets `edited`. It keeps the status `completed` and its result, so Run does
+not make the result again and the edit is kept. The nodes after it go back to `waiting`, because their results come
+from the result before the edit. `edited` goes back to false when the node goes back to `waiting`, when it takes a new
+result, or when Run finds that its result is gone.
+
+`note_hand_edit` finds the node with the `workflow_id` of the result. The edit is already saved at that time, so no
+error leaves the function. It logs the error.
+
+### Which results a workflow deletes
+
+A workflow deletes a result in two cases only:
+
+- **The old result of a node, when the new one is ready.** `_take_result` gives the node its new result. Then it
+  deletes the old one, unless the workflow has `keep_old_results`. The old result is not deleted earlier, at the change
+  or at Run, so it stays usable while the node is made again. If the new job fails, the node still has the old result.
+  A hand edit of the old result changes nothing here.
+- **The result of a job that did not end, when no node points to it.** This happens when the node of the job goes
+  back to `waiting`, when the node is removed, and when the workflow is deleted. It also happens when Run makes a node
+  again that had a job, and when a user removes a node, or sets it back, during its create call.
+
+Each delete goes through the delete endpoint of the type of the result, as the owner (`delete_result` in `run.py`).
+So it does the same as a delete by the owner.
+
+**Why an unfinished job is deleted.** Nothing will use its result. Until the job ends, it also counts as a job in
+progress in the job limits of the owner (`max_active_*`). The API has no call that cancels a job. A worker stops when
+it finds no document for its result, so the delete of the result is what stops the job.
+
+**Why a finished result is kept.** A finished result is a resource of the owner, like the result of a direct call. Its
+ID can be in the body of another node, or in a direct call, and the workflow cannot know that. So a removed node, a
+node that goes back and a deleted workflow delete no finished result. The owner deletes it with the delete endpoint of
+its type. A `failed` result is finished too.
+
+**What "did not end" means.** `delete_unfinished` reads the result document at the time of the delete. `pending` and
+`running` mean that the job did not end. It does not use the status of the node: a saved node stays `pending` until
+`advance` copies the final status, so a job can be finished while its node says `pending`.
+
+**A result under a hand edit counts as finished.** Its document says `pending` or `running`, but it is the result
+(`resource_id`) of a `completed` node, not a job (`job_resource_id`). `delete_unfinished` gets only jobs.
+
+**Why a failed delete does not fail the request.** Each delete runs after the transaction that changed the nodes, so
+the change is already saved. An error answer tells the client that the change was not made. In `advance`, an error
+also stops the start of the other ready nodes. So `delete_result` and `delete_unfinished` log the error and go on. The
+job then finishes, and no node points to its result. The owner can delete that result by hand. A result that is
+already gone is not an error.
+
+Two details of the code:
+
+- The callers take the lost jobs from the return value of `edit_nodes`, not from a variable outside the edit function.
+  Firestore can run an edit function more than once, and only the last run is saved.
+- `set_back` does not get a removed node, so the caller adds the job of that node to the list (`jobs_of`).
+
+A forced delete of a domain does not use these rules. It deletes the workflows, grids, inventories, features and point
+clouds of the domain itself. It does not delete exports, so an export job of such a workflow goes on to its end.
 
 ### When a run stops
 

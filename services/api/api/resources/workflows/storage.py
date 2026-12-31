@@ -209,15 +209,19 @@ async def update_node_if(
     return await _run_transaction(_update)
 
 
-async def delete_workflow_documents(ref: AsyncDocumentReference) -> None:
-    """Delete a workflow and its nodes, and keep the results of the nodes."""
+async def delete_workflow_documents(ref: AsyncDocumentReference) -> list[dict]:
+    """Delete a workflow and its nodes. Returns the nodes as they were.
 
-    async def _delete(transaction: AsyncTransaction) -> None:
+    The results of the nodes are not deleted here.
+    """
+
+    async def _delete(transaction: AsyncTransaction) -> list[dict]:
         # Reading the workflow locks it, so no node can be added meanwhile.
         await ref.get(transaction=transaction)
         nodes = await ref.collection(NODES_COLLECTION).get(transaction=transaction)
         for node in nodes:
             transaction.delete(node.reference)
         transaction.delete(ref)
+        return [_decode_node(node.to_dict()) for node in nodes]
 
-    await _run_transaction(_delete)
+    return await _run_transaction(_delete)

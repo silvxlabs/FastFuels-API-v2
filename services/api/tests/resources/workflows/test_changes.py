@@ -161,7 +161,7 @@ class TestSetBack:
             MagicMock(), nodes, {"job", "done", "waits"}, transaction, now
         )
 
-        # Task 7 deletes these results: no node points to them now.
+        # No node points to these results now.
         assert dropped == [("grid", "grid-1")]
         # The node that already waits, and the node that is not named, stay.
         assert transaction.update.call_count == 2
@@ -360,21 +360,19 @@ class TestRunAfterAChange:
         assert new["roads"] == old["roads"]
         assert new["other"] == old["other"]
         # One new result for each node that was set back, and no other one.
+        # Each new result replaced the old one, which is deleted.
         [feature] = env.results(workflow_id, "feature")
         assert feature["id"] == old["roads"]["resource_id"]
         grids = {grid["id"]: grid for grid in env.results(workflow_id)}
         assert grids.keys() == {
-            old["grid"]["resource_id"],
             new["grid"]["resource_id"],
             old["other"]["resource_id"],
         }
-        assert len(grids) == 3
+        assert len(grids) == 2
+        assert new["grid"]["resource_id"] != old["grid"]["resource_id"]
         exports = {e["id"]: e for e in env.results(workflow_id, "export")}
-        assert exports.keys() == {
-            old["export"]["resource_id"],
-            new["export"]["resource_id"],
-        }
-        assert len(exports) == 2
+        assert exports.keys() == {new["export"]["resource_id"]}
+        assert new["export"]["resource_id"] != old["export"]["resource_id"]
         # The new results come from the new body and from each other.
         new_grid = grids[new["grid"]["resource_id"]]
         assert new_grid["name"] == "Changed grid"
@@ -385,9 +383,7 @@ class TestRunAfterAChange:
 
 
 class TestJobInProgress:
-    def test_node_with_a_job_is_set_back_and_the_old_job_does_not_complete_it(
-        self, env
-    ):
+    def test_node_with_a_job_is_set_back_and_the_next_run_makes_a_new_job(self, env):
         workflow_id = env.create(env.grid_node("grid"), export_node(env))
         assert run(env, workflow_id).status_code == 200
         assert env.advance(workflow_id).status_code == 204
@@ -405,8 +401,9 @@ class TestJobInProgress:
             assert node["resource_id"] is None
             assert_not_started(node)
 
-        # The old job ends, and its worker sends the signal.
-        env.end_job("grid", old_job)
+        # The old job did not end, so its result is deleted. A signal starts
+        # nothing.
+        assert env.results(workflow_id) == []
         assert env.advance(workflow_id).status_code == 204
 
         assert env.nodes(workflow_id) == nodes
@@ -417,9 +414,9 @@ class TestJobInProgress:
         assert env.advance(workflow_id).status_code == 204
         new_job = env.nodes(workflow_id)["grid"]["job_resource_id"]
         assert new_job not in (None, old_job)
-        grids = {grid["id"]: grid for grid in env.results(workflow_id)}
-        assert grids.keys() == {old_job, new_job}
-        assert grids[new_job]["name"] == "Changed"
+        [grid] = env.results(workflow_id)
+        assert grid["id"] == new_job
+        assert grid["name"] == "Changed"
 
     def test_hand_edit_sets_back_a_node_after_it_that_has_a_job(self, env):
         workflow_id = env.create(env.grid_node("grid"), export_node(env))
@@ -439,8 +436,8 @@ class TestJobInProgress:
         assert nodes["grid"]["edited"] is True
         assert_set_back(nodes["export"], old["export"])
 
-        # The old export ends. Its node does not take it.
-        env.end_job("export", old_job)
+        # The old export did not end, so it is deleted. A signal starts nothing.
+        assert env.results(workflow_id, "export") == []
         assert env.advance(workflow_id).status_code == 204
 
         assert env.nodes(workflow_id) == nodes
@@ -553,9 +550,10 @@ class TestHandEdit:
         assert nodes["grid"]["resource_id"] == grid_id
         assert nodes["grid"]["edited"] is True
         assert len(env.results(workflow_id)) == 2
-        exports = {e["id"]: e for e in env.results(workflow_id, "export")}
-        assert exports.keys() == {old["export"]["resource_id"], new_job}
-        assert exports[new_job]["source"]["grid_id"] == grid_id
+        # The new export replaced the old one, which is deleted.
+        [export] = env.results(workflow_id, "export")
+        assert export["id"] == new_job
+        assert export["source"]["grid_id"] == grid_id
 
     def test_failed_hand_edit_fails_its_node_and_run_makes_the_result_again(
         self, env, finished
@@ -629,13 +627,13 @@ class TestHandEdit:
         with patch.object(
             run_module, "read_nodes", side_effect=RuntimeError("no database")
         ) as read_nodes:
-            await note_hand_edit(result)
+            await note_hand_edit(MagicMock(), result)
 
         read_nodes.assert_called_once()
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_result_that_no_workflow_made_reads_nothing(self):
         with patch.object(run_module, "read_nodes") as read_nodes:
-            await note_hand_edit({"id": "grid-1"})
+            await note_hand_edit(MagicMock(), {"id": "grid-1"})
 
         read_nodes.assert_not_called()

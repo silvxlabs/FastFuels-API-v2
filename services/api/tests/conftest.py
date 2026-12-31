@@ -18,6 +18,8 @@ as usual but queue no worker task (#680). Tests that need a job to run use a
 client without it (``tests/e2e`` overrides ``client``).
 """
 
+import io
+import logging
 import os
 import threading
 from uuid import uuid4
@@ -25,6 +27,7 @@ from uuid import uuid4
 import pytest
 from api.auth import hash_api_key
 from api.dependencies import API_PREFIX
+from api.logs import configure_logging
 from api.tasks import SKIP_DISPATCH_HEADER
 from google.cloud import firestore
 from httpx import Client, Response
@@ -71,6 +74,20 @@ def skip_on_source_unavailable(response: Response) -> None:
 
 
 SOURCE_HOOKS = {"response": [skip_on_source_unavailable]}
+
+
+@pytest.fixture
+def structured_logs(monkeypatch):
+    """Add the API's log handler to the root logger for one test.
+
+    Returns the buffer that the handler writes to instead of stderr.
+    """
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", list(root.handlers))
+    configure_logging()
+    stream = io.StringIO()
+    root.handlers[-1].setStream(stream)
+    return stream
 
 
 @pytest.fixture(scope="session")

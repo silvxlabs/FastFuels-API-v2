@@ -73,16 +73,21 @@ class TestRaiseSourceUnavailable:
         assert record.source == "usgs_3dep_lidar_index"
         assert "HTTP 400" in record.getMessage()
 
-    def test_writes_one_structured_log_line(self, capsys):
+    def test_writes_one_structured_log_line(self, capsys, structured_logs):
         """Cloud Logging reads this line into jsonPayload (severity, code,
         source); the log-based metric counts on those fields."""
         with pytest.raises(HTTPException):
             raise_source_unavailable(OutsideSource.usgs_3dep_s3, "m", OSError("x"))
 
-        lines = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
-        entry = next(e for e in lines if e.get("code") == "SOURCE_UNAVAILABLE")
-        assert entry["severity"] == "WARNING"
-        assert entry["source"] == "usgs_3dep_s3"
+        # Nothing else writes the event, so it is in the output exactly once.
+        assert capsys.readouterr().err == ""
+        (line,) = structured_logs.getvalue().splitlines()
+        assert json.loads(line) == {
+            "severity": "WARNING",
+            "message": "Outside source usgs_3dep_s3 unavailable: x",
+            "code": "SOURCE_UNAVAILABLE",
+            "source": "usgs_3dep_s3",
+        }
 
     def test_source_ids(self):
         assert {s.value for s in OutsideSource} == {

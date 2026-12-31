@@ -184,13 +184,13 @@ than the workers. Work removed from a *worker* is worth almost nothing at 8 vCPU
 and close to its full CPU cost at 2.
 
 Cloud Tasks cancels an attempt at its dispatch deadline (600s by default for an
-HTTP target) and retries it, and this worker treats any retry as terminal, so
-that deadline — not Cloud Run's timeout — is the real ceiling on a fetch. The
+HTTP target) and retries it, and this worker fails a point cloud that a retry
+finds still `running`, so that deadline — not Cloud Run's timeout — is the real ceiling on a fetch. The
 service's timeout is set to match it rather than exceed it. With the point cap
 removed this is the only ceiling left, and it is closer than it used to be:
 64 km² / 1.04B points writes in 488s, about 80% of the deadline. A domain past
-that fails at the deadline as a generic `UNEXPECTED_FAILURE`, since a retry is
-indistinguishable from any other cause here. Raise the deadline and the
+that fails at the deadline as a generic `UNEXPECTED_FAILURE`, since a cancelled
+attempt is indistinguishable from a dead worker here. Raise the deadline and the
 service's timeout together, or the extra time is never reached.
 
 

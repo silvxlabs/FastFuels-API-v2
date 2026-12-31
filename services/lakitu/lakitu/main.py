@@ -25,6 +25,7 @@ from lib.firestore import (
     get_document,
     update_document_or_cancel,
 )
+from lib.jobs import retry_action
 
 
 class StructuredLogHandler(logging.Handler):
@@ -205,30 +206,6 @@ def process_point_cloud_request(request: Request):
         logger.error("No id in request body")
         return "Missing id", 400
 
-    # Cloud Tasks sets X-CloudTasks-TaskRetryCount. A retry means the previous
-    # attempt died without recording anything, so fail the resource rather than
-    # spend another hour of fetching on it.
-    retry_count = int(request.headers.get("X-CloudTasks-TaskRetryCount", 0))
-    if retry_count > 0:
-        logger.error(
-            "Failed on previous attempt, marking as failed",
-            extra={"point_cloud_id": point_cloud_id},
-        )
-        try:
-            update_status(
-                point_cloud_id,
-                "failed",
-                error={
-                    "code": "UNEXPECTED_FAILURE",
-                    "message": UNEXPECTED_FAILURE_MESSAGE,
-                },
-            )
-        except (CancelledException, DocumentNotFoundError):
-            pass
-        delete_cloud(point_cloud_id)
-        return "OK", 200  # Return 200 to prevent further retries
-
-    logger.info("Processing started", extra={"point_cloud_id": point_cloud_id})
     try:
         point_cloud = load_point_cloud(point_cloud_id)
     except DocumentNotFoundError:
@@ -241,11 +218,43 @@ def process_point_cloud_request(request: Request):
     domain_id = point_cloud.get("domain_id")
     ids = {"point_cloud_id": point_cloud_id, "domain_id": domain_id}
 
+    # A dead attempt is failed, not run again: a rerun can fetch for another hour.
+    action = retry_action(request, point_cloud.get("status"))
+    if action == "run":
+        run_point_cloud_job(point_cloud_id, point_cloud, ids)
+    elif action == "fail":
+        fail_point_cloud_job(point_cloud_id, ids)
+    else:
+        logger.info("Retry of a finished job, nothing to do", extra=ids)
+    return "OK", 200
+
+
+def fail_point_cloud_job(point_cloud_id: str, ids: dict) -> None:
+    """Mark a point cloud failed whose earlier attempt died."""
+    logger.warning("Failed on previous attempt, marking as failed", extra=ids)
+    try:
+        update_status(
+            point_cloud_id,
+            "failed",
+            error={
+                "code": "UNEXPECTED_FAILURE",
+                "message": UNEXPECTED_FAILURE_MESSAGE,
+            },
+        )
+    except (CancelledException, DocumentNotFoundError):
+        pass
+    delete_cloud(point_cloud_id)
+
+
+def run_point_cloud_job(point_cloud_id: str, point_cloud: dict, ids: dict) -> None:
+    """Make the point cloud. When this returns, it is completed, failed or deleted."""
+    logger.info("Processing started", extra=ids)
+
     try:
         update_status(point_cloud_id, "running")
     except CancelledException:
         logger.info("Cancelled before processing started", extra=ids)
-        return "OK", 200
+        return
 
     try:
         domain_gdf = _load_domain(point_cloud["domain_id"])
@@ -264,29 +273,25 @@ def process_point_cloud_request(request: Request):
             source_extra=result.get("source_extra"),
         )
         logger.info("Processing complete", extra=ids)
-        return "OK", 200
 
     except CancelledException:
         logger.info("Cancelled during processing", extra=ids)
         delete_cloud(point_cloud_id)
-        return "OK", 200
 
     except ProcessingError as e:
         # Expected, handled terminal outcome — log at WARNING, not ERROR.
         logger.warning(f"Processing failed: {e.code} - {e.message}", extra=ids)
-        delete_cloud(point_cloud_id)
         try:
             update_status(point_cloud_id, "failed", error=e.to_dict())
         except CancelledException:
             pass
-        return "OK", 200
+        delete_cloud(point_cloud_id)
 
     except FileNotFoundError as e:
         # A referenced input was deleted while this job was queued or running —
         # a benign race, not a system fault. Record a terminal failure and
         # return 200: the object will never reappear, so a retry is wasted.
         logger.warning(f"Input not found (deleted during processing?): {e}", extra=ids)
-        delete_cloud(point_cloud_id)
         try:
             update_status(
                 point_cloud_id,
@@ -298,11 +303,26 @@ def process_point_cloud_request(request: Request):
             )
         except CancelledException:
             pass
-        return "OK", 200
+        delete_cloud(point_cloud_id)
 
     except Exception as e:
         logger.exception(f"Unexpected error: {e}", extra=ids)
-        return "Internal error", 500
+        # Record the failure now instead of leaving it to a retry: a retry
+        # exists only while attempts remain, and without one the resource
+        # would stay "running" forever (#664). If this write itself fails,
+        # the exception escapes as a 500 and the retry marks it failed.
+        try:
+            update_status(
+                point_cloud_id,
+                "failed",
+                error={
+                    "code": "UNEXPECTED_FAILURE",
+                    "message": UNEXPECTED_FAILURE_MESSAGE,
+                },
+            )
+        except CancelledException:
+            pass
+        delete_cloud(point_cloud_id)
 
 
 if __name__ == "__main__":

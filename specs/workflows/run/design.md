@@ -28,7 +28,7 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 
 ### The signal
 
-`POST /v2/workflows/{workflow_id}/continue`, with no body. It is not in the API docs.
+`POST /v2/workflows/{workflow_id}/advance`, with no body. It is not in the API docs.
 
 1. The API reads the workflow and its nodes.
 2. For each node with a job in progress, the API reads the result. If the job ended, it copies the final status to the node.

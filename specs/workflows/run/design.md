@@ -8,13 +8,13 @@ A user presses Run, and the server makes every result of the workflow, in order,
 
 The rules for statuses, edits, hand edits, deleted results and the check before a run are in issue #872. This spec does not repeat them. It says how the server does the work.
 
-## Agreed (2026-12-30)
+## Agreed (2026-12-30 and 2026-12-31)
 
 1. When a job ends, the worker adds one task to a new Cloud Tasks queue. The task is the signal. It holds only the ID of the workflow.
 2. The task calls one path on the API. The code there reads one workflow and starts every node that is ready.
 3. The path is under `/v2`. It does not check a key, because a worker has none. It takes only a workflow ID and returns no data.
 4. The API makes each create call inside its own process, as the owner of the workflow. No key is needed.
-5. There is no timer. There is one retry, 60 s after the API answers "too many jobs".
+5. There is no timer. When the API answers "too many jobs", the queue sends the signal again, for 1 hour at most.
 
 ## How it works
 
@@ -36,13 +36,22 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 4. For each ready node, one Firestore transaction changes it from `waiting` to `pending`. If two signals arrive together, only one of them makes the change.
 5. The API fills the edges with the IDs of the needed results. Then it makes the create call inside its own process, as the owner.
 6. The API saves the ID of the new result on the node. If the endpoint rejects the call, the node is `failed` with the reason.
-7. If a create call answers "too many jobs", the node goes back to `waiting` and the path answers 429. The queue then sends the signal again after 60 s.
+7. If a create call answers "too many jobs", the node goes back to `waiting` and the path answers 429. The queue then sends the signal again. The first wait is 60 s, and the waits grow to 5 minutes. After 1 hour the queue stops.
 
 ### When a job ends
 
-1. The worker writes `completed` or `failed` on the result, as today.
+A job always ends with the worker writing a final status on the result, `completed` or `failed`. The signal is the next line.
+
+1. The worker writes the final status, as today.
 2. If the result has a workflow ID, the worker adds a signal for that workflow.
-3. If the worker cannot add the signal, it returns an error, and Cloud Tasks delivers the job again. The worker then sees that the result is finished, does no work, and adds the signal. The retry rule of PR #683 does this.
+
+A job that fails reaches both lines: the worker catches the error, writes `failed`, and adds the signal.
+
+If the process of the worker dies, for example out of memory, it reaches neither line. Cloud Tasks got no answer, so it calls the worker again, as it does today. The second call finds the result still `running`. It does not do the job again. It writes `failed` and adds the signal. This is the retry rule of PR #683.
+
+If the worker cannot add the signal, it answers with an error. Cloud Tasks calls again. That call finds the result finished, does no work, and adds the signal.
+
+Cloud Tasks calls a worker 4 times at most. If the fourth call dies, nothing writes `failed` and nothing adds the signal (#688).
 
 ## What is saved
 
@@ -57,19 +66,32 @@ These four values are new. None of them is in an API response.
 
 ## When things go wrong
 
+The server works only when Run is pressed or a signal arrives. So a workflow with no job in progress and no signal in the queue does not move until someone presses Run. Nothing tells the user.
+
+These cases need nothing:
+
 | Case | What happens |
 |---|---|
 | The same signal arrives twice | The second one finds nothing to start. |
-| A signal is lost | The next signal, or the next Run, reads the whole workflow and continues from there. |
-| The API stops between step 4 and step 6 of the signal | The node stays `pending` with no result. The next Run puts it back to `waiting`. |
-| A node is edited while its job runs | The edit sets the node back to `waiting` and deletes the unfinished result. That stops the job. |
-| The workflow is deleted during a run | The next signal finds no workflow and does nothing. The results are kept. |
-| All tries of the retry are used | The node stays `waiting`. The next signal or the next Run starts it. |
-| Someone else calls the signal path | The API does what the next signal does. A wrong ID costs one Firestore read. |
+| The workflow is deleted during a run | The jobs in progress finish, and their results are kept. No new node starts. |
+| Someone else calls the signal path | The API does what a signal does. A wrong ID costs one Firestore read. |
+
+These cases stop the workflow until Run is pressed:
+
+| Case | What happens |
+|---|---|
+| A signal fails for more than 1 hour, because of "too many jobs" or because the API has an error | The queue stops sending it. The ready nodes stay `waiting`. |
+| A worker cannot add the signal in any of its 4 calls | The result is finished, but its node is not updated, and the nodes after it stay `waiting`. |
+
+Run does not repair this case:
+
+| Case | What happens |
+|---|---|
+| A worker dies on its fourth call (#688) | The result and its node stay `running`. The user must delete the result and press Run. |
 
 ## Changes outside the API code
 
-- FastFuels-IaC: one new queue, with the same retry values as the worker queues (4 tries, 60 s). Two new environment values: the name of the queue, and the address of the API for the workers.
+- FastFuels-IaC: one new queue. It sends a failed signal again for 1 hour, with waits from 60 s to 5 minutes. The queue module needs one new value for this, `max_retry_duration`. Two new environment values: the name of the queue, and the address of the API for the workers.
 - The six workers: each calls `signal_workflow` one time, before the last `return` of its entry function. The function is in `services/lib/lib/jobs.py`, next to `retry_action`.
 - The API: one new run-time dependency, `httpx`, for the calls inside the process.
 
@@ -103,3 +125,5 @@ The maintainer did not decide these.
 | 5 | The owner's API key is revoked or expires during a run. Does the run continue? | Yes, like any job that is already queued. |
 | 6 | What is the format of the list of problems that Run returns? | The list format of FastAPI (`loc`, `msg`, `type`). The webapp reads it today. |
 | 7 | How does a client tell a `waiting` node that needs Run from one that starts by itself? | Show the "Run asked for this node" value on each node. |
+| 8 | A node is edited while its job runs. #872 says that the result of that job is thrown away. When? | At the edit. The edit deletes the unfinished result, and that stops the job. |
+| 9 | The API stops after it marks a node `pending` and before it saves the ID of the result. Is there repair code? | No. The node stays `pending` until the next Run puts it back to `waiting`. |

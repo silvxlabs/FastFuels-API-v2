@@ -571,6 +571,37 @@ class TestCalibrate:
         assert exc.value.code == "CALIBRATION_FAILED"
         assert "deciduous" in exc.value.message
 
+    @pytest.mark.parametrize(
+        "fuel_type,suffix",
+        [
+            ("grass", "grass"),
+            ("coniferous", "litter.coniferous"),
+            ("deciduous", "litter.deciduous"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "target,low,high",
+        [
+            ({"method": "constant", "value": 8.0}, 8.0, 8.0),
+            ({"method": "maxmin", "max": 15.0, "min": 5.0}, 5.0, 15.0),
+        ],
+    )
+    def test_moisture_target_is_in_percent(self, fuel_type, suffix, target, low, high):
+        """Uses the real duet-tools."""
+        run = _real_run()
+        run.moisture[:] = np.linspace(0.05, 0.3, 80).reshape(8, 10)
+        band = f"fuel_moisture.{suffix}"
+
+        calibrated = handler._calibrate(
+            run, {"fuel_moisture": {fuel_type: target}}, "g1"
+        )
+        ds = handler._build_dataset(
+            calibrated, [band], np.arange(8.0), np.arange(10.0), "EPSG:32613"
+        )
+
+        assert float(ds[band].min()) == pytest.approx(low)
+        assert float(ds[band].max()) == pytest.approx(high)
+
 
 class TestBuildDataset:
     def _duet_run(self):

@@ -163,9 +163,10 @@ def test_duet_calibrated_hits_its_targets(tree_grid, duet_runner):
     result = duet_runner(
         source_grid_id=tree_grid.grid_id,
         domain_id=tree_grid.grid["domain_id"],
-        bands=["fuel_load.grass", "fuel_load.litter"],
+        bands=["fuel_load.grass", "fuel_load.litter", "fuel_moisture.grass"],
         years_since_burn=2,
         calibration={
+            "fuel_moisture": {"grass": {"method": "constant", "value": 8.0}},
             "fuel_load": {
                 "grass": {
                     "source": "values",
@@ -179,7 +180,7 @@ def test_duet_calibrated_hits_its_targets(tree_grid, duet_runner):
                     "max": 5.0,
                     "min": 0.0,
                 },
-            }
+            },
         },
     )
 
@@ -187,6 +188,7 @@ def test_duet_calibrated_hits_its_targets(tree_grid, duet_runner):
     litter = result.ds["fuel_load.litter"].values
     assert grass.max() == pytest.approx(1.5, rel=1e-3)
     assert litter.max() == pytest.approx(5.0, rel=1e-3)
+    assert result.ds["fuel_moisture.grass"].values.max() == pytest.approx(8.0)
     # Calibration rescales only cells that already carry fuel; it never invents
     # fuel where DUET left none.
     assert grass.min() == 0.0

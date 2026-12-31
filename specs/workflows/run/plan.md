@@ -106,9 +106,9 @@ Files: `router.py`, `storage.py` or `run.py`, tests. Size: S. Needs: 3.
 
 A change of the path, the body or the edges of a node sets it and the nodes after it back to `waiting`. Removing a node sets the nodes after it back. A rename sets nothing back. A hand edit (three calls: grid modifications, inventory modifications, inventory treatments) sets `edited` on the node and sets the nodes after it back.
 
-- [ ] Each of the four cases has a test.
-- [ ] Changing one finished node and pressing Run makes only that node and the nodes after it again.
-- [ ] Run during a hand edit is accepted, and the nodes after it start when the edit ends.
+- [x] Each of the four cases has a test.
+- [x] Changing one finished node and pressing Run makes only that node and the nodes after it again.
+- [x] Run during a hand edit is accepted, and the nodes after it start when the edit ends.
 
 Check: `uv run pytest tests/resources/workflows -v`
 Files: `run.py`, `router.py`, `schema.py`, the three edit routers, tests. Size: M. Needs: 5.
@@ -136,8 +136,8 @@ Files: six `main.py` files and their tests. Size: M (the same two lines six time
 
 ### Task 9: copies, domain delete and docs
 
-- [ ] Saving a workflow with a copy node is rejected. The copy code does not carry the `workflow_id` of its source to the copy.
-- [ ] A forced domain delete deletes the workflows first.
+- [x] Saving a workflow with a copy node is rejected. The copy code does not carry the `workflow_id` of its source to the copy.
+- [x] A forced domain delete deletes the workflows first.
 - [ ] The API docs say the new meaning of `waiting` and `pending`, describe Run, and say that a removed node or a deleted workflow keeps finished results only. The README of the workflow code has the reasons.
 
 Check: `uv run pytest tests/resources/workflows tests/resources/domains -v`

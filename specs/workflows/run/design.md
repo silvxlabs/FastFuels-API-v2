@@ -15,6 +15,7 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 3. The path is under `/v2`. It does not check a key, because a worker has none. It takes only a workflow ID and returns no data.
 4. The API makes each create call inside its own process, as the owner of the workflow. No key is needed.
 5. There is no timer. When the API answers "too many jobs", the queue sends the signal again, for 1 hour at most.
+6. Run is accepted while a hand edit of a result is still in progress. The nodes after that result wait for the edit, then start. If the edit fails, the node of that result is `failed`. This replaces the last item of "The check before a run" in #872.
 
 ## How it works
 
@@ -118,7 +119,6 @@ The maintainer did not decide these.
 
 | # | Question | Recommended answer |
 |---|---|---|
-| 1 | A hand edit of a finished result is unfinished or failed when Run is pressed. Does Run reject the whole workflow, as #872 says, or hold back only the nodes after it? | Hold back only the nodes after it. |
 | 2 | When a rerun replaces a result that was edited by hand, is the old result kept? | No special rule. "Keep old results" decides. |
 | 3 | Can a grid copy or an inventory copy be a node? #871 allows it today. | Leave copies out of the first version. |
 | 4 | A node is removed while its job runs. What happens to the job? | Nothing. The job finishes, and the result is kept, as the API docs say today. |

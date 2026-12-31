@@ -23,6 +23,7 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 11. When Run finds problems, it lists all of them in the list format that every endpoint already uses for a bad request: `detail` is a list, and each problem has `loc`, `msg` and `type`. The `loc` starts with `"nodes"` and the ID of the node. The rest is the `loc` that the endpoint of the node gives, for example `["nodes", "<node id>", "body", "resolution"]`.
 12. `waiting` means that the node waits for Run. `pending` means that Run accepted the node, and it starts by itself: its turn did not come yet, or its job is in the queue. No field and no status is added. This changes the meaning of the two statuses in #872 and in the API docs.
 13. If a create call answers with a result that is already finished, the API sets the node to that status and looks for ready nodes again. No signal is needed. The three concatenate calls for features (roads, water, buildings) answer like this, because no worker makes their result.
+14. The saved status of a node stays `pending` while its job works, because a worker sends a signal only when the job ends. So when a client reads one workflow, the API reads the results of the nodes that have a job in progress, all in one Firestore request. For each of them, the answer shows the status and the progress of the result, for example `running` and 40%. The API does not save these values. The counts of nodes in the same answer agree with the nodes.
 
 ## How it works
 
@@ -114,6 +115,7 @@ Run does not repair this case:
 The "Done when" list of #872 holds. Two more checks:
 
 - [ ] Pressing Run twice starts no node twice.
+- [ ] While a job works, `GET` of the workflow shows its node as `running` with the progress of the job.
 - [ ] A request with no key to any other `/v2` path still gets 401.
 
 ## Not included

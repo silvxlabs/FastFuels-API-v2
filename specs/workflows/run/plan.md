@@ -24,8 +24,8 @@ The spec says what the server does. These five points say how the code does it. 
 
 FastFuels-IaC#44. One new queue for signals, `workflows-v2-queue`: 15 tries, with waits from 60 s to 5 minutes, which is about 1 hour. Two new values on every v2 service: `WORKFLOWS_QUEUE` and `API_URL`.
 
-- [ ] The queue exists with these values.
-- [ ] The seven services have the two values.
+- [x] The queue exists with these values.
+- [x] The seven services have the two values.
 
 Check: `gcloud tasks queues describe` shows the retry values. The maintainer merges the PR, and the merge applies it.
 
@@ -56,9 +56,9 @@ Files: `lib/jobs.py`, `lib/config.py`, `.env.example`, tests, and `pyproject.tom
 
 `advance(workflow_id)` does the steps of "The signal" in the spec. The path `POST /v2/workflows/{workflow_id}/advance` is on a router with no key check, and it is not in the API docs. The start code writes to the node documents only, not through `edit_nodes`, which locks the whole workflow.
 
-- [ ] A node starts when the nodes that it needs are `completed`. With auto off, it becomes `paused`. A rejected call makes it `failed` with the reason.
-- [ ] Two `advance` calls at the same time start a node one time.
-- [ ] "Too many jobs" answers 429 and the node stays `pending`. A concatenate node finishes in the same call, and the node after it starts.
+- [x] A node starts when the nodes that it needs are `completed`. With auto off, it becomes `paused`. A rejected call makes it `failed` with the reason.
+- [x] Two `advance` calls at the same time start a node one time.
+- [x] "Too many jobs" answers 429 and the node stays `pending`. A concatenate node finishes in the same call, and the node after it starts.
 
 Check: `uv run pytest tests/resources/workflows/test_advance.py -v` (local API server running)
 Files: `api/resources/workflows/run.py` (new), `storage.py`, `router.py`, `api/app.py`, tests. Size: M. Needs: 1.
@@ -67,9 +67,9 @@ Files: `api/resources/workflows/run.py` (new), `storage.py`, `router.py`, `api/a
 
 One function that returns every problem of a workflow in the `loc`, `msg`, `type` format. It checks each body against the model of its endpoint, and it checks the items in "The check before a run" of #872.
 
-- [ ] Each item of the list in #872 has a test that gives a problem with the node ID in `loc`.
-- [ ] A workflow with three problems returns three problems.
-- [ ] The default QUIC-Fire workflow returns none.
+- [x] Each item of the list in #872 has a test that gives a problem with the node ID in `loc`.
+- [x] A workflow with three problems returns three problems.
+- [x] The default QUIC-Fire workflow returns none.
 
 Check: `uv run pytest tests/resources/workflows/test_check.py -v`
 Files: `api/resources/workflows/check.py` (new), tests. Size: M.
@@ -85,7 +85,18 @@ Files: `api/resources/workflows/check.py` (new), tests. Size: M.
 Check: `uv run pytest tests/resources/workflows/test_run.py -v`
 Files: `run.py`, `router.py`, `schema.py`, tests. Size: M. Needs: 2, 3, 4.
 
-### Checkpoint A: after task 5
+### Task 5b: `running` and progress when a workflow is read
+
+Agreed point 14 of the spec. `GET` of one workflow reads the results of the nodes that have a job in progress, with one `get_all` call, and shows their status and progress on the nodes of the answer. Nothing is saved.
+
+- [ ] A node whose result says `running` with a progress value shows both in `GET` of the workflow. The saved node still says `pending`.
+- [ ] The counts of nodes in the answer agree with the nodes.
+- [ ] A workflow with no job in progress makes no extra read.
+
+Check: `uv run pytest tests/resources/workflows/test_run.py -v`
+Files: `router.py`, `storage.py` or `run.py`, tests. Size: S. Needs: 3.
+
+### Checkpoint A: after tasks 5 and 5b
 
 - [ ] A test runs a workflow of three nodes from Run to the end, with the test in the place of the workers.
 - [ ] All workflow tests of #871 still pass.
@@ -117,8 +128,8 @@ Files: `calls.py`, `run.py`, `router.py`, tests. Size: M. Needs: 6.
 
 Each worker calls `signal_workflow` one time, before the last `return` of its entry function.
 
-- [ ] In each worker, a result with a workflow ID gives one signal on the "run", "fail" and "skip" paths.
-- [ ] In each worker, an error from the signal gives an answer that is not 200.
+- [x] In each worker, a result with a workflow ID gives one signal on the "run", "fail" and "skip" paths.
+- [x] In each worker, an error from the signal gives an answer that is not 200.
 
 Check: `uv run pytest tests/ -v` in each of the six worker folders.
 Files: six `main.py` files and their tests. Size: M (the same two lines six times). Needs: 2.

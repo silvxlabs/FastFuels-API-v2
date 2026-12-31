@@ -17,11 +17,12 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 5. There is no timer. When the API answers "too many jobs", the queue sends the signal again, for 1 hour at most.
 6. Run is accepted while a hand edit of a result is still in progress. The nodes after that result wait for the edit, then start. If the edit fails, the node of that result is `failed`. This replaces the last item of "The check before a run" in #872.
 7. A rerun that replaces a result that was edited by hand has no special rule. The setting `keep_old_results` decides whether the old result is kept.
-8. A copy of a grid or of an inventory cannot be a node in the first version. No worker makes a copy, so nothing sends a signal when it ends. Saving a workflow with a copy node is rejected. This changes what #871 accepts today.
-9. A finished result is always kept. A result that is still being made is deleted when its node is removed or edited, or when its workflow is deleted. Deleting the result stops its job.
+8. A copy of a grid or of an inventory cannot be a node in the first version. The API makes a copy in the background, after it answers the create call, so no worker sends a signal when the copy ends. A copy also has no retry. Saving a workflow with a copy node is rejected. This changes what #871 accepts today.
+9. A finished result is always kept. When a node started a job and that job did not end, the result of that job is deleted in three cases: the node is removed, the node goes back to `waiting`, or the workflow is deleted. Deleting the result stops the job. A result under a hand edit counts as finished. A rename does not set a node back to `waiting`, so it deletes nothing.
 10. A run continues when the key that pressed Run is revoked or expires. The server acts for the owner, not for the key.
 11. When Run finds problems, it lists all of them in the list format that every endpoint already uses for a bad request: `detail` is a list, and each problem has `loc`, `msg` and `type`. The `loc` starts with `"nodes"` and the ID of the node. The rest is the `loc` that the endpoint of the node gives, for example `["nodes", "<node id>", "body", "resolution"]`.
 12. `waiting` means that the node waits for Run. `pending` means that Run accepted the node, and it starts by itself: its turn did not come yet, or its job is in the queue. No field and no status is added. This changes the meaning of the two statuses in #872 and in the API docs.
+13. If a create call answers with a result that is already finished, the API sets the node to that status and looks for ready nodes again. No signal is needed. The three concatenate calls for features (roads, water, buildings) answer like this, because no worker makes their result.
 
 ## How it works
 
@@ -43,7 +44,8 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 4. For each ready node, one Firestore transaction marks the node as started. If two signals arrive together, only one of them makes the mark.
 5. The API fills the edges with the IDs of the needed results. Then it makes the create call inside its own process, as the owner.
 6. The API saves the ID of the new result on the node. If the endpoint rejects the call, the node is `failed` with the reason.
-7. If a create call answers "too many jobs", the API removes the mark, the node stays `pending`, and the path answers 429. The queue then sends the signal again. The first wait is 60 s, and the waits grow to 5 minutes. After 1 hour the queue stops.
+7. If the new result is already finished, the API sets the node to its status and goes back to step 3.
+8. If a create call answers "too many jobs", the API removes the mark, the node stays `pending`, and the path answers 429. The queue then sends the signal again. The first wait is 60 s, and the waits grow to 5 minutes. After 1 hour the queue stops.
 
 ### When a job ends
 
@@ -80,7 +82,7 @@ These cases need nothing:
 | Case | What happens |
 |---|---|
 | The same signal arrives twice | The second one finds nothing to start. |
-| A node is removed or edited while its job runs, or the workflow is deleted during a run | The API deletes each result that is still being made, and that stops its job. Finished results are kept. |
+| A node is removed or goes back to `waiting` while its job runs, or the workflow is deleted during a run | The API deletes the result of each job that did not end, and that stops the job. Finished results are kept. If a delete fails, the job finishes, and no node points to its result. |
 | Someone else calls the signal path | The API does what a signal does. A wrong ID costs one Firestore read. |
 
 These cases stop the workflow until Run is pressed:

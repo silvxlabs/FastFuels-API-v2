@@ -245,6 +245,20 @@ class TestPath:
         upload = node("n", "features/road/geojson")
         assert await problems(upload) == [(["nodes", "n", "path"], "path_invalid")]
 
+    @pytest.mark.parametrize(
+        "path,field",
+        [
+            ("grids/{grid_id}/duplicate", "grid_id"),
+            ("inventories/{inventory_id}/duplicate", "inventory_id"),
+        ],
+    )
+    async def test_a_copy_node_that_was_saved_earlier(self, path, field):
+        """Saving accepted a copy as a node at first. Now it rejects one."""
+        copy = node("n", path, {}, ("src", field))
+        assert await problems(SOURCE, copy) == [
+            (["nodes", "n", "path"], "path_invalid")
+        ]
+
 
 class TestEdges:
     async def test_an_edge_from_a_node_that_was_removed(self):

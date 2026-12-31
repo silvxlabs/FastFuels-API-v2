@@ -48,13 +48,16 @@ def can_be_node(route: APIRoute) -> bool:
     A call that changes a result in place returns 200, and a file upload returns
     its own response model. The GeoJSON calls are uploads too, but they return
     the feature itself, so only their path tells them apart.
+
+    A copy of a grid or of an inventory is also told apart by its path. The API
+    makes the copy itself, so no worker sends a signal when the copy ends.
     """
     return (
         "POST" in route.methods
         and route.path.startswith(f"{API_PREFIX}/domains/{{domain_id}}/")
         and route.status_code == status.HTTP_201_CREATED
         and route.response_model in _RESULT_MODELS
-        and not route.path.endswith("/geojson")
+        and not route.path.endswith(("/geojson", "/duplicate"))
     )
 
 
@@ -89,8 +92,8 @@ def check_path(
             f"{node}: the path {path!r} cannot be a node. A node must be a POST "
             "call that makes one new grid, inventory, feature, point cloud or "
             f"export, with a path that starts with {API_PREFIX}/domains/"
-            f"{domain_id}/. File uploads and calls that change an existing "
-            "resource cannot be nodes."
+            f"{domain_id}/. File uploads, copies (duplicate) and calls that "
+            "change an existing resource cannot be nodes."
         )
     _, parameters = match
     if parameters["domain_id"] != domain_id:

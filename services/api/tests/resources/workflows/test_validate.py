@@ -57,6 +57,9 @@ class TestCanBeNode:
             "grids/{grid_id}/modifications",
             "inventories/{inventory_id}/modifications",
             "inventories/{inventory_id}/treatments",
+            # Copies: the API makes them itself, so no worker sends a signal
+            "grids/{grid_id}/duplicate",
+            "inventories/{inventory_id}/duplicate",
             # Uploads
             "grids/upload/geotiff",
             "grids/upload/netcdf",
@@ -86,8 +89,8 @@ class TestCheckPath:
             ("/pointclouds/3dep", set()),
             ("/features/road/osm", set()),
             ("/inventories/{inventory_id}/exports/csv", {"inventory_id"}),
-            ("/grids/{grid_id}/duplicate", {"grid_id"}),
-            ("/grids/5d0c9e2a41f74c3e9a6b2f0d8e7c1b55/duplicate", set()),
+            ("/grids/{grid_id}/exports/zarr", {"grid_id"}),
+            ("/grids/5d0c9e2a41f74c3e9a6b2f0d8e7c1b55/exports/zarr", set()),
         ],
     )
     def test_accepts_calls_that_make_one_result(self, path, braces):
@@ -112,6 +115,8 @@ class TestCheckPath:
             f"{BASE}/grids/upload/geotiff",
             f"{BASE}/features/road/geojson",
             f"{BASE}/grids/{{grid_id}}/modifications",
+            f"{BASE}/grids/{{grid_id}}/duplicate",
+            f"{BASE}/inventories/5d0c/duplicate",
             "/v2/domains",
             BASE,
             "",
@@ -127,7 +132,7 @@ class TestCheckPath:
             "/inventories/tree/chm#top",
             "/inventories/tree/chm\n",
             "/grids/../grids/uniform",
-            "/grids/a%2Fb/duplicate",
+            "/grids/a%2Fb/exports/zarr",
         ],
     )
     def test_rejects_other_characters(self, path):
@@ -136,9 +141,9 @@ class TestCheckPath:
     @pytest.mark.parametrize(
         "path,brace",
         [
-            ("/grids/{foo}/duplicate", "{foo}"),
-            ("/grids/{inventory_id}/duplicate", "{inventory_id}"),
-            ("/grids/x{grid_id}/duplicate", "x{grid_id}"),
+            ("/grids/{foo}/exports/zarr", "{foo}"),
+            ("/grids/{inventory_id}/exports/zarr", "{inventory_id}"),
+            ("/grids/x{grid_id}/exports/zarr", "x{grid_id}"),
             ("/inventories/{inventory_id}/exports/{format}", "{format}"),
         ],
     )

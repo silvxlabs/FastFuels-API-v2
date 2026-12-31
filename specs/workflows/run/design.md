@@ -42,7 +42,7 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 
 1. The worker writes `completed` or `failed` on the result, as today.
 2. If the result has a workflow ID, the worker adds a signal for that workflow.
-3. If the worker cannot add the signal, it returns an error, and Cloud Tasks delivers the job again. The worker then sees that the result is finished, does no work, and adds the signal. This needs PR #683.
+3. If the worker cannot add the signal, it returns an error, and Cloud Tasks delivers the job again. The worker then sees that the result is finished, does no work, and adds the signal. The retry rule of PR #683 does this.
 
 ## What is saved
 
@@ -70,13 +70,12 @@ These four values are new. None of them is in an API response.
 ## Changes outside the API code
 
 - FastFuels-IaC: one new queue, with the same retry values as the worker queues (4 tries, 60 s). Two new environment values: the name of the queue, and the address of the API for the workers.
-- The six workers: each adds the signal where it writes a final status.
+- The six workers: each calls `signal_workflow` one time, before the last `return` of its entry function. The function is in `services/lib/lib/jobs.py`, next to `retry_action`.
 - The API: one new run-time dependency, `httpx`, for the calls inside the process.
 
 ## Depends on
 
-- PR #683, for the six workers.
-- #876 and #899, for the end-to-end test with the default QUIC-Fire workflow.
+- PR #876 (issue #867), for the end-to-end test with the default QUIC-Fire workflow. It is open.
 
 ## Done when
 

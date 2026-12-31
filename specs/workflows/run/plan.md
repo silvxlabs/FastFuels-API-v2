@@ -78,9 +78,9 @@ Files: `api/resources/workflows/check.py` (new), tests. Size: M.
 
 `POST /v2/domains/{domain_id}/workflows/{workflow_id}/run`. It runs the check, sets a node whose result is gone back to `waiting` with the nodes after it, saves the kind of owner, sets the nodes to `pending`, adds one signal and answers with the workflow.
 
-- [ ] Problems give 422 with the list, and nothing changes.
-- [ ] Run twice starts no node twice.
-- [ ] After a result is deleted, Run makes it again.
+- [x] Problems give 422 with the list, and nothing changes.
+- [x] Run twice starts no node twice.
+- [x] After a result is deleted, Run makes it again.
 
 Check: `uv run pytest tests/resources/workflows/test_run.py -v`
 Files: `run.py`, `router.py`, `schema.py`, tests. Size: M. Needs: 2, 3, 4.
@@ -89,17 +89,17 @@ Files: `run.py`, `router.py`, `schema.py`, tests. Size: M. Needs: 2, 3, 4.
 
 Agreed point 14 of the spec. `GET` of one workflow reads the results of the nodes that have a job in progress, with one `get_all` call, and shows their status and progress on the nodes of the answer. Nothing is saved.
 
-- [ ] A node whose result says `running` with a progress value shows both in `GET` of the workflow. The saved node still says `pending`.
-- [ ] The counts of nodes in the answer agree with the nodes.
-- [ ] A workflow with no job in progress makes no extra read.
+- [x] A node whose result says `running` with a progress value shows both in `GET` of the workflow. The saved node still says `pending`.
+- [x] The counts of nodes in the answer agree with the nodes.
+- [x] A workflow with no job in progress makes no extra read.
 
 Check: `uv run pytest tests/resources/workflows/test_run.py -v`
 Files: `router.py`, `storage.py` or `run.py`, tests. Size: S. Needs: 3.
 
 ### Checkpoint A: after tasks 5 and 5b
 
-- [ ] A test runs a workflow of three nodes from Run to the end, with the test in the place of the workers.
-- [ ] All workflow tests of #871 still pass.
+- [x] A test runs a workflow of three nodes from Run to the end, with the test in the place of the workers.
+- [x] All workflow tests of #871 still pass.
 - [ ] The maintainer looks at the code before the next tasks.
 
 ### Task 6: changes after a run

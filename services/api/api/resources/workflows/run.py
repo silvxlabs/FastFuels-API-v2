@@ -8,6 +8,8 @@ the first signal.
 path calls it each time that a job of the workflow ends. ``show_jobs`` shows
 the state of the jobs in progress when a client reads the workflow.
 
+``set_back`` and ``note_hand_edit`` are for what a user changes after a run.
+
 Three values of a node are only for this code, and no response has them:
 
 - ``call_started``: the mark that the create call of the node was started. It
@@ -79,6 +81,8 @@ NOT_STARTED = {
     "job_resource_id": None,
     "job_resource_type": None,
 }
+# The fields of a node that ``set_back`` reads.
+SET_BACK_FIELDS = ["id", "edges", "status", "edited", *NOT_STARTED]
 
 # What a create call makes, by the response model of its route.
 _RESULT_TYPES = {
@@ -158,6 +162,82 @@ def nodes_after(node_ids: Collection[str], nodes: list[dict]) -> set[str]:
     return after
 
 
+def set_back(
+    ref: AsyncDocumentReference,
+    nodes: list[dict],
+    node_ids: Collection[str],
+    transaction: AsyncTransaction,
+    now: datetime,
+) -> list[tuple[str, str]]:
+    """Set the nodes ``node_ids`` back to ``waiting``, in the edit of a user.
+
+    A node keeps its result until a new one is ready. ``nodes`` are the nodes
+    as the transaction read them, and each changed one is updated in place.
+
+    Returns the type and the ID of the result of each job that was in progress.
+    No node points to these results now. If the transaction runs again, only
+    the list of the last time is true.
+    """
+    dropped = []
+    for node in nodes:
+        if node["id"] not in node_ids:
+            continue
+        if node.get("job_resource_id"):
+            dropped.append((node["job_resource_type"], node["job_resource_id"]))
+        # A node that already waits needs no write.
+        if (
+            node["status"] == WorkflowNodeStatus.waiting
+            and not node.get("call_started")
+            and not node.get("job_resource_id")
+            and not node.get("edited")
+        ):
+            continue
+        changes = {
+            **NOT_STARTED,
+            "status": WorkflowNodeStatus.waiting,
+            "error": None,
+            "edited": False,
+            "modified_on": now,
+        }
+        update_node(ref, node["id"], changes, transaction)
+        node.update(changes)
+    return dropped
+
+
+async def note_hand_edit(result: dict) -> None:
+    """Tell the workflow that made ``result`` that a user edited it by hand.
+
+    The node of the result gets ``edited``, and the nodes after it go back to
+    ``waiting``. The edit is already saved, so no error leaves this function.
+    """
+    workflow_id = result.get("workflow_id")
+    if not workflow_id:
+        return
+    ref = workflow_ref(workflow_id)
+    fields = [*SET_BACK_FIELDS, "resource_id"]
+
+    def made_by(nodes: list[dict]) -> set[str]:
+        return {node["id"] for node in nodes if node.get("resource_id") == result["id"]}
+
+    async def mark(transaction: AsyncTransaction, now: datetime) -> None:
+        nodes = await read_nodes(ref, fields, transaction)
+        edited = made_by(nodes)
+        for node_id in edited:
+            changes = {"edited": True, "modified_on": now}
+            update_node(ref, node_id, changes, transaction)
+        set_back(ref, nodes, nodes_after(edited, nodes), transaction, now)
+
+    try:
+        # An edit locks the workflow, so first look without one. Most of the
+        # old results have no node.
+        if made_by(await read_nodes(ref, ["id", "resource_id"])):
+            await edit_nodes(ref, mark)
+    except Exception:
+        logger.exception(
+            "Workflow %s: could not save the hand edit of %s", workflow_id, result["id"]
+        )
+
+
 async def _gone_results(nodes: list[dict]) -> set[str]:
     """The IDs of the nodes whose result, or whose job, has no document.
 
@@ -215,7 +295,11 @@ def _run_changes(nodes: list[dict], gone: set[str]) -> dict[str, dict]:
                 **_status(WorkflowNodeStatus.pending),
             }
         if node["id"] in lost:
-            changes[node["id"]] |= {"resource_id": None, "resource_type": None}
+            changes[node["id"]] |= {
+                "resource_id": None,
+                "resource_type": None,
+                "edited": False,
+            }
     return changes
 
 
@@ -292,6 +376,7 @@ async def show_jobs(nodes: list[dict]) -> None:
                 node.update(
                     resource_id=node["job_resource_id"],
                     resource_type=node["job_resource_type"],
+                    edited=False,
                 )
 
 
@@ -376,7 +461,11 @@ async def _take_result(
     replaced_resource_id = None
     if result["status"] == JobStatus.completed:
         replaced_resource_id = node["resource_id"]
-        changes |= {"resource_id": result["id"], "resource_type": resource_type}
+        changes |= {
+            "resource_id": result["id"],
+            "resource_type": resource_type,
+            "edited": False,
+        }
     if await _change(ref, node, condition, changes) and replaced_resource_id:
         logger.info(
             "Workflow %s, node %s: the %s %s replaced %s",

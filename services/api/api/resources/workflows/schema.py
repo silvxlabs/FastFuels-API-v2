@@ -98,8 +98,8 @@ _NAME = "The name of the workflow."
 _DESCRIPTION = "A description of the workflow."
 _TAGS = "Tags for the workflow."
 _KEEP_OLD_RESULTS = (
-    "What happens to the old result of a node after a new result replaces it. "
-    "False deletes the old result. True keeps it."
+    "When a node is made again, its old result stays until the new result is "
+    "ready. Then false deletes the old result, and true keeps it."
 )
 _NODE_NAME = "The name of the node, for example `Individual trees`."
 _NODE_GROUP = "The part of the workflow that the node belongs to."
@@ -229,13 +229,14 @@ class WorkflowNode(CreateWorkflowNodeRequest):
     status: WorkflowNodeStatus = Field(
         ...,
         description=(
-            "`waiting`: a node before it is not finished, or the workflow did "
-            "not run since the last change. `paused`: it is ready, but `auto` "
-            "is off. `pending`: its job is in the queue. `running`: its job is "
-            "working. `completed`: its result is ready. `failed`: its call or "
-            "its job failed. Only the response to a `GET` of one workflow "
-            "shows `running`. In the other responses, the node stays `pending` "
-            "until its job ends."
+            "`waiting`: nothing happens until you run the workflow. `paused`: "
+            "its turn came, but `auto` is off. `pending`: you ran the "
+            "workflow, and the node starts by itself. Its turn did not come "
+            "yet, or its job is in the queue. `running`: its job is working. "
+            "`completed`: its result is ready. `failed`: its call or its job "
+            "failed. Only the response to a `GET` of one workflow shows "
+            "`running`. In the other responses, the node stays `pending` until "
+            "its job ends."
         ),
     )
     progress: JobProgress | None = Field(
@@ -248,11 +249,21 @@ class WorkflowNode(CreateWorkflowNodeRequest):
         None,
         description=(
             "The ID of the resource that the node made. Null until the node "
-            "completes for the first time."
+            "completes for the first time. When the node is made again, this "
+            "stays the ID of the old result until the new result is ready. If "
+            "the result was deleted, the next run sets this to null."
         ),
     )
     resource_type: WorkflowResourceType | None = Field(
         None, description="What kind of resource `resource_id` is."
+    )
+    edited: bool = Field(
+        False,
+        description=(
+            "True if you changed the result of the node by hand after the node "
+            "made it, for example with modifications or treatments. False "
+            "again when the node goes back to `waiting` or gets a new result."
+        ),
     )
     created_on: datetime = Field(..., description="When the node was created.")
     modified_on: datetime = Field(..., description="When the node last changed.")
@@ -286,7 +297,12 @@ class WorkflowSummary(BaseModel):
         ),
     )
     node_counts: WorkflowNodeCounts = Field(
-        ..., description="The number of nodes with each status."
+        ...,
+        description=(
+            "The number of nodes with each status. Only the response to a "
+            "`GET` of one workflow counts `running` nodes. The other responses "
+            "count them as `pending`."
+        ),
     )
     created_on: datetime = Field(..., description="When the workflow was created.")
     modified_on: datetime = Field(

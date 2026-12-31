@@ -36,6 +36,7 @@ from api.resources.grids.utils import (
     validate_feature_modifications,
     validate_grid_has_band,
 )
+from api.resources.workflows.run import note_hand_edit
 from api.schema import JobStatus
 from api.tasks import create_http_task_async
 from lib.config import GRIDDLE_QUEUE, GRIDDLE_SERVICE, GRIDS_COLLECTION
@@ -166,6 +167,9 @@ async def apply_grid_modifications(
     submit another POST to retry (the new rules are applied together with the
     retained ones).
 
+    If a node of a workflow made this grid, the node shows `edited: true`, and
+    each node that needs it goes back to `waiting`.
+
     ## Error Responses
 
     - **404 Not Found**: The grid does not exist, is not owned by the caller,
@@ -254,6 +258,7 @@ async def apply_grid_modifications(
         return {**grid_data, **update}
 
     grid_data = await _append_pending(firestore_client.transaction())
+    await note_hand_edit(grid_data)
 
     # The task name embeds the fresh checksum: Cloud Tasks tombstones reused
     # task names, so re-using the bare grid_id (the create task's name) would

@@ -26,7 +26,14 @@ from api.resources.workflows.examples import (
     CREATE_WORKFLOW_OPENAPI_EXAMPLES,
     UPDATE_WORKFLOW_OPENAPI_EXAMPLES,
 )
-from api.resources.workflows.run import advance, show_jobs, start_run
+from api.resources.workflows.run import (
+    SET_BACK_FIELDS,
+    advance,
+    nodes_after,
+    set_back,
+    show_jobs,
+    start_run,
+)
 from api.resources.workflows.schema import (
     MAX_NODES,
     CreateWorkflowNodeRequest,
@@ -70,6 +77,10 @@ wildcard_router = APIRouter()
 # The signal path. The app includes this router with no key check.
 signal_router = APIRouter()
 
+# The fields of a node that decide its result. A change of one of them sets
+# the node, and the nodes after it, back to waiting.
+_CALL_FIELDS = {"path", "body", "edges"}
+
 
 def _new_node(node: dict, now: datetime) -> dict:
     """A checked node of a request, with the fields that the server fills."""
@@ -80,6 +91,7 @@ def _new_node(node: dict, now: datetime) -> dict:
         "error": None,
         "resource_id": None,
         "resource_type": None,
+        "edited": False,
         "created_on": now,
         "modified_on": now,
     }
@@ -446,6 +458,13 @@ async def update_workflow(
     If two requests change the same workflow, the last one wins. A list that
     you send removes the nodes that someone else added after you read it.
 
+    ## After a Run
+
+    If you change the `path`, the `body` or the `edges` of a node, that node
+    and each node that needs it go back to `waiting`. A change of the other
+    fields, such as `name`, sets no node back. A node that goes back keeps its
+    result until a new one is ready. To make the new results, run the workflow.
+
     ## Response
 
     Returns the workflow with all its nodes. If you sent `nodes`, they are in
@@ -488,11 +507,14 @@ async def update_workflow(
             }
             check_ids(sent, sent_ids, saved.keys())
             nodes = []
+            made_differently = set()
             for node in sent:
                 if old := saved.get(node["id"]):
                     changes = node_changes(old, node)
                     # A node that is sent again with no change is not written.
                     if changes:
+                        if changes.keys() & _CALL_FIELDS:
+                            made_differently.add(node["id"])
                         changes["modified_on"] = now
                         update_node(ref, node["id"], changes, transaction)
                     node = {**old, **changes}
@@ -502,6 +524,10 @@ async def update_workflow(
                 nodes.append(node)
             for node_id in saved.keys() - sent_ids:
                 delete_node(ref, node_id, transaction)
+            # A node that needed a removed node has new edges, so it is in
+            # made_differently too.
+            again = made_differently | nodes_after(made_differently, nodes)
+            set_back(ref, nodes, again, transaction, now)
             return now, nodes
 
         update_data["modified_on"], nodes = await edit_nodes(ref, replace, update_data)
@@ -699,7 +725,12 @@ async def update_workflow_node(
     # Update Workflow Node Endpoint
 
     Changes one node of a workflow. This only saves the change: it does not
-    start any work. The other nodes stay as they are.
+    start any work.
+
+    If you change the `path`, the `body` or the `edges`, the node and each node
+    that needs it go back to `waiting`. A change of the other fields, such as
+    `name`, sets no node back. A node that goes back keeps its result until a
+    new one is ready. To make the new results, run the workflow.
 
     ## Path Parameters
 
@@ -743,20 +774,25 @@ async def update_workflow_node(
     update_data = body.model_dump(exclude_none=True)
 
     async def change(transaction: AsyncTransaction, now: datetime) -> dict:
-        node = {**await read_node(ref, node_id, transaction), **update_data}
+        old = await read_node(ref, node_id, transaction)
+        node = {**old, **update_data, "modified_on": now}
         label = node_label(node)
-        if update_data.keys() & {"path", "body", "edges"}:
+        if update_data.keys() & _CALL_FIELDS:
             check_node(label, node, domain["id"], request.app.routes)
+        made_differently = bool(node_changes(old, update_data).keys() & _CALL_FIELDS)
+        if "edges" in update_data or made_differently:
+            saved = await read_nodes(ref, ["name", *SET_BACK_FIELDS], transaction)
+            nodes = [node if other["id"] == node_id else other for other in saved]
         # Only new edges are checked against the other nodes: a node with an
         # edge to a removed node can still get a new name.
         if "edges" in update_data:
-            saved = await read_nodes(ref, ["id", "name", "edges"], transaction)
-            nodes = [node if other["id"] == node_id else other for other in saved]
             check_sources(label, node["edges"], {other["id"] for other in nodes})
             check_loops(nodes, [node_label(other) for other in nodes])
-        changes = {**update_data, "modified_on": now}
-        update_node(ref, node_id, changes, transaction)
-        return {**node, **changes}
+        update_node(ref, node_id, {**update_data, "modified_on": now}, transaction)
+        if made_differently:
+            again = {node_id} | nodes_after({node_id}, nodes)
+            set_back(ref, nodes, again, transaction, now)
+        return node
 
     return WorkflowNode(**await edit_nodes(ref, change))
 
@@ -779,7 +815,8 @@ async def delete_workflow_node(
     delete it separately.
 
     You can remove a node that other nodes need. Those nodes keep their edges to
-    the removed node until you change them.
+    the removed node until you change them. Each node that needs the removed
+    node goes back to `waiting`, and keeps its result.
 
     ## Path Parameters
 
@@ -801,7 +838,9 @@ async def delete_workflow_node(
 
     async def remove(transaction: AsyncTransaction, now: datetime) -> None:
         await read_node(ref, node_id, transaction)
+        nodes = await read_nodes(ref, SET_BACK_FIELDS, transaction)
         delete_node(ref, node_id, transaction)
+        set_back(ref, nodes, nodes_after({node_id}, nodes), transaction, now)
 
     await edit_nodes(ref, remove)
 

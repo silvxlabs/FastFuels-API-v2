@@ -26,6 +26,7 @@ from lib.config import (
     EXPORTS_COLLECTION,
     FEATURES_COLLECTION,
     GRIDS_COLLECTION,
+    INVENTORIES_COLLECTION,
     USERS_COLLECTION,
     WORKFLOWS_COLLECTION,
 )
@@ -35,6 +36,7 @@ from tests.fixtures import load_domain_from_file
 
 COLLECTIONS = {
     "grid": GRIDS_COLLECTION,
+    "inventory": INVENTORIES_COLLECTION,
     "feature": FEATURES_COLLECTION,
     "export": EXPORTS_COLLECTION,
 }

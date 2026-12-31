@@ -18,6 +18,7 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 6. Run is accepted while a hand edit of a result is still in progress. The nodes after that result wait for the edit, then start. If the edit fails, the node of that result is `failed`. This replaces the last item of "The check before a run" in #872.
 7. A rerun that replaces a result that was edited by hand has no special rule. The setting `keep_old_results` decides whether the old result is kept.
 8. A copy of a grid or of an inventory cannot be a node in the first version. No worker makes a copy, so nothing sends a signal when it ends. Saving a workflow with a copy node is rejected. This changes what #871 accepts today.
+9. A finished result is always kept. A result that is still being made is deleted when its node is removed or edited, or when its workflow is deleted. Deleting the result stops its job.
 
 ## How it works
 
@@ -76,7 +77,7 @@ These cases need nothing:
 | Case | What happens |
 |---|---|
 | The same signal arrives twice | The second one finds nothing to start. |
-| The workflow is deleted during a run | The jobs in progress finish, and their results are kept. No new node starts. |
+| A node is removed or edited while its job runs, or the workflow is deleted during a run | The API deletes each result that is still being made, and that stops its job. Finished results are kept. |
 | Someone else calls the signal path | The API does what a signal does. A wrong ID costs one Firestore read. |
 
 These cases stop the workflow until Run is pressed:
@@ -121,9 +122,7 @@ The maintainer did not decide these.
 
 | # | Question | Recommended answer |
 |---|---|---|
-| 4 | A node is removed while its job runs. What happens to the job? | Nothing. The job finishes, and the result is kept, as the API docs say today. |
 | 5 | The owner's API key is revoked or expires during a run. Does the run continue? | Yes, like any job that is already queued. |
 | 6 | What is the format of the list of problems that Run returns? | The list format of FastAPI (`loc`, `msg`, `type`). The webapp reads it today. |
 | 7 | How does a client tell a `waiting` node that needs Run from one that starts by itself? | Show the "Run asked for this node" value on each node. |
-| 8 | A node is edited while its job runs. #872 says that the result of that job is thrown away. When? | At the edit. The edit deletes the unfinished result, and that stops the job. |
 | 9 | The API stops after it marks a node `pending` and before it saves the ID of the result. Is there repair code? | No. The node stays `pending` until the next Run puts it back to `waiting`. |

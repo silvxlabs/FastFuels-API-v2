@@ -275,9 +275,19 @@ class DuetCalibration(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    fuel_load: DuetParameterCalibration | None = None
-    fuel_depth: DuetParameterCalibration | None = None
-    fuel_moisture: DuetParameterCalibration | None = None
+    fuel_load: DuetParameterCalibration | None = Field(
+        default=None, description="Targets in kg/m**2."
+    )
+    fuel_depth: DuetParameterCalibration | None = Field(
+        default=None, description="Targets in m."
+    )
+    fuel_moisture: DuetParameterCalibration | None = Field(
+        default=None,
+        description=(
+            "Targets in %: `(wet weight - dry weight) / dry weight * 100`. Only "
+            "for `grass`, `coniferous` and `deciduous`."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_any_parameter(self) -> Self:
@@ -287,6 +297,17 @@ class DuetCalibration(BaseModel):
                 "fuel_moisture. Omit `calibration` entirely to store raw DUET "
                 "output."
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_moisture_fuel_types(self) -> Self:
+        """duet-tools 1.0.1 cannot apply a moisture target to litter or all."""
+        for fuel_type in ("litter", "all"):
+            if self.fuel_moisture and getattr(self.fuel_moisture, fuel_type):
+                raise ValueError(
+                    f"fuel_moisture has no target for '{fuel_type}'. Set targets "
+                    "for grass, coniferous or deciduous instead."
+                )
         return self
 
 

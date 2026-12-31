@@ -52,6 +52,13 @@ def export_with_different_owner(firestore_client, domain_with_different_owner):
 
 ROUTE = "/exports"
 
+# Each list filter alone, then all of them together.
+EXPORT_FILTERS = [
+    "source_name=geotiff",
+    "tag=fixture",
+    "source_name=geotiff&tag=fixture",
+]
+
 
 # GET /exports/{export_id} Tests
 
@@ -199,6 +206,22 @@ class TestListExports:
             url += f"&sort_order={sort_order}"
         response = client.get(url)
         assert response.status_code == 200
+
+    @pytest.mark.parametrize("filters", EXPORT_FILTERS)
+    @pytest.mark.parametrize("with_domain", [False, True], ids=["all", "domain"])
+    @pytest.mark.parametrize("sort_by", ["created_on", "modified_on", "name"])
+    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    def test_list_filter_and_sort(
+        self, owner_with_export, filters, with_domain, sort_by, sort_order
+    ):
+        """A filtered list can be sorted (issue #925)."""
+        client, export = owner_with_export
+        url = f"{ROUTE}?{filters}&sort_by={sort_by}&sort_order={sort_order}"
+        if with_domain:
+            url += f"&domain_id={export['domain_id']}"
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        assert export["id"] in [e["id"] for e in response.json()["exports"]]
 
     def test_list_pagination(self, owner_with_export):
         """Pagination parameters work."""

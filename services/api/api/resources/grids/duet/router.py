@@ -150,7 +150,14 @@ async def create_duet_grid(
 
     Each of `fuel_load`, `fuel_depth`, and `fuel_moisture` is calibrated
     independently, and within each, per fuel type (`grass`, `coniferous`,
-    `deciduous`, `litter`, or `all` — which is exclusive of the others). Methods:
+    `deciduous`, `litter`, or `all` — which is exclusive of the others).
+    `fuel_moisture` accepts only `grass`, `coniferous` and `deciduous`.
+
+    Targets have the unit of the band: `fuel_load` in kg/m**2, `fuel_depth` in m,
+    and `fuel_moisture` in %, which is
+    `(wet weight - dry weight) / dry weight * 100`. For example, 8 means 8 %.
+
+    Methods:
 
     - `maxmin` — rescale to a target maximum and minimum. Best when fuel data
       are limited, or when their distribution does not resemble DUET's.

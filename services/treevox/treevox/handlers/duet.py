@@ -482,7 +482,9 @@ def _build_targets(calibration_config: dict) -> dict:
                         "create time, so this indicates a malformed grid document."
                     ),
                 )
-            kwargs = {key: target[key] for key in required}
+            # Moisture targets are a percentage; DUET works in fractions.
+            scale = 100.0 if duet_parameter == "moisture" else 1.0
+            kwargs = {key: target[key] / scale for key in required}
             assigned[fuel_type] = assign_targets(method=method, **kwargs)
         parameter_targets[duet_parameter] = set_fuel_parameter(
             parameter=duet_parameter, **assigned

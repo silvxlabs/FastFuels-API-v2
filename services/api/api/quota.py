@@ -12,10 +12,8 @@ to the 429 it is modeled on.
 """
 
 import asyncio
-import json
 import logging
 import os
-import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
@@ -474,24 +472,6 @@ SOURCE_503_RESPONSE: dict = {
 }
 
 
-class _StructuredLogHandler(logging.Handler):
-    """Write each record as one JSON line, so Cloud Logging stores ``severity``,
-    ``code`` and ``source`` as fields of ``jsonPayload``."""
-
-    def emit(self, record: logging.LogRecord) -> None:
-        entry = {
-            "severity": record.levelname,
-            "message": record.getMessage(),
-            "code": "SOURCE_UNAVAILABLE",
-            "source": getattr(record, "source", None),
-        }
-        print(json.dumps(entry), file=sys.stderr)
-
-
-_source_logger = logging.getLogger(f"{__name__}.source_unavailable")
-_source_logger.addHandler(_StructuredLogHandler())
-
-
 def raise_source_unavailable(
     source: OutsideSource, message: str, error: Exception
 ) -> NoReturn:
@@ -500,8 +480,9 @@ def raise_source_unavailable(
     Use it only before anything is written, so a 503 always means that
     nothing was created.
     """
-    _source_logger.warning(
-        f"Outside source {source} unavailable: {error}", extra={"source": source}
+    logger.warning(
+        f"Outside source {source} unavailable: {error}",
+        extra={"code": "SOURCE_UNAVAILABLE", "source": source},
     )
     raise HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

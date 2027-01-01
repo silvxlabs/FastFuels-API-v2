@@ -209,7 +209,7 @@ clouds of the domain itself. It does not delete exports, so an export job of suc
 Run adds a new signal each time, and `advance` continues from the saved state. So Run repairs these two cases:
 
 - The queue stopped sending a signal. It tries a signal 15 times, for about 1 hour (the values are in FastFuels-IaC).
-  This happens when the owner has too many jobs in progress for that long, because `advance` then answers 429. It also
+  This happens when the owner has too many jobs in progress for that long, because `advance` then answers 409. It also
   happens when the API has an error for that long. The ready nodes stay `pending`.
 - A worker did not add the signal in any of its deliveries. The result is finished, but its node is not updated.
 

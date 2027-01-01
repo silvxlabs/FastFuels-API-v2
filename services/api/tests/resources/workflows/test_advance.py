@@ -484,12 +484,12 @@ class TestRejectedCall:
 
 
 class TestTooManyJobs:
-    def test_answers_429_and_the_node_stays_pending(self, env):
+    def test_answers_409_and_the_node_stays_pending(self, env):
         env.set_quotas(max_active_grids=1)
         workflow_id = env.create(env.grid_node("one"), env.grid_node("two"))
         env.accept(workflow_id)
 
-        assert env.advance(workflow_id).status_code == 429
+        assert env.advance(workflow_id).status_code == 409
 
         [grid] = env.results(workflow_id)
         nodes = env.nodes(workflow_id)

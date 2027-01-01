@@ -46,7 +46,7 @@ The rules for statuses, edits, hand edits, deleted results and the check before 
 5. The API fills the edges with the IDs of the needed results. Then it makes the create call inside its own process, as the owner.
 6. The API saves the ID of the new result on the node. If the endpoint rejects the call, the node is `failed` with the reason.
 7. If the new result is already finished, the API sets the node to its status and goes back to step 3.
-8. If a create call answers "too many jobs", the API removes the mark, the node stays `pending`, and the path answers 429. The queue then sends the signal again. The first wait is 60 s, and the waits grow to 5 minutes. After 1 hour the queue stops.
+8. If a create call answers "too many jobs", the API removes the mark, the node stays `pending`, and the path answers 409. The queue then sends the signal again. The answer is not 429, because Cloud Tasks then slows the queue for every workflow. The first wait is 60 s, and the waits grow to 5 minutes. After 1 hour the queue stops.
 
 ### When a job ends
 

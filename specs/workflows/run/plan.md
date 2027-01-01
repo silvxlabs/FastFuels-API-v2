@@ -58,7 +58,7 @@ Files: `lib/jobs.py`, `lib/config.py`, `.env.example`, tests, and `pyproject.tom
 
 - [x] A node starts when the nodes that it needs are `completed`. With auto off, it becomes `paused`. A rejected call makes it `failed` with the reason.
 - [x] Two `advance` calls at the same time start a node one time.
-- [x] "Too many jobs" answers 429 and the node stays `pending`. A concatenate node finishes in the same call, and the node after it starts.
+- [x] "Too many jobs" answers 409 and the node stays `pending`. A concatenate node finishes in the same call, and the node after it starts.
 
 Check: `uv run pytest tests/resources/workflows/test_advance.py -v` (local API server running)
 Files: `api/resources/workflows/run.py` (new), `storage.py`, `router.py`, `api/app.py`, tests. Size: M. Needs: 1.

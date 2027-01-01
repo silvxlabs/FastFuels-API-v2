@@ -892,11 +892,12 @@ async def advance_workflow(request: Request, workflow_id: str):
 
     A worker adds this call to the signal queue when a job of the workflow ends.
     A worker has no key, so the path checks none. An unknown ID does nothing.
-    A 429 makes the queue send the signal again.
+    A 409 makes the queue send the signal again. A 429 does that too, but it
+    also makes Cloud Tasks slow the queue for every workflow.
     """
     if await advance(request.app, workflow_id):
         raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            status_code=status.HTTP_409_CONFLICT,
             detail=(
                 "The owner of the workflow has too many jobs in progress. Send "
                 "the signal again."

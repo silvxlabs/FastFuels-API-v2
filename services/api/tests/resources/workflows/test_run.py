@@ -11,7 +11,6 @@ Requires a running local API server (http://127.0.0.1:8080) and Firestore.
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-from uuid import uuid4
 
 import httpx
 import pytest
@@ -19,13 +18,13 @@ from api.app import app
 from api.resources.keys.schema import Access
 from api.resources.workflows import run as run_module
 from api.resources.workflows.router import run_workflow, update_workflow
-from api.resources.workflows.run import _call_in_progress, nodes_after, start_run
+from api.resources.workflows.run import _not_started, nodes_after, start_run
 from api.resources.workflows.schema import UpdateWorkflowRequest
 from api.resources.workflows.storage import update_node_if, workflow_ref
 from api.tasks import SKIP_DISPATCH_HEADER
 from fastapi import HTTPException
 
-from lib.config import GRIDS_COLLECTION, WORKFLOWS_COLLECTION
+from lib.config import WORKFLOWS_COLLECTION
 from tests.conftest import TEST_URL
 from tests.resources.workflows.conftest import edge
 from tests.resources.workflows.test_advance import (
@@ -39,6 +38,7 @@ from tests.resources.workflows.test_advance import (
 )
 
 SIGNAL = "api.resources.workflows.run.signal_workflow"
+MARK = {"call_started": True}
 
 
 @pytest.fixture
@@ -494,26 +494,28 @@ class TestSignal:
 
 @pytest.mark.asyncio(loop_scope="session")
 class TestRunAndAdvanceTogether:
-    async def test_write_of_advance_during_a_run_is_not_lost(self, env, monkeypatch):
-        """``advance`` saves the job of a node between the read and the write of Run.
+    async def test_mark_of_advance_during_a_run_is_not_removed(self, env, monkeypatch):
+        """``advance`` marks a node between the read and the write of Run.
 
-        Firestore lets one of the two finish first. If it is ``advance``, Run
-        reads the node again and leaves the job. If it is Run, the write of
-        ``advance`` tests the node again and is not made. In no case does
-        ``advance`` save a job that Run then removes.
+        Run writes the node here, because the result of the node before it is
+        gone. Firestore lets one of the two finish first. If it is ``advance``,
+        Run reads the node again and leaves the mark. If it is Run, ``advance``
+        makes the mark after it. In no case does Run remove the mark, which
+        lets a second signal start the node a second time.
         """
-        workflow_id = env.create(env.grid_node("grid"))
-        assert run(env, workflow_id).status_code == 200
-        node_id = env.nodes(workflow_id)["grid"]["id"]
-        # The create call of the node is in progress.
+        workflow_id = env.create(env.grid_node("grid"), export_node(env))
+        run(env, workflow_id)
+        work(env, workflow_id)
+        nodes = env.nodes(workflow_id)
+        delete_result(env, "grid", nodes["grid"]["resource_id"])
+        # The export is accepted and not started.
+        node_id = nodes["export"]["id"]
         saved_workflow_ref = env.db.collection(WORKFLOWS_COLLECTION).document(
             workflow_id
         )
         saved_workflow_ref.collection("nodes").document(node_id).update(
-            {"call_started": True}
+            {"status": "pending"}
         )
-        job = {"id": uuid4().hex, "owner_id": env.owner_id, "status": "pending"}
-        env.seed(GRIDS_COLLECTION, job)
         ref = workflow_ref(workflow_id)
         check = run_module.check_workflow
         writes = []
@@ -521,8 +523,7 @@ class TestRunAndAdvanceTogether:
         async def check_while_advance_writes(*args):
             # Run read the nodes and did not write them yet.
             if not writes:
-                changes = {"job_resource_id": job["id"], "job_resource_type": "grid"}
-                write = update_node_if(ref, node_id, _call_in_progress, changes)
+                write = update_node_if(ref, node_id, _not_started, MARK)
                 writes.append(asyncio.create_task(write))
                 await asyncio.sleep(0.3)
             return await check(*args)
@@ -531,11 +532,11 @@ class TestRunAndAdvanceTogether:
         with patch(SIGNAL):
             await start_run(ref, env.domain_id, app.routes, "personal")
         [write] = writes
-        job_was_saved = await write
+        assert await write
 
-        saved = env.nodes(workflow_id)["grid"]
-        if job_was_saved:
-            assert saved["job_resource_id"] == job["id"]
-            assert saved["call_started"] is True
-        else:
-            assert_not_started(saved)
+        saved = env.nodes(workflow_id)
+        # Run made the node of the lost result ready to start again.
+        assert saved["grid"]["status"] == "pending"
+        assert saved["grid"]["resource_id"] is None
+        assert saved["export"]["status"] == "pending"
+        assert saved["export"]["call_started"] is True

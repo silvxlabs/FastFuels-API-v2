@@ -11,9 +11,20 @@ from collections import Counter
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Body, HTTPException, Query, Request, status
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Security,
+    status,
+)
+from fastapi.security import HTTPAuthorizationCredentials
 from google.cloud.firestore import AsyncTransaction
 
+from api.auth import API_KEY_HEADER, AUTH_BEARER, authenticate_user
 from api.db.documents import (
     get_document_async,
     list_documents_async,
@@ -73,6 +84,7 @@ from api.resources.workflows.validate import (
     resolve_labels,
 )
 from api.schema import SortOrder
+from api.tasks import skip_dispatch
 from lib.config import WORKFLOWS_COLLECTION
 
 router = APIRouter()
@@ -882,16 +894,28 @@ async def delete_workflow_node(
     await delete_unfinished(request.app, request_owner(request), domain["id"], dropped)
 
 
+async def _key_for_the_skip_header(
+    request: Request,
+    api_key: str = Security(API_KEY_HEADER),
+    bearer: HTTPAuthorizationCredentials = Security(AUTH_BEARER),
+) -> None:
+    """The skip header starts no worker, so a caller with no key cannot use it."""
+    if skip_dispatch.get():
+        await authenticate_user(request, api_key, bearer)
+
+
 @signal_router.post(
     "/{workflow_id}/advance",
     status_code=status.HTTP_204_NO_CONTENT,
     include_in_schema=False,
+    dependencies=[Depends(_key_for_the_skip_header)],
 )
 async def advance_workflow(request: Request, workflow_id: str):
     """Start the nodes of a workflow that are ready.
 
     A worker adds this call to the signal queue when a job of the workflow ends.
     A worker has no key, so the path checks none. An unknown ID does nothing.
+    Only the skip header of the tests needs a key.
     A 409 makes the queue send the signal again. A 429 does that too, but it
     also makes Cloud Tasks slow the queue for every workflow.
     """

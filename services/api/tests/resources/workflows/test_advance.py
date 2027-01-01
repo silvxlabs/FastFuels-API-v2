@@ -22,7 +22,7 @@ from api.resources.features.road.examples import EXAMPLE_ROAD_GEOJSON
 from api.resources.workflows import run as run_module
 from api.resources.workflows.calls import call_as_owner
 from api.resources.workflows.run import advance
-from api.tasks import skip_dispatch
+from api.tasks import SKIP_DISPATCH_HEADER, skip_dispatch
 from google.cloud.firestore import FieldFilter
 
 from lib.config import (
@@ -625,6 +625,19 @@ class TestSignalPath:
 
         assert response.status_code == 204
         assert response.content == b""
+
+    def test_skip_header_needs_a_key(self, no_key, env):
+        """The skip header starts no worker, so a job made with it never ends."""
+        workflow_id = env.create(env.grid_node("grid"))
+        env.accept(workflow_id)
+
+        response = no_key.post(
+            f"/workflows/{workflow_id}/advance", headers={SKIP_DISPATCH_HEADER: "1"}
+        )
+
+        assert response.status_code == 401
+        assert env.results(workflow_id) == []
+        assert_not_started(env.nodes(workflow_id)["grid"])
 
     def test_other_paths_still_need_a_key(self, no_key, env):
         workflow_id = env.create(env.grid_node("grid"))

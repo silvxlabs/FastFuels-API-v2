@@ -16,7 +16,6 @@ on a result as a worker does, and calls the signal path itself.
 Requires a running local API server (http://127.0.0.1:8080) and Firestore.
 """
 
-from contextlib import contextmanager
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -28,13 +27,14 @@ from api.resources.keys.schema import Access
 from api.resources.workflows import run as run_module
 from api.resources.workflows.calls import call_as_owner
 from api.resources.workflows.run import advance, delete_result
-from api.tasks import SKIP_DISPATCH_HEADER, skip_dispatch
+from api.tasks import SKIP_DISPATCH_HEADER
 
 from lib.config import POINT_CLOUDS_COLLECTION, WORKFLOWS_COLLECTION
 from tests.resources.workflows.test_advance import (
     COLLECTIONS,
     RunEnv,
     assert_not_started,
+    no_workers,
 )
 from tests.resources.workflows.test_changes import (
     change,
@@ -130,16 +130,6 @@ def finished(env, request) -> tuple[str, dict[str, dict]]:
     assert {node["status"] for node in nodes.values()} == {"completed"}
     env.end_job("grid", nodes["grid"]["resource_id"], request.param)
     return workflow_id, nodes
-
-
-@contextmanager
-def no_workers():
-    """What the skip header does, for code that runs inside the test process."""
-    token = skip_dispatch.set(True)
-    try:
-        yield
-    finally:
-        skip_dispatch.reset(token)
 
 
 async def send(env, method, url, **kwargs) -> httpx.Response:

@@ -8,7 +8,9 @@ job end, a test writes the final status on the result and calls the signal path
 again.
 """
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from unittest.mock import patch
 
@@ -17,7 +19,9 @@ import pytest
 from api.app import app
 from api.quota import iso_week_id
 from api.resources.features.road.examples import EXAMPLE_ROAD_GEOJSON
+from api.resources.workflows import run as run_module
 from api.resources.workflows.run import advance
+from api.tasks import skip_dispatch
 from google.cloud.firestore import FieldFilter
 
 from lib.config import (
@@ -170,6 +174,16 @@ def env(isolated_owner, firestore_client):
     env.clean_up()
 
 
+@contextmanager
+def no_workers():
+    """What the skip header does, for code that runs inside the test process."""
+    token = skip_dispatch.set(True)
+    try:
+        yield
+    finally:
+        skip_dispatch.reset(token)
+
+
 def assert_not_started(node: dict):
     assert not node.get("call_started")
     assert node.get("job_resource_id") is None
@@ -235,6 +249,72 @@ class TestStart:
         assert [answer.status_code for answer in answers] == [204] * 4
         [grid] = env.results(workflow_id)
         assert env.nodes(workflow_id)["grid"]["job_resource_id"] == grid["id"]
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_signal_that_loses_a_write_still_starts_the_next_node(self, env):
+        """Two jobs end close together, and the node after them needs both.
+
+        Each signal reads the nodes one time. The signal of the job that ends
+        last has an old copy of the other node, and the first signal saves that
+        node before it. The last signal must still see that both are completed.
+        """
+        workflow_id = env.create(
+            env.node("one", "features/road/osm"),
+            env.node("two", "features/road/osm"),
+            env.grid_node(
+                "after both",
+                body={"modifications": CLEAR_AT_FEATURE["modifications"] * 2},
+                edges=[
+                    ("one", "modifications.0.conditions.0.feature_id"),
+                    ("two", "modifications.1.conditions.0.feature_id"),
+                ],
+            ),
+        )
+        env.accept(workflow_id)
+        assert env.advance(workflow_id).status_code == 204
+        nodes = env.nodes(workflow_id)
+        # advance looks at the nodes in the order of their IDs.
+        late, early = sorted((nodes["one"], nodes["two"]), key=lambda node: node["id"])
+        env.end_job("feature", early["job_resource_id"])
+
+        signals = {}
+        at_write = {"first": asyncio.Event(), "last": asyncio.Event()}
+        go_on = {"first": asyncio.Event(), "last": asyncio.Event()}
+        take_result = run_module._take_result
+
+        async def wait_before_the_write(*args):
+            # Hold each signal just before it saves the node of the early job.
+            if args[4]["id"] == early["id"]:
+                [name] = [
+                    name
+                    for name, task in signals.items()
+                    if task is asyncio.current_task()
+                ]
+                at_write[name].set()
+                await go_on[name].wait()
+            return await take_result(*args)
+
+        with (
+            no_workers(),
+            patch.object(run_module, "_take_result", wait_before_the_write),
+        ):
+            # The first signal sees the late job still at work.
+            signals["first"] = asyncio.create_task(advance(app, workflow_id))
+            await at_write["first"].wait()
+            # The late job ends. Its signal reads the nodes before the first
+            # signal saves anything.
+            env.end_job("feature", late["job_resource_id"])
+            signals["last"] = asyncio.create_task(advance(app, workflow_id))
+            await at_write["last"].wait()
+            go_on["first"].set()
+            await signals["first"]
+            go_on["last"].set()
+            await signals["last"]
+
+        nodes = env.nodes(workflow_id)
+        assert nodes["one"]["status"] == nodes["two"]["status"] == "completed"
+        [grid] = env.results(workflow_id)
+        assert nodes["after both"]["job_resource_id"] == grid["id"]
 
     def test_failed_job_fails_its_node_and_holds_the_next_node(self, env):
         workflow_id = env.create(

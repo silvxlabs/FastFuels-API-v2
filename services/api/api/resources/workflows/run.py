@@ -56,6 +56,7 @@ from api.resources.workflows.schema import (
 from api.resources.workflows.storage import (
     edit_nodes,
     read_nodes,
+    saved_node,
     update_node,
     update_node_if,
     workflow_ref,
@@ -519,12 +520,14 @@ async def _change(
 ) -> bool:
     """Save ``changes`` on a node if ``condition`` holds for the saved node.
 
-    A user can remove a node, or set it back to ``waiting``, at any time. Then
-    nothing is written, and ``node`` stays as it was read.
+    A user, or another signal, can change the node first. Then nothing is
+    written, and ``node`` gets what is saved now.
     """
     changed = await update_node_if(ref, node["id"], condition, changes)
     if changed:
         node.update(changes)
+    else:
+        node.update(await saved_node(ref, node["id"]))
     return changed
 
 

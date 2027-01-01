@@ -96,6 +96,12 @@ async def read_node(
     return _decode_node(snapshot.to_dict())
 
 
+async def saved_node(ref: AsyncDocumentReference, node_id: str) -> dict:
+    """One node of a workflow as it is saved now. Empty if the node is gone."""
+    snapshot = await ref.collection(NODES_COLLECTION).document(node_id).get()
+    return _decode_node(snapshot.to_dict() or {})
+
+
 def _same_json(a: Any, b: Any) -> bool:
     """Whether two JSON values are equal. In Python, but not in JSON, 1 is True."""
     if isinstance(a, dict) and isinstance(b, dict):

@@ -662,12 +662,15 @@ async def _start(
         await _take_result(
             app, ref, owner, workflow, node, _call_in_progress, resource_type, result
         )
-    elif not await _change(
+    elif await _change(
         ref,
         node,
         _call_in_progress,
         {"job_resource_id": result["id"], "job_resource_type": resource_type},
     ):
+        # A signal that came before this write found no job on the node.
+        await _end_job(app, ref, owner, workflow, node)
+    else:
         # A user removed the node, or set it back, during its create call. No
         # node points to the new job.
         logger.info(

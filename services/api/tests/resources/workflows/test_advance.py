@@ -20,6 +20,7 @@ from api.app import app
 from api.quota import iso_week_id
 from api.resources.features.road.examples import EXAMPLE_ROAD_GEOJSON
 from api.resources.workflows import run as run_module
+from api.resources.workflows.calls import call_as_owner
 from api.resources.workflows.run import advance
 from api.tasks import skip_dispatch
 from google.cloud.firestore import FieldFilter
@@ -315,6 +316,43 @@ class TestStart:
         assert nodes["one"]["status"] == nodes["two"]["status"] == "completed"
         [grid] = env.results(workflow_id)
         assert nodes["after both"]["job_resource_id"] == grid["id"]
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_job_that_ends_during_its_create_call_is_not_missed(self, env):
+        """A job ends before the API saves the ID of the job on the node.
+
+        The signal of the job then finds no job on the node, and no other
+        signal comes.
+        """
+        workflow_id = env.create(
+            env.grid_node("grid"),
+            env.node(
+                "export", "grids/{grid_id}/exports/zarr", edges=[("grid", "grid_id")]
+            ),
+        )
+        env.accept(workflow_id)
+
+        async def call_while_the_job_ends(app, method, path, **kwargs):
+            response = await call_as_owner(app, method, path, **kwargs)
+            if path.endswith("grids/topography/landfire"):
+                env.end_job("grid", response.json()["id"])
+                assert await advance(app, workflow_id) is False
+                assert not env.nodes(workflow_id)["grid"].get("job_resource_id")
+            return response
+
+        with (
+            no_workers(),
+            patch.object(run_module, "call_as_owner", call_while_the_job_ends),
+        ):
+            assert await advance(app, workflow_id) is False
+
+        nodes = env.nodes(workflow_id)
+        [grid] = env.results(workflow_id)
+        assert nodes["grid"]["status"] == "completed"
+        assert nodes["grid"]["resource_id"] == grid["id"]
+        assert_not_started(nodes["grid"])
+        [export] = env.results(workflow_id, "export")
+        assert nodes["export"]["job_resource_id"] == export["id"]
 
     def test_failed_job_fails_its_node_and_holds_the_next_node(self, env):
         workflow_id = env.create(

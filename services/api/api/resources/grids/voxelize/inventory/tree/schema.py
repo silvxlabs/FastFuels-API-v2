@@ -26,6 +26,10 @@ from api.resources.crown_radius import (
     MaxCrownRadiusSource,
 )
 from api.resources.features.schema import FeatureType
+from api.resources.grids.alignment import (
+    GridLatticeDomainTarget,
+    GridLatticeSpecification,
+)
 from api.resources.grids.schema import Band, BandType, validate_no_duplicates
 from api.resources.input_requirements import feature, input_requirements, inventory
 from api.resources.inventories.schema import TREE_ID_COLUMN
@@ -556,6 +560,12 @@ def _default_bands() -> list[TreeBand]:
     return [TreeBand.bulk_density_foliage_live]
 
 
+ALIGNMENT_DESCRIPTION = (
+    'Horizontal alignment target. Default `target="domain"` anchors voxels to '
+    'the domain origin. `target="grid"` aligns to an existing grid by id.'
+)
+
+
 class TreeInventoryVoxelizationSource(BaseModel):
     """Source metadata stored on the Grid document for reproducibility.
 
@@ -578,6 +588,10 @@ class TreeInventoryVoxelizationSource(BaseModel):
     )
     resolution: Resolution3D = Field(
         description="Voxel resolution (horizontal x/y, vertical z) in meters.",
+    )
+    alignment: GridLatticeSpecification = Field(
+        default_factory=GridLatticeDomainTarget,
+        description=ALIGNMENT_DESCRIPTION,
     )
     bands: list[TreeBand]
     crown_profile_model: CrownProfileModel
@@ -661,6 +675,10 @@ class CreateTreeInventoryRequest(BaseModel):
         default_factory=_default_resolution,
         description="Voxel resolution (horizontal x/y, vertical z) in meters.",
     )
+    alignment: GridLatticeSpecification = Field(
+        default_factory=GridLatticeDomainTarget,
+        description=ALIGNMENT_DESCRIPTION,
+    )
     bands: list[TreeBand] = Field(
         default_factory=_default_bands,
         min_length=1,
@@ -712,6 +730,24 @@ class CreateTreeInventoryRequest(BaseModel):
     @classmethod
     def no_duplicate_bands(cls, v: list[TreeBand]) -> list[TreeBand]:
         return validate_no_duplicates(v)
+
+    @model_validator(mode="after")
+    def resolve_horizontal_resolution(self) -> Self:
+        """Settle on one horizontal cell size, stored in `resolution`."""
+        aligned = self.alignment.resolution
+        if aligned is None:
+            return self
+        if "resolution" not in self.model_fields_set:
+            self.resolution = Resolution3D(
+                horizontal=aligned, vertical=self.resolution.vertical
+            )
+        elif aligned != self.resolution.horizontal:
+            raise ValueError(
+                f"alignment.resolution ({aligned}) must equal "
+                f"resolution.horizontal ({self.resolution.horizontal}). "
+                "Omit alignment.resolution to use resolution.horizontal."
+            )
+        return self
 
     @model_validator(mode="after")
     def resolve_conditional_defaults(self) -> Self:

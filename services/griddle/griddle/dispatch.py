@@ -32,6 +32,7 @@ from lib.firestore import (
     get_document,
     update_document_or_cancel,
 )
+from lib.grids import load_target_grid_doc
 from lib.landfire import LANDFIRE_VERSIONS
 
 META_CHM_ATTRIBUTION = {
@@ -71,27 +72,6 @@ def update_grid_metadata(grid_id: str, data: dict) -> None:
     DocumentNotFoundError (→ HTTP 500 + Cloud Tasks retry) (#593).
     """
     update_document_or_cancel(GRIDS_COLLECTION, grid_id, data)
-
-
-def _load_target_grid_doc(alignment: dict | None) -> dict | None:
-    """Load the target grid document from Firestore when the alignment uses
-    ``target="grid"``. Returns ``None`` for any other target."""
-    if not alignment or alignment.get("target") != "grid":
-        return None
-    grid_id = alignment["grid_id"]
-    try:
-        _, snapshot = get_document(GRIDS_COLLECTION, grid_id)
-    except DocumentNotFoundError:
-        raise ProcessingError(
-            code="TARGET_GRID_NOT_FOUND",
-            message=f"alignment.grid_id '{grid_id}' not found in Firestore.",
-            suggestion=(
-                "Ensure the alignment target grid still exists. The API "
-                "validates this at request time but the grid may have been "
-                "deleted before the worker ran."
-            ),
-        )
-    return snapshot.to_dict()
 
 
 def dispatch_handler(
@@ -185,7 +165,7 @@ def handle_landfire(
     product = source["product"]
     extent_buffer_cells = source.get("extent_buffer_cells", 0)
     alignment = source.get("alignment") or {"target": "domain"}
-    target_grid_doc = _load_target_grid_doc(alignment)
+    target_grid_doc = load_target_grid_doc(alignment)
 
     # A disturbance plan stored on a fuel model grid's source means the grid is
     # built from the plan; the API decides it, griddle only executes it.
@@ -295,7 +275,7 @@ def handle_pim(
     bands = source.get("bands", ["tm_id"])
     extent_buffer_cells = source.get("extent_buffer_cells", 0)
     alignment = source.get("alignment") or {"target": "domain"}
-    target_grid_doc = _load_target_grid_doc(alignment)
+    target_grid_doc = load_target_grid_doc(alignment)
 
     progress(f"Fetching PIM {product} v{version}...", 10)
 
@@ -338,7 +318,7 @@ def handle_layerset(
     overlap_method = source.get("overlap_method", "mean")
     extent_buffer_cells = source.get("extent_buffer_cells", 0)
     alignment = source.get("alignment") or {"target": "domain"}
-    target_grid_doc = _load_target_grid_doc(alignment)
+    target_grid_doc = load_target_grid_doc(alignment)
 
     progress(f"Rasterizing layerset {layerset_id}...", 10)
 
@@ -416,7 +396,7 @@ def handle_resample(
     progress("Resampling grid...", 10)
 
     alignment = source["alignment"]
-    target_grid_doc = _load_target_grid_doc(alignment)
+    target_grid_doc = load_target_grid_doc(alignment)
 
     # Pull band types off the source grid so resample can apply role-aware
     # method defaults per variable.
@@ -521,7 +501,7 @@ def handle_canopy(
     version = source.get("version", "2")
     extent_buffer_cells = source.get("extent_buffer_cells", 0)
     alignment = source.get("alignment") or {"target": "domain"}
-    target_grid_doc = _load_target_grid_doc(alignment)
+    target_grid_doc = load_target_grid_doc(alignment)
 
     progress(f"Fetching canopy {product} v{version}...", 10)
 
@@ -629,7 +609,7 @@ def handle_3dep(
     product = source["product"]
     source_resolution = source.get("source_resolution", 10)
     alignment = source.get("alignment") or {"target": "domain"}
-    target_grid_doc = _load_target_grid_doc(alignment)
+    target_grid_doc = load_target_grid_doc(alignment)
 
     progress(f"Fetching 3DEP {product} {source_resolution}m...", 10)
 

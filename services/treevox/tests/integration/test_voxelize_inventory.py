@@ -7,16 +7,36 @@ tests exist to exercise the pieces unit tests can't fake cheaply:
     against a real domain large enough to span multiple chunks/batches.
   - The GCS 404 path for a missing source inventory, which is hard to
     simulate meaningfully with mocks.
+  - Loading an alignment target grid from Firestore.
 
 Each test takes ~30s, so we keep the list short.
 """
 
 from __future__ import annotations
 
+from uuid import uuid4
+
 import numpy as np
 import pytest
 
+from lib.config import GRIDS_COLLECTION
+from lib.firestore.documents import delete_document, set_document
+from lib.testing import SHARED_TEST_DOMAINS_DIR, load_json
+
 pytestmark = pytest.mark.integration
+
+
+def _domain_lower_left() -> tuple[float, float]:
+    """Lower-left corner of the Blue Mountain domain's bounding box."""
+    domain = load_json(SHARED_TEST_DOMAINS_DIR / "blue_mtn.json")
+    ring = np.array(domain["features"][0]["geometry"]["coordinates"][0])
+    left, bottom = ring.min(axis=0)
+    return float(left), float(bottom)
+
+
+def _grid_lower_left(georeference: dict) -> tuple[float, float]:
+    _, _, left, _, cell_y, top = georeference["transform"]
+    return left, top + georeference["shape"][-2] * cell_y
 
 
 def test_voxelize_pim_inventory_all_bands(treevox_runner):
@@ -76,6 +96,8 @@ def test_voxelize_pim_inventory_all_bands(treevox_runner):
     geo = result.grid["georeference"]
     assert len(geo["shape"]) == 3
     assert len(geo["transform"]) == 6
+    # Voxels start at the domain's lower-left corner by default.
+    assert _grid_lower_left(geo) == pytest.approx(_domain_lower_left(), abs=1e-6)
     chunks = result.grid["chunks"]
     assert chunks is not None
     assert len(chunks["shape"]) == 3
@@ -86,6 +108,43 @@ def test_voxelize_pim_inventory_all_bands(treevox_runner):
         * chunks["count_by_axis"]["y"]
         * chunks["count_by_axis"]["x"]
     )
+
+
+def test_voxels_align_to_target_grid(treevox_runner):
+    """Voxels take a 30 m target grid's corner and extent but stay at 2 m."""
+    domain_left, domain_bottom = _domain_lower_left()
+    left, bottom = domain_left - 7.0, domain_bottom - 5.0
+    rows, cols = 31, 45  # covers the domain
+    target_id = f"test-{uuid4().hex}"
+    set_document(
+        GRIDS_COLLECTION,
+        target_id,
+        {
+            "id": target_id,
+            "status": "completed",
+            "georeference": {
+                "crs": "EPSG:32611",
+                "transform": [30.0, 0.0, left, 0.0, -30.0, bottom + rows * 30.0],
+                "shape": [rows, cols],
+            },
+        },
+    )
+    try:
+        result = treevox_runner(
+            static_inventory="static-test-blue-mtn-pim-inventory",
+            alignment={"target": "grid", "grid_id": target_id},
+        )
+    finally:
+        delete_document(GRIDS_COLLECTION, target_id)
+
+    geo = result.grid["georeference"]
+    assert _grid_lower_left(geo) == pytest.approx((left, bottom), abs=1e-6)
+    assert geo["transform"][0] == 2.0
+    assert geo["shape"][1:] == [rows * 15, cols * 15]
+
+    volume_fraction = result.ds["volume_fraction"]
+    assert list(volume_fraction.shape) == geo["shape"]
+    assert volume_fraction.values.sum() > 0
 
 
 def test_inventory_not_found_fails_gracefully(treevox_runner):

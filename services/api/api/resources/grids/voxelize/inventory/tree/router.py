@@ -27,7 +27,10 @@ from api.quota import QUOTA_429_RESPONSE, enforce_create_quotas, register_dispat
 from api.resources.crown_radius import InventoryColumnMaxCrownRadiusSource
 from api.resources.features.schema import FeatureType
 from api.resources.grids.schema import Grid
-from api.resources.grids.utils import incomplete_inventory_columns
+from api.resources.grids.utils import (
+    incomplete_inventory_columns,
+    validate_target_grid_alignment,
+)
 from api.resources.grids.voxelize.inventory.tree.examples import (
     CREATE_TREE_INVENTORY_OPENAPI_EXAMPLES,
 )
@@ -92,6 +95,20 @@ async def create_tree_inventory_grid(
       `fia_status_code` counts as live.
     - **resolution**: (optional) Voxel resolution in meters. Defaults to
       `{"horizontal": 2.0, "vertical": 1.0}`. All components must be positive.
+    - **alignment**: (optional) Horizontal alignment target.
+      - `{"target": "domain"}` (default): anchors voxels to the domain origin
+        (its lower-left corner) and covers the domain.
+      - `{"target": "grid", "grid_id": <id>}`: aligns to an existing grid in
+        this domain, using its origin and extent but not its cell size.
+
+      The horizontal cell size defaults to 2 m for both targets. Set it with
+      `resolution.horizontal` or `alignment.resolution` (at least 1 m). If both
+      are given, they must be equal, or the request is rejected. To match a
+      target grid cell for cell, set it to that grid's cell size.
+
+      Alignment does not affect the vertical cell size, even when the target
+      is another voxel grid. It defaults to 1 m, or can be set with
+      `resolution.vertical`.
     - **bands**: (optional) Which output bands to produce. Defaults to
       `["bulk_density.foliage.live"]`. Must be non-empty and contain no
       duplicates. Branchwood and fine bands are accepted by the API, but
@@ -301,6 +318,15 @@ async def create_tree_inventory_grid(
             ) from e
         source_chm_grid_checksum = chm_snapshot.to_dict().get("checksum")
 
+    # Tree coordinates are in the domain CRS and not reprojected, so a target
+    # grid in another CRS would misplace every tree.
+    await validate_target_grid_alignment(
+        body.alignment,
+        owner_id,
+        domain_id,
+        domain_crs=domain["crs"]["properties"]["name"],
+    )
+
     grid_id = uuid.uuid4().hex
     request_time = datetime.now()
 
@@ -308,6 +334,7 @@ async def create_tree_inventory_grid(
         source_inventory_id=body.source_inventory_id,
         source_inventory_checksum=inventory_data.get("checksum"),
         resolution=body.resolution,
+        alignment=body.alignment,
         bands=body.bands,
         crown_profile_model=body.crown_profile_model,
         biomass_source=body.biomass_source,

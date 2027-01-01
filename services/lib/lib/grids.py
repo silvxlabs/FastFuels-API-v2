@@ -3,6 +3,10 @@
 from collections.abc import Sequence
 from math import ceil
 
+from lib.config import GRIDS_COLLECTION
+from lib.errors import ProcessingError
+from lib.firestore import DocumentNotFoundError, get_document
+
 AXES_2D = ("y", "x")
 AXES_3D = ("z", "y", "x")
 
@@ -36,3 +40,24 @@ def compute_chunks_doc(
         "count": count,
         "count_by_axis": count_by_axis,
     }
+
+
+def load_target_grid_doc(alignment: dict | None) -> dict | None:
+    """Load the target grid document from Firestore when the alignment uses
+    ``target="grid"``. Returns ``None`` for any other target."""
+    if not alignment or alignment.get("target") != "grid":
+        return None
+    grid_id = alignment["grid_id"]
+    try:
+        _, snapshot = get_document(GRIDS_COLLECTION, grid_id)
+    except DocumentNotFoundError:
+        raise ProcessingError(
+            code="TARGET_GRID_NOT_FOUND",
+            message=f"alignment.grid_id '{grid_id}' not found in Firestore.",
+            suggestion=(
+                "Ensure the alignment target grid still exists. The API "
+                "validates this at request time but the grid may have been "
+                "deleted before the worker ran."
+            ),
+        )
+    return snapshot.to_dict()

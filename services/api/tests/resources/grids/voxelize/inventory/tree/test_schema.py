@@ -934,3 +934,71 @@ class TestCrownGeometrySource:
             crown_geometry_counts=counts,
         )
         assert source.crown_geometry_counts == CrownGeometryCounts(**counts)
+
+
+class TestAlignment:
+    """`alignment` and how it shares the horizontal cell size with `resolution`."""
+
+    GRID_TARGET = {"target": "grid", "grid_id": "g1"}
+
+    def _request(self, **kwargs):
+        return CreateTreeInventoryRequest(source_inventory_id="inv1", **kwargs)
+
+    def test_defaults_to_domain(self):
+        alignment = self._request().alignment
+        assert alignment.target == "domain"
+        assert alignment.resolution is None
+
+    @pytest.mark.parametrize("target", [{"target": "domain"}, GRID_TARGET])
+    @pytest.mark.parametrize(
+        ("resolution", "aligned", "expected"),
+        [
+            (None, None, (2.0, 1.0)),
+            ({"horizontal": 0.5, "vertical": 3.0}, None, (0.5, 3.0)),
+            (None, 5.0, (5.0, 1.0)),
+            ({"horizontal": 5.0, "vertical": 3.0}, 5.0, (5.0, 3.0)),
+        ],
+        ids=["neither", "resolution_only", "alignment_only", "both_equal"],
+    )
+    def test_cell_size(self, target, resolution, aligned, expected):
+        """The same rules hold for both targets: a grid's cell size is not copied."""
+        kwargs = {"alignment": {**target, "resolution": aligned}}
+        if resolution is not None:
+            kwargs["resolution"] = resolution
+        result = self._request(**kwargs).resolution
+        assert (result.horizontal, result.vertical) == expected
+
+    @pytest.mark.parametrize("target", [{"target": "domain"}, GRID_TARGET])
+    def test_different_cell_sizes_rejected(self, target):
+        with pytest.raises(ValidationError, match="must equal resolution.horizontal"):
+            self._request(
+                resolution={"horizontal": 2.0, "vertical": 1.0},
+                alignment={**target, "resolution": 5.0},
+            )
+
+    @pytest.mark.parametrize(
+        "alignment",
+        [
+            {"target": "native"},
+            {"target": "grid"},
+            {"target": "domain", "resolution": 0.5},
+            {"target": "domain", "method": "nearest"},
+        ],
+        ids=["native", "missing_grid_id", "below_one_meter", "resampling_method"],
+    )
+    def test_invalid_alignment_rejected(self, alignment):
+        with pytest.raises(ValidationError, match="alignment"):
+            self._request(alignment=alignment)
+
+    def test_source_records_alignment(self):
+        source = TreeInventoryVoxelizationSource(
+            source_inventory_id="inv1",
+            resolution={"horizontal": 2.0, "vertical": 1.0},
+            alignment=self.GRID_TARGET,
+            bands=[TreeBand.bulk_density_foliage_live],
+            crown_profile_model=CrownProfileModel.purves,
+            biomass_source=AllometryBiomassSource(),
+            seed=42,
+        )
+        data = source.model_dump(mode="json", exclude_none=True)
+        assert data["alignment"] == self.GRID_TARGET

@@ -804,6 +804,7 @@ class TestCreateTreeInventoryGrid:
         domain_for_testing,
         tree_inventory_for_voxelization,
         crown_feature_for_voxelization,
+        chm_grid_for_crowns,
         example_name,
         example_value,
     ):
@@ -817,6 +818,9 @@ class TestCreateTreeInventoryGrid:
                 **crown_source,
                 "feature_id": crown_feature_for_voxelization["id"],
             }
+        alignment = body.get("alignment", {})
+        if alignment.get("grid_id") == "PLACEHOLDER_GRID_ID":
+            body["alignment"] = {**alignment, "grid_id": chm_grid_for_crowns["id"]}
 
         response = client.post(self.route(domain_for_testing["id"]), json=body)
         assert response.status_code == 201, (
@@ -995,3 +999,87 @@ class TestCrownGeometrySource:
             doc_ref.delete()
         assert response.status_code == 422
         assert "no longer exists" in response.json()["detail"]
+
+
+class TestAlignment:
+    """`alignment` is saved for Treevox, and a grid target is checked first."""
+
+    @pytest.fixture
+    def post(
+        self,
+        client,
+        firestore_client,
+        domain_for_testing,
+        tree_inventory_for_voxelization,
+    ):
+        """Return a function that posts a request, first storing any target grid."""
+        doc_refs = []
+
+        def _post(alignment=None, target_grid=None):
+            body = {"source_inventory_id": tree_inventory_for_voxelization["id"]}
+            if target_grid is not None:
+                doc_ref = firestore_client.collection(GRIDS_COLLECTION).document(
+                    target_grid["id"]
+                )
+                doc_ref.set(target_grid)
+                doc_refs.append(doc_ref)
+                alignment = {"target": "grid", "grid_id": target_grid["id"]}
+            if alignment is not None:
+                body["alignment"] = alignment
+            return client.post(
+                f"/domains/{domain_for_testing['id']}/grids/voxelize/inventory/tree",
+                json=body,
+            )
+
+        yield _post
+        for doc_ref in doc_refs:
+            doc_ref.delete()
+
+    def _target_grid(self, domain, status="completed", crs=None):
+        grid = make_grid_data(domain_id=domain["id"], status=status)
+        grid["georeference"]["crs"] = crs or domain["crs"]["properties"]["name"]
+        return grid
+
+    def test_default_records_domain(self, post):
+        response = post()
+        assert response.status_code == 201
+        assert response.json()["source"]["alignment"] == {"target": "domain"}
+
+    def test_grid_target_is_recorded(self, post, domain_for_testing):
+        """The 30 m target is saved, and the voxels stay at 2 m."""
+        target = self._target_grid(domain_for_testing)
+        response = post(target_grid=target)
+        assert response.status_code == 201
+        source = response.json()["source"]
+        assert source["alignment"] == {"target": "grid", "grid_id": target["id"]}
+        assert source["resolution"] == {"horizontal": 2.0, "vertical": 1.0}
+
+    def test_alignment_resolution_sets_horizontal(self, post):
+        response = post(alignment={"target": "domain", "resolution": 5.0})
+        assert response.status_code == 201
+        assert response.json()["source"]["resolution"] == {
+            "horizontal": 5.0,
+            "vertical": 1.0,
+        }
+
+    def test_missing_target_grid_returns_404(self, post):
+        response = post(alignment={"target": "grid", "grid_id": "test-missing-grid"})
+        assert response.status_code == 404
+
+    def test_target_grid_in_other_domain_returns_404(
+        self, post, second_domain_for_tree_voxelization
+    ):
+        target = self._target_grid(second_domain_for_tree_voxelization)
+        assert post(target_grid=target).status_code == 404
+
+    def test_incomplete_target_grid_returns_422(self, post, domain_for_testing):
+        target = self._target_grid(domain_for_testing, status="running")
+        response = post(target_grid=target)
+        assert response.status_code == 422
+        assert "status" in response.json()["detail"]
+
+    def test_target_grid_in_other_crs_returns_422(self, post, domain_for_testing):
+        target = self._target_grid(domain_for_testing, crs="EPSG:4326")
+        response = post(target_grid=target)
+        assert response.status_code == 422
+        assert "domain's CRS" in response.json()["detail"]

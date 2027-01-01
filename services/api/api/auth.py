@@ -9,6 +9,8 @@ by document ID.
 """
 
 import hashlib
+from contextvars import ContextVar
+from typing import NamedTuple
 
 import firebase_admin
 from fastapi import HTTPException, Request, Security, status
@@ -23,6 +25,20 @@ from lib.config import KEYS_COLLECTION
 
 API_KEY_HEADER = APIKeyHeader(name="api-key", auto_error=False)
 AUTH_BEARER = HTTPBearer(auto_error=False)
+
+
+class Owner(NamedTuple):
+    """The owner that a request acts for."""
+
+    id: str
+    access: Access
+    is_guest: bool
+
+
+# The owner of a call that the API makes to itself (see
+# api.resources.workflows.calls). No header sets it, so a request from outside
+# always finds None here.
+acting_owner: ContextVar[Owner | None] = ContextVar("acting_owner", default=None)
 
 
 def hash_api_key(raw_secret: str) -> str:
@@ -118,7 +134,18 @@ async def authenticate_user(
     api_key: str = Security(API_KEY_HEADER),
     bearer: HTTPAuthorizationCredentials = Security(AUTH_BEARER),
 ) -> Request:
-    """Main auth dependency. Checks API key first, then Bearer token."""
+    """Main auth dependency. Checks API key first, then Bearer token.
+
+    A call that the API makes to itself needs neither: ``acting_owner`` names
+    its owner.
+    """
+    owner = acting_owner.get()
+    if owner is not None:
+        request.state.id = owner.id
+        request.state.access = owner.access
+        request.state.is_guest = owner.is_guest
+        return request
+
     if api_key:
         return await _api_key_auth(request, api_key)
     elif bearer:

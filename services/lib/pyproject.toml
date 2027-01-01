@@ -20,9 +20,10 @@ inventory = ["pandas>=2.0.0", "numpy>=2.0.0", "pyarrow>=18.0.0", "gcsfs>=2026.2.
 entwine = ["geopandas>=1.1.2", "shapely>=2.0", "requests>=2.32", "pyarrow>=18.0.0", "gcsfs>=2026.2.0"]
 pointcloud = ["laspy[lazrs]>=2.7.0", "numpy>=2.0.0", "pyproj>=3.6", "pyarrow>=18.0.0", "google-cloud-storage>=3.9.0"]
 landfire = ["geopandas>=1.1.2", "shapely>=2.0", "pyarrow>=18.0.0", "requests>=2.32", "gcsfs>=2026.2.0"]
+tasks = ["google-cloud-tasks>=2.16.0"]
 
 [dependency-groups]
-dev = ["pytest>=8.0.0"]
+dev = ["pytest>=8.0.0", "google-cloud-tasks>=2.16.0"]
 
 [tool.setuptools.packages.find]
 where = ["."]

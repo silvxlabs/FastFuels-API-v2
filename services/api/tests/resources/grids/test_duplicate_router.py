@@ -223,6 +223,20 @@ class TestDuplicateGrid:
         assert data["description"] == source_grid["description"]
         assert data["tags"] == source_grid["tags"]
 
+    def test_duplicate_does_not_carry_the_workflow_id(
+        self, client, firestore_client, domain_for_testing, source_grid, cleanup_grids
+    ):
+        """A workflow made the source. A direct call makes the copy."""
+        grids = firestore_client.collection(GRIDS_COLLECTION)
+        grids.document(source_grid["id"]).update({"workflow_id": "a-workflow"})
+
+        response = client.post(self.route(domain_for_testing["id"], source_grid["id"]))
+        assert response.status_code == 201, response.text
+        new_id = response.json()["id"]
+        cleanup_grids.append(new_id)
+
+        assert "workflow_id" not in grids.document(new_id).get().to_dict()
+
     def test_duplicate_nonexistent_source_returns_404(self, client, domain_for_testing):
         """Duplicating a non-existent grid returns 404."""
         response = client.post(

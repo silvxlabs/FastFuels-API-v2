@@ -201,6 +201,29 @@ class TestDuplicateInventory:
         assert data["description"] == source_inventory["description"]
         assert data["tags"] == source_inventory["tags"]
 
+    def test_duplicate_does_not_carry_the_workflow_id(
+        self,
+        client,
+        firestore_client,
+        domain_for_testing,
+        source_inventory,
+        cleanup_inventories,
+    ):
+        """A workflow made the source. A direct call makes the copy."""
+        inventories = firestore_client.collection(INVENTORIES_COLLECTION)
+        inventories.document(source_inventory["id"]).update(
+            {"workflow_id": "a-workflow"}
+        )
+
+        response = client.post(
+            self.route(domain_for_testing["id"], source_inventory["id"])
+        )
+        assert response.status_code == 201, response.text
+        new_id = response.json()["id"]
+        cleanup_inventories.append(new_id)
+
+        assert "workflow_id" not in inventories.document(new_id).get().to_dict()
+
     def test_duplicate_nonexistent_source_returns_404(self, client, domain_for_testing):
         """Duplicating a non-existent inventory returns 404."""
         response = client.post(

@@ -25,7 +25,7 @@ from lib.firestore import (
     get_document,
     update_document_or_cancel,
 )
-from lib.jobs import retry_action
+from lib.jobs import retry_action, signal_workflow
 
 
 class StructuredLogHandler(logging.Handler):
@@ -226,6 +226,8 @@ def process_point_cloud_request(request: Request):
         fail_point_cloud_job(point_cloud_id, ids)
     else:
         logger.info("Retry of a finished job, nothing to do", extra=ids)
+    # An error here is not caught, so that Cloud Tasks delivers the job again.
+    signal_workflow(point_cloud)
     return "OK", 200
 
 

@@ -58,6 +58,10 @@ STANDGEN_QUEUE = os.getenv("STANDGEN_QUEUE", "standgen-v2-queue")
 FEATURES_QUEUE = os.getenv("FEATURES_QUEUE", "etcher-v2-queue")
 TREEVOX_QUEUE = os.getenv("TREEVOX_QUEUE", "treevox-v2-queue")
 LAKITU_QUEUE = os.getenv("LAKITU_QUEUE", "lakitu-v2-queue")
+WORKFLOWS_QUEUE = os.getenv("WORKFLOWS_QUEUE", "workflows-v2-queue")
+
+# Root URL of the API. A worker sends the signal of a workflow to it.
+API_URL = os.getenv("API_URL", "")
 
 
 # Service names

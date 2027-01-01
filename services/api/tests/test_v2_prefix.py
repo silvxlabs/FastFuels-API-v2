@@ -60,9 +60,10 @@ def test_root_routes_mirror_v2_routes():
     routes = [r for r in app.routes if isinstance(r, APIRoute)]
     v2 = {r.path.removeprefix("/v2"): r for r in routes if r.path.startswith("/v2/")}
     root = {r.path: r for r in routes if not r.path.startswith("/v2")}
-    assert v2.keys() == root.keys()
-    for path, route in v2.items():
-        twin = root[path]
+    # The signal path of workflows is new, so it has no twin at the root.
+    assert v2.keys() - {"/workflows/{workflow_id}/advance"} == root.keys()
+    for path, twin in root.items():
+        route = v2[path]
         assert twin.endpoint is route.endpoint
         assert twin.methods == route.methods
         assert twin.status_code == route.status_code

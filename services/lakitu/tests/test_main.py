@@ -309,3 +309,85 @@ class TestFailurePaths:
         with pytest.raises(OSError):
             process_point_cloud_request(MockRequest({"id": "pc-1"}))
         assert mock_status.call_args[0][:2] == ("pc-1", "failed")
+
+
+class TestWorkflowSignal:
+    """Tests for the signal that a job of a workflow sends when it ends."""
+
+    @patch("lakitu.main.signal_workflow")
+    @patch("lakitu.main.delete_cloud")
+    @patch("lakitu.main.dispatch_handler", side_effect=RuntimeError("boom"))
+    @patch("lakitu.main._load_domain")
+    @patch("lakitu.main.update_status")
+    @patch("lakitu.main.load_point_cloud")
+    def test_run_signals_workflow_after_final_status(
+        self,
+        mock_load,
+        mock_status,
+        _mock_domain,
+        _mock_dispatch,
+        _mock_delete,
+        mock_signal,
+    ):
+        """One signal goes out, after the job writes its final status."""
+        point_cloud = {"status": "pending", "domain_id": "d", "workflow_id": "w1"}
+        mock_load.return_value = point_cloud
+        events = []
+        mock_status.side_effect = lambda _id, status, **_: events.append(status)
+        mock_signal.side_effect = lambda _doc: events.append("signal")
+
+        response, code = process_point_cloud_request(MockRequest({"id": "pc-1"}))
+
+        assert code == 200
+        assert events == ["running", "failed", "signal"]
+        mock_signal.assert_called_once_with(point_cloud)
+
+    @patch("lakitu.main.signal_workflow")
+    @patch("lakitu.main.delete_cloud")
+    @patch("lakitu.main.update_status")
+    @patch("lakitu.main.load_point_cloud")
+    def test_retry_of_running_cloud_signals_workflow(
+        self, mock_load, mock_status, _mock_delete, mock_signal
+    ):
+        """The retry that marks a dead job failed also sends the signal."""
+        point_cloud = {"status": "running", "domain_id": "d", "workflow_id": "w1"}
+        mock_load.return_value = point_cloud
+        response, code = process_point_cloud_request(
+            MockRequest({"id": "pc-1"}, {"X-CloudTasks-TaskRetryCount": "1"})
+        )
+        assert code == 200
+        assert mock_status.call_args[0][:2] == ("pc-1", "failed")
+        mock_signal.assert_called_once_with(point_cloud)
+
+    @patch("lakitu.main.signal_workflow")
+    @patch("lakitu.main.update_status")
+    @patch("lakitu.main.load_point_cloud")
+    def test_retry_of_finished_cloud_signals_workflow(
+        self, mock_load, mock_status, mock_signal
+    ):
+        """A retry of a finished job sends the signal again: the earlier
+        attempt possibly failed to send it."""
+        point_cloud = {"status": "completed", "domain_id": "d", "workflow_id": "w1"}
+        mock_load.return_value = point_cloud
+        response, code = process_point_cloud_request(
+            MockRequest({"id": "pc-1"}, {"X-CloudTasks-TaskRetryCount": "1"})
+        )
+        assert code == 200
+        mock_status.assert_not_called()
+        mock_signal.assert_called_once_with(point_cloud)
+
+    @patch("lakitu.main.signal_workflow", side_effect=ConnectionError("queue down"))
+    @patch("lakitu.main.update_status")
+    @patch("lakitu.main.load_point_cloud")
+    def test_signal_error_escapes(self, mock_load, _mock_status, _mock_signal):
+        """A signal that fails escapes as a 500, so Cloud Tasks delivers the
+        job again."""
+        mock_load.return_value = {
+            "status": "completed",
+            "domain_id": "d",
+            "workflow_id": "w1",
+        }
+        with pytest.raises(ConnectionError):
+            process_point_cloud_request(
+                MockRequest({"id": "pc-1"}, {"X-CloudTasks-TaskRetryCount": "1"})
+            )

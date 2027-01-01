@@ -38,6 +38,7 @@ from api.resources.inventories.utils import (
     validate_treatment_values,
 )
 from api.resources.modifications import stringify_modification_coordinates
+from api.resources.workflows.run import note_hand_edit
 from api.schema import JobStatus
 from api.tasks import create_http_task_async
 from lib.config import INVENTORIES_COLLECTION, STANDGEN_QUEUE, STANDGEN_SERVICE
@@ -155,6 +156,9 @@ async def apply_treatments(
     retained — submit another POST to retry (the new treatments are applied
     together with the retained ones).
 
+    If a node of a workflow made this inventory, the node shows `edited: true`,
+    and each node that needs it goes back to `waiting`.
+
     ## Error Responses
 
     - **404 Not Found**: The inventory does not exist, is not owned by the
@@ -239,6 +243,7 @@ async def apply_treatments(
         return {**inventory_data, **update}
 
     inventory_data = await _append_pending(firestore_client.transaction())
+    await note_hand_edit(request, inventory_data)
 
     # The task name embeds the fresh checksum: Cloud Tasks tombstones reused
     # task names, so re-using the bare inventory_id (the create task's name)

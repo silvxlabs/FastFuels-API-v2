@@ -1,8 +1,8 @@
 """
 api/v2/resources/workflows/router.py
 
-Router for the Workflow resource. These endpoints only save: nothing here starts
-a job.
+Router for the Workflow resource. The workflow and node endpoints only save. Run
+accepts the nodes, and the signal path starts the nodes that are ready.
 """
 
 import asyncio
@@ -11,9 +11,20 @@ from collections import Counter
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Body, HTTPException, Query, Request, status
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Security,
+    status,
+)
+from fastapi.security import HTTPAuthorizationCredentials
 from google.cloud.firestore import AsyncTransaction
 
+from api.auth import API_KEY_HEADER, AUTH_BEARER, authenticate_user
 from api.db.documents import (
     get_document_async,
     list_documents_async,
@@ -25,6 +36,17 @@ from api.resources.workflows.examples import (
     CREATE_WORKFLOW_NODE_OPENAPI_EXAMPLES,
     CREATE_WORKFLOW_OPENAPI_EXAMPLES,
     UPDATE_WORKFLOW_OPENAPI_EXAMPLES,
+)
+from api.resources.workflows.run import (
+    SET_BACK_FIELDS,
+    advance,
+    delete_unfinished,
+    jobs_of,
+    nodes_after,
+    request_owner,
+    set_back,
+    show_jobs,
+    start_run,
 )
 from api.resources.workflows.schema import (
     MAX_NODES,
@@ -62,10 +84,17 @@ from api.resources.workflows.validate import (
     resolve_labels,
 )
 from api.schema import SortOrder
+from api.tasks import skip_dispatch
 from lib.config import WORKFLOWS_COLLECTION
 
 router = APIRouter()
 wildcard_router = APIRouter()
+# The signal path. The app includes this router with no key check.
+signal_router = APIRouter()
+
+# The fields of a node that decide its result. A change of one of them sets
+# the node, and the nodes after it, back to waiting.
+_CALL_FIELDS = {"path", "body", "edges"}
 
 
 def _new_node(node: dict, now: datetime) -> dict:
@@ -77,6 +106,7 @@ def _new_node(node: dict, now: datetime) -> dict:
         "error": None,
         "resource_id": None,
         "resource_type": None,
+        "edited": False,
         "created_on": now,
         "modified_on": now,
     }
@@ -293,9 +323,9 @@ async def create_workflow(
     ## Which Calls Can Be Nodes
 
     Any `POST` that makes one new resource in this domain. File uploads,
-    GeoJSON uploads, creating a domain, and calls that change an existing
-    resource (such as modifications) cannot be nodes. Upload files first, and
-    use the ID of the uploaded resource.
+    GeoJSON uploads, copies (`duplicate`), creating a domain, and calls that
+    change an existing resource (such as modifications) cannot be nodes. Upload
+    files first, and use the ID of the uploaded resource.
 
     ## Response
 
@@ -357,7 +387,8 @@ async def get_workflow(
     """
     # Get Workflow Endpoint
 
-    Retrieves a workflow with all its nodes.
+    Retrieves a workflow with all its nodes. A node whose job is in progress
+    shows the status and the progress of that job at the time of the request.
 
     ## Path Parameters
 
@@ -375,6 +406,7 @@ async def get_workflow(
         domain_id=domain["id"],
     )
     nodes = await read_nodes(ref)
+    await show_jobs(nodes)
     return Workflow(**snapshot.to_dict(), node_counts=_count_nodes(nodes), nodes=nodes)
 
 
@@ -426,8 +458,8 @@ async def update_workflow(
     - **A node with an `id`** stays. It keeps its `id` and its result, and takes
       the values in the request.
     - **A node without an `id`** is new. It can have a `temp_id`.
-    - **A saved node that is not in the list** is removed. The resource that it
-      made is kept.
+    - **A saved node that is not in the list** is removed. Its finished result
+      is kept.
 
     Write each node in full, with the same fields as in
     `POST /v2/domains/{domain_id}/workflows`. A field that you leave out gets
@@ -440,6 +472,16 @@ async def update_workflow(
 
     If two requests change the same workflow, the last one wins. A list that
     you send removes the nodes that someone else added after you read it.
+
+    ## After a Run
+
+    If you change the `path`, the `body` or the `edges` of a node, that node
+    and each node that needs it go back to `waiting`. A change of the other
+    fields, such as `name`, sets no node back. A node that goes back keeps its
+    result until a new one is ready. To make the new results, run the workflow.
+
+    Finished results are kept. If a node that goes back or is removed has a job
+    in progress, the result of that job is deleted, which stops the job.
 
     ## Response
 
@@ -476,18 +518,21 @@ async def update_workflow(
 
         async def replace(
             transaction: AsyncTransaction, now: datetime
-        ) -> tuple[datetime, list[dict]]:
+        ) -> tuple[datetime, list[dict], list[tuple[str, str]]]:
             saved = {
                 node["id"]: node
                 for node in await read_nodes(ref, transaction=transaction)
             }
             check_ids(sent, sent_ids, saved.keys())
             nodes = []
+            made_differently = set()
             for node in sent:
                 if old := saved.get(node["id"]):
                     changes = node_changes(old, node)
                     # A node that is sent again with no change is not written.
                     if changes:
+                        if changes.keys() & _CALL_FIELDS:
+                            made_differently.add(node["id"])
                         changes["modified_on"] = now
                         update_node(ref, node["id"], changes, transaction)
                     node = {**old, **changes}
@@ -495,11 +540,23 @@ async def update_workflow(
                     node = _new_node(node, now)
                     create_node(ref, node, transaction)
                 nodes.append(node)
-            for node_id in saved.keys() - sent_ids:
+            removed = saved.keys() - sent_ids
+            for node_id in removed:
                 delete_node(ref, node_id, transaction)
-            return now, nodes
+            # A node that needed a removed node has new edges, so it is in
+            # made_differently too.
+            again = made_differently | nodes_after(made_differently, nodes)
+            dropped = set_back(ref, nodes, again, transaction, now)
+            # A removed node is not set back, so its job is not in that list.
+            dropped += jobs_of(saved[node_id] for node_id in removed)
+            return now, nodes, dropped
 
-        update_data["modified_on"], nodes = await edit_nodes(ref, replace, update_data)
+        update_data["modified_on"], nodes, dropped = await edit_nodes(
+            ref, replace, update_data
+        )
+        await delete_unfinished(
+            request.app, request_owner(request), domain["id"], dropped
+        )
 
     workflow = {**snapshot.to_dict(), **update_data}
     return Workflow(**workflow, node_counts=_count_nodes(nodes), nodes=nodes)
@@ -518,8 +575,9 @@ async def delete_workflow(
     """
     # Delete Workflow Endpoint
 
-    Permanently deletes a workflow and its nodes. The resources that the nodes
-    made are kept: delete them separately.
+    Permanently deletes a workflow and its nodes. The finished results of the
+    nodes are kept: delete them separately. The result of a job that is still
+    in progress is deleted, which stops the job.
 
     ## Path Parameters
 
@@ -536,7 +594,81 @@ async def delete_workflow(
         owner_id=request.state.id,
         domain_id=domain["id"],
     )
-    await delete_workflow_documents(ref)
+    nodes = await delete_workflow_documents(ref)
+    await delete_unfinished(
+        request.app, request_owner(request), domain["id"], jobs_of(nodes)
+    )
+
+
+@router.post(
+    "/{workflow_id}/run",
+    response_model=Workflow,
+    status_code=status.HTTP_200_OK,
+    summary="Run a workflow (preview)",
+)
+async def run_workflow(
+    request: Request,
+    domain: VerifiedDomain,
+    workflow_id: str,
+) -> Workflow:
+    """
+    # Run Workflow Endpoint
+
+    Starts the work of a workflow. The server makes the result of each node,
+    and a node starts when the results that it needs are ready. You do not have
+    to stay connected. The request has no body.
+
+    ## What Run Does
+
+    1. It checks every node. If it finds a problem, it starts nothing.
+    2. It sets each node that is `waiting`, `paused` or `failed` to `pending`.
+       A `pending` node starts by itself when its turn comes.
+    3. It answers at once. To follow the work, get the workflow again.
+
+    A `completed` node is not made again. The exception is a node whose result
+    was deleted: Run makes that result again, and then the result of each node
+    that needs it.
+    If one of those nodes has a job in progress, the result of that job is
+    deleted, which stops the job.
+
+    When the turn of a node with `auto` off comes, the node becomes `paused`.
+    To continue, set `auto` to true and run the workflow again.
+
+    You can run a workflow again at any time. A node that already started does
+    not start a second time.
+
+    ## Path Parameters
+
+    - **domain_id**: (string) The domain the workflow belongs to.
+    - **workflow_id**: (string) The unique identifier of the workflow.
+
+    ## Response
+
+    Returns the workflow with the status `started` and all its nodes.
+
+    ## Error Responses
+
+    - **404 Not Found**: The workflow does not exist or you do not have access.
+    - **422 Unprocessable Entity**: The check found problems, and nothing
+      started. `detail` is a list of all the problems. Each problem has `loc`,
+      `msg` and `type`. The `loc` starts with `"nodes"` and the ID of the node.
+      The rest says where the problem is in the node. For a problem of the path
+      or the body, it is the `loc` that the endpoint of the node gives, for
+      example `["nodes", "<node id>", "body", "resolution"]`. For a problem of
+      an edge, it is `"edges"` and the position of the edge.
+    """
+    ref, snapshot = await get_document_async(
+        WORKFLOWS_COLLECTION,
+        workflow_id,
+        owner_id=request.state.id,
+        domain_id=domain["id"],
+    )
+    changes, nodes, dropped = await start_run(
+        ref, domain["id"], request.app.routes, request.state.access
+    )
+    await delete_unfinished(request.app, request_owner(request), domain["id"], dropped)
+    workflow = {**snapshot.to_dict(), **changes}
+    return Workflow(**workflow, node_counts=_count_nodes(nodes), nodes=nodes)
 
 
 @router.post(
@@ -626,7 +758,15 @@ async def update_workflow_node(
     # Update Workflow Node Endpoint
 
     Changes one node of a workflow. This only saves the change: it does not
-    start any work. The other nodes stay as they are.
+    start any work.
+
+    If you change the `path`, the `body` or the `edges`, the node and each node
+    that needs it go back to `waiting`. A change of the other fields, such as
+    `name`, sets no node back. A node that goes back keeps its result until a
+    new one is ready. To make the new results, run the workflow.
+
+    Finished results are kept. If a node that goes back has a job in progress,
+    the result of that job is deleted, which stops the job.
 
     ## Path Parameters
 
@@ -669,23 +809,33 @@ async def update_workflow_node(
     )
     update_data = body.model_dump(exclude_none=True)
 
-    async def change(transaction: AsyncTransaction, now: datetime) -> dict:
-        node = {**await read_node(ref, node_id, transaction), **update_data}
+    async def change(
+        transaction: AsyncTransaction, now: datetime
+    ) -> tuple[dict, list[tuple[str, str]]]:
+        old = await read_node(ref, node_id, transaction)
+        node = {**old, **update_data, "modified_on": now}
         label = node_label(node)
-        if update_data.keys() & {"path", "body", "edges"}:
+        if update_data.keys() & _CALL_FIELDS:
             check_node(label, node, domain["id"], request.app.routes)
+        made_differently = bool(node_changes(old, update_data).keys() & _CALL_FIELDS)
+        if "edges" in update_data or made_differently:
+            saved = await read_nodes(ref, ["name", *SET_BACK_FIELDS], transaction)
+            nodes = [node if other["id"] == node_id else other for other in saved]
         # Only new edges are checked against the other nodes: a node with an
         # edge to a removed node can still get a new name.
         if "edges" in update_data:
-            saved = await read_nodes(ref, ["id", "name", "edges"], transaction)
-            nodes = [node if other["id"] == node_id else other for other in saved]
             check_sources(label, node["edges"], {other["id"] for other in nodes})
             check_loops(nodes, [node_label(other) for other in nodes])
-        changes = {**update_data, "modified_on": now}
-        update_node(ref, node_id, changes, transaction)
-        return {**node, **changes}
+        update_node(ref, node_id, {**update_data, "modified_on": now}, transaction)
+        dropped = []
+        if made_differently:
+            again = {node_id} | nodes_after({node_id}, nodes)
+            dropped = set_back(ref, nodes, again, transaction, now)
+        return node, dropped
 
-    return WorkflowNode(**await edit_nodes(ref, change))
+    node, dropped = await edit_nodes(ref, change)
+    await delete_unfinished(request.app, request_owner(request), domain["id"], dropped)
+    return WorkflowNode(**node)
 
 
 @router.delete(
@@ -702,11 +852,15 @@ async def delete_workflow_node(
     """
     # Delete Workflow Node Endpoint
 
-    Removes one node from a workflow. The resource that the node made is kept:
+    Removes one node from a workflow. The finished result of the node is kept:
     delete it separately.
 
     You can remove a node that other nodes need. Those nodes keep their edges to
-    the removed node until you change them.
+    the removed node until you change them. Each node that needs the removed
+    node goes back to `waiting`, and keeps its result.
+
+    If the removed node, or a node that goes back, has a job in progress, the
+    result of that job is deleted, which stops the job.
 
     ## Path Parameters
 
@@ -726,8 +880,50 @@ async def delete_workflow_node(
         domain_id=domain["id"],
     )
 
-    async def remove(transaction: AsyncTransaction, now: datetime) -> None:
-        await read_node(ref, node_id, transaction)
+    async def remove(
+        transaction: AsyncTransaction, now: datetime
+    ) -> list[tuple[str, str]]:
+        removed = await read_node(ref, node_id, transaction)
+        nodes = await read_nodes(ref, SET_BACK_FIELDS, transaction)
         delete_node(ref, node_id, transaction)
+        after = nodes_after({node_id}, nodes)
+        # The removed node is not set back, so its job is not in that list.
+        return jobs_of([removed]) + set_back(ref, nodes, after, transaction, now)
 
-    await edit_nodes(ref, remove)
+    dropped = await edit_nodes(ref, remove)
+    await delete_unfinished(request.app, request_owner(request), domain["id"], dropped)
+
+
+async def _key_for_the_skip_header(
+    request: Request,
+    api_key: str = Security(API_KEY_HEADER),
+    bearer: HTTPAuthorizationCredentials = Security(AUTH_BEARER),
+) -> None:
+    """The skip header starts no worker, so a caller with no key cannot use it."""
+    if skip_dispatch.get():
+        await authenticate_user(request, api_key, bearer)
+
+
+@signal_router.post(
+    "/{workflow_id}/advance",
+    status_code=status.HTTP_204_NO_CONTENT,
+    include_in_schema=False,
+    dependencies=[Depends(_key_for_the_skip_header)],
+)
+async def advance_workflow(request: Request, workflow_id: str):
+    """Start the nodes of a workflow that are ready.
+
+    A worker adds this call to the signal queue when a job of the workflow ends.
+    A worker has no key, so the path checks none. An unknown ID does nothing.
+    Only the skip header of the tests needs a key.
+    A 409 makes the queue send the signal again. A 429 does that too, but it
+    also makes Cloud Tasks slow the queue for every workflow.
+    """
+    if await advance(request.app, workflow_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "The owner of the workflow has too many jobs in progress. Send "
+                "the signal again."
+            ),
+        )

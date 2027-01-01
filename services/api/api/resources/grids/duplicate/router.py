@@ -211,6 +211,8 @@ async def duplicate_grid(
             else source_data.get("tags", [])
         ),
     }
+    # A direct call makes the copy, so the copy belongs to no workflow.
+    grid_data.pop("workflow_id", None)
 
     # Write the document before constructing the response model: the Grid
     # before-validator decodes stringified modification coordinates in place,

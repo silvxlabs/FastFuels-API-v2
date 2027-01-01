@@ -5,6 +5,7 @@ Provides document retrieval and storage with ownership and status validation.
 """
 
 import logging
+from contextvars import ContextVar
 from typing import Any, Literal
 
 from fastapi import HTTPException, status
@@ -22,6 +23,10 @@ from lib.config import SUPPORT_EMAIL
 logger = logging.getLogger(__name__)
 
 firestore_client: firestore.AsyncClient = firestore.AsyncClient()
+
+# The workflow that the current call makes a result for (see
+# api.resources.workflows.calls). No header sets it.
+workflow_id: ContextVar[str | None] = ContextVar("workflow_id", default=None)
 
 
 async def get_document_async(
@@ -115,7 +120,14 @@ async def set_document_async(
     Note:
         This function performs an upsert operation - it will create the document
         if it doesn't exist, or overwrite it if it does.
+
+        When the ``workflow_id`` context value is set, the stored document also
+        gets a ``workflow_id`` field. ``data`` itself is not changed.
     """
+    current_workflow_id = workflow_id.get()
+    if current_workflow_id is not None:
+        data = {**data, "workflow_id": current_workflow_id}
+
     document_ref = firestore_client.collection(collection).document(document_id)
     await document_ref.set(data)
 

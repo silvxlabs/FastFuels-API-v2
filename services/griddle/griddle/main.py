@@ -34,7 +34,7 @@ from lib.firestore import (
 )
 from lib.gcs import storage_size
 from lib.grids import compute_chunks_doc
-from lib.jobs import retry_action
+from lib.jobs import retry_action, signal_workflow
 from lib.layerset_bands import split_legacy_layerset_key
 
 CHUNK_SHAPE = (512, 512)
@@ -300,6 +300,8 @@ def process_grid_request(request: Request):
         fail_grid_job(grid_id, ids)
     else:
         logger.info("Retry of a finished job, nothing to do", extra=ids)
+    # An error here is not caught, so that Cloud Tasks delivers the job again.
+    signal_workflow(grid)
     return "OK", 200
 
 

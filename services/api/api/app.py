@@ -28,6 +28,7 @@ from api.resources.point_clouds.router import (
 )
 from api.resources.users.router import router as users_router
 from api.resources.workflows.router import router as workflows_router
+from api.resources.workflows.router import signal_router as workflows_signal_router
 from api.resources.workflows.router import (
     wildcard_router as workflows_wildcard_router,
 )
@@ -349,6 +350,10 @@ async def index():
 app.include_router(
     api_router, prefix=API_PREFIX, dependencies=[Depends(authenticate_user)]
 )
+
+# A worker calls the signal path of workflows, and a worker has no key. The path
+# is new, so it has no twin at the root.
+app.include_router(workflows_signal_router, prefix=f"{API_PREFIX}/workflows")
 
 # Migration window: the pre-/v2 root paths keep working on the run.app URL (the load
 # balancer forwards only /v2) and are left out of OpenAPI. Remove this include to end

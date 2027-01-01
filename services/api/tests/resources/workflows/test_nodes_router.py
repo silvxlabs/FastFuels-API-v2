@@ -107,7 +107,7 @@ class TestUpdateNode:
         change = {
             "name": "B2",
             "group": "fuel.surface",
-            "path": f"/v2/domains/{domain_id}/grids/{{grid_id}}/duplicate",
+            "path": f"/v2/domains/{domain_id}/grids/{{grid_id}}/exports/zarr",
             "body": {"name": None},
             "edges": [edge(ids["A"], "grid_id")],
         }
@@ -129,17 +129,17 @@ class TestUpdateNode:
         """A new path alone would leave an edge that fills nothing."""
         client, domain_id, create = workflow_env
         grids = f"/v2/domains/{domain_id}/grids"
-        copy = node(
+        export = node(
             domain_id,
-            path=f"{grids}/{{grid_id}}/duplicate",
+            path=f"{grids}/{{grid_id}}/exports/zarr",
             edges=[edge("a", "grid_id")],
         )
-        workflow = create({"nodes": [node(domain_id, temp_id="a"), copy]}).json()
+        workflow = create({"nodes": [node(domain_id, temp_id="a"), export]}).json()
         url = f"/domains/{domain_id}/workflows/{workflow['id']}"
         node_id = workflow["nodes"][1]["id"]
         before = read_nodes(client, url)
 
-        change = {"path": f"{grids}/5d0c/duplicate"}
+        change = {"path": f"{grids}/5d0c/exports/zarr"}
         response = client.patch(f"{url}/nodes/{node_id}", json=change)
         assert response.status_code == 422
         assert "'grid_id'" in response.json()["detail"]

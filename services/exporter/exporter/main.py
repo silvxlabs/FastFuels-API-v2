@@ -22,7 +22,7 @@ from exporter.storage import delete_export_files, generate_signed_download
 from lib.config import EXPORTS_COLLECTION
 from lib.firestore import DocumentNotFoundError, get_document, update_document
 from lib.gcs import storage_size
-from lib.jobs import retry_action
+from lib.jobs import retry_action, signal_workflow
 
 
 class StructuredLogHandler(logging.Handler):
@@ -170,6 +170,8 @@ def process_export_request(request: Request):
         fail_export_job(export_id, ids)
     else:
         logger.info("Retry of a finished job, nothing to do", extra=ids)
+    # An error here is not caught, so that Cloud Tasks delivers the job again.
+    signal_workflow(export)
     return "OK", 200
 
 

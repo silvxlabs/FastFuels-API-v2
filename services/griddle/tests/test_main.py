@@ -550,3 +550,97 @@ class TestProcessGridRequest:
         last_call = mock_update_status.call_args_list[-1]
         assert last_call[0][1] == "failed"
         assert last_call[1]["error"]["code"] == "SOURCE_NOT_FOUND"
+
+
+class TestWorkflowSignal:
+    """Tests for the signal that a job of a workflow sends when it ends."""
+
+    @patch("griddle.main.signal_workflow")
+    @patch("griddle.main._load_domain")
+    @patch("griddle.main.dispatch_handler", side_effect=RuntimeError("boom"))
+    @patch("griddle.main.update_status")
+    @patch("griddle.main.load_grid")
+    def test_run_signals_workflow_after_final_status(
+        self,
+        mock_load_grid,
+        mock_update_status,
+        _mock_dispatch,
+        _mock_load_domain,
+        mock_signal,
+    ):
+        """One signal goes out, after the job writes its final status."""
+        grid = {"status": "pending", "domain_id": "d", "workflow_id": "w1"}
+        mock_load_grid.return_value = grid
+        events = []
+        mock_update_status.side_effect = lambda _id, status, **_: events.append(status)
+        mock_signal.side_effect = lambda _doc: events.append("signal")
+
+        response, status_code = process_grid_request(
+            MockRequest(json_data={"id": "test-grid-id"})
+        )
+
+        assert status_code == 200
+        assert events == ["running", "failed", "signal"]
+        mock_signal.assert_called_once_with(grid)
+
+    @patch("griddle.main.signal_workflow")
+    @patch("griddle.main.update_status")
+    @patch("griddle.main.load_grid")
+    def test_retry_of_running_grid_signals_workflow(
+        self, mock_load_grid, mock_update_status, mock_signal
+    ):
+        """The retry that marks a dead job failed also sends the signal."""
+        grid = {"status": "running", "domain_id": "d", "workflow_id": "w1"}
+        mock_load_grid.return_value = grid
+        request = MockRequest(
+            json_data={"id": "test-grid-id"},
+            headers={"X-CloudTasks-TaskRetryCount": "1"},
+        )
+
+        response, status_code = process_grid_request(request)
+
+        assert status_code == 200
+        assert mock_update_status.call_args[0][:2] == ("test-grid-id", "failed")
+        mock_signal.assert_called_once_with(grid)
+
+    @patch("griddle.main.signal_workflow")
+    @patch("griddle.main.update_status")
+    @patch("griddle.main.load_grid")
+    def test_retry_of_finished_grid_signals_workflow(
+        self, mock_load_grid, mock_update_status, mock_signal
+    ):
+        """A retry of a finished job sends the signal again: the earlier
+        attempt possibly failed to send it."""
+        grid = {"status": "completed", "domain_id": "d", "workflow_id": "w1"}
+        mock_load_grid.return_value = grid
+        request = MockRequest(
+            json_data={"id": "test-grid-id"},
+            headers={"X-CloudTasks-TaskRetryCount": "1"},
+        )
+
+        response, status_code = process_grid_request(request)
+
+        assert status_code == 200
+        mock_update_status.assert_not_called()
+        mock_signal.assert_called_once_with(grid)
+
+    @patch("griddle.main.signal_workflow", side_effect=ConnectionError("queue down"))
+    @patch("griddle.main.update_status")
+    @patch("griddle.main.load_grid")
+    def test_signal_error_escapes(
+        self, mock_load_grid, _mock_update_status, _mock_signal
+    ):
+        """A signal that fails escapes as a 500, so Cloud Tasks delivers the
+        job again."""
+        mock_load_grid.return_value = {
+            "status": "completed",
+            "domain_id": "d",
+            "workflow_id": "w1",
+        }
+        request = MockRequest(
+            json_data={"id": "test-grid-id"},
+            headers={"X-CloudTasks-TaskRetryCount": "1"},
+        )
+
+        with pytest.raises(ConnectionError):
+            process_grid_request(request)

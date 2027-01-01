@@ -62,12 +62,15 @@ from lib.domain_utils import parse_domain_gdf
 # reclaims their GCS artifacts. Exports are deliberately excluded — they survive
 # domain deletion as standalone provenance artifacts (walle likewise never
 # orphan-reaps an export by a missing domain).
+#
+# Workflows are first. A workflow that still runs starts new results, so it
+# must be gone before the results are deleted.
 CHILD_RESOURCES = [
+    {"collection": WORKFLOWS_COLLECTION, "foreign_key": "domain_id"},
     {"collection": GRIDS_COLLECTION, "foreign_key": "domain_id"},
     {"collection": INVENTORIES_COLLECTION, "foreign_key": "domain_id"},
     {"collection": FEATURES_COLLECTION, "foreign_key": "domain_id"},
     {"collection": POINT_CLOUDS_COLLECTION, "foreign_key": "domain_id"},
-    {"collection": WORKFLOWS_COLLECTION, "foreign_key": "domain_id"},
 ]
 
 router = APIRouter()

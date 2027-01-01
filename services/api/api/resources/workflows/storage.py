@@ -96,6 +96,12 @@ async def read_node(
     return _decode_node(snapshot.to_dict())
 
 
+async def saved_node(ref: AsyncDocumentReference, node_id: str) -> dict:
+    """One node of a workflow as it is saved now. Empty if the node is gone."""
+    snapshot = await ref.collection(NODES_COLLECTION).document(node_id).get()
+    return _decode_node(snapshot.to_dict() or {})
+
+
 def _same_json(a: Any, b: Any) -> bool:
     """Whether two JSON values are equal. In Python, but not in JSON, 1 is True."""
     if isinstance(a, dict) and isinstance(b, dict):
@@ -182,15 +188,46 @@ async def edit_nodes[T](
     return await _run_transaction(_edit)
 
 
-async def delete_workflow_documents(ref: AsyncDocumentReference) -> None:
-    """Delete a workflow and its nodes, and keep the results of the nodes."""
+async def update_node_if(
+    ref: AsyncDocumentReference,
+    node_id: str,
+    condition: Callable[[dict], bool],
+    changes: dict,
+) -> bool:
+    """Change a node if it still exists and ``condition`` holds for it.
 
-    async def _delete(transaction: AsyncTransaction) -> None:
+    The read and the write are one transaction. If two callers test the same
+    condition, and the change ends that condition, only one of them makes the
+    change. The transaction does not lock the workflow. Returns whether the
+    change was made.
+
+    ``condition`` gets the saved document, in which the body is still text.
+    """
+    document = ref.collection(NODES_COLLECTION).document(node_id)
+
+    async def _update(transaction: AsyncTransaction) -> bool:
+        snapshot = await document.get(transaction=transaction)
+        if not snapshot.exists or not condition(snapshot.to_dict()):
+            return False
+        transaction.update(document, _encode_node(changes))
+        return True
+
+    return await _run_transaction(_update)
+
+
+async def delete_workflow_documents(ref: AsyncDocumentReference) -> list[dict]:
+    """Delete a workflow and its nodes. Returns the nodes as they were.
+
+    The results of the nodes are not deleted here.
+    """
+
+    async def _delete(transaction: AsyncTransaction) -> list[dict]:
         # Reading the workflow locks it, so no node can be added meanwhile.
         await ref.get(transaction=transaction)
         nodes = await ref.collection(NODES_COLLECTION).get(transaction=transaction)
         for node in nodes:
             transaction.delete(node.reference)
         transaction.delete(ref)
+        return [_decode_node(node.to_dict()) for node in nodes]
 
-    await _run_transaction(_delete)
+    return await _run_transaction(_delete)

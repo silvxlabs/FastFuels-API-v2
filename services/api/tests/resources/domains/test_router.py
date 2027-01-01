@@ -21,7 +21,7 @@ from api.resources.domains.examples import (
     EXAMPLE_PADDED,
     EXAMPLE_WGS84_DEFAULT,
 )
-from api.resources.domains.router import create_domain
+from api.resources.domains.router import CHILD_RESOURCES, create_domain
 from api.resources.domains.schema import CreateDomainRequestBody
 from fastapi import HTTPException
 from google.cloud import firestore
@@ -1768,6 +1768,10 @@ class TestDeleteDomainWithWorkflows:
         assert not seeded["workflow"].get().exists
         assert not any(ref.get().exists for ref in seeded["nodes"])
         assert not seeded["grid"].get().exists
+
+    def test_force_delete_removes_workflows_first(self):
+        """A workflow that still runs starts new results, so it goes first."""
+        assert CHILD_RESOURCES[0]["collection"] == WORKFLOWS_COLLECTION
 
 
 class TestReprojectDomain:

@@ -9,7 +9,7 @@ dependencies = [
     "gcsfs>=2024.1.0",
     "geopandas>=1.0.0",
     "h5netcdf[h5py]>=1.8",
-    "lib[firestore,gcs,zarr]",
+    "lib[firestore,gcs,zarr,tasks]",
     "pandas>=2.0.0",
     "pyarrow>=21.0.0",
     "pyogrio>=0.8.0",

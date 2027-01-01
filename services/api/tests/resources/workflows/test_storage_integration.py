@@ -1,5 +1,6 @@
 """Integration tests for api/resources/workflows/storage.py on real Firestore."""
 
+import asyncio
 import uuid
 
 import pytest
@@ -8,6 +9,7 @@ from api.resources.workflows.storage import (
     create_workflow_documents,
     delete_workflow_documents,
     read_nodes,
+    update_node_if,
     workflow_ref,
 )
 
@@ -70,3 +72,43 @@ async def test_delete_twice_is_harmless(saved_workflow):
     ref = workflow_ref(saved_workflow[0]["id"])
     await delete_workflow_documents(ref)
     await delete_workflow_documents(ref)
+
+
+def _is_waiting(node: dict) -> bool:
+    return node["status"] == "waiting"
+
+
+async def test_update_node_if_tests_the_saved_node(saved_workflow):
+    workflow, nodes = saved_workflow
+    ref = workflow_ref(workflow["id"])
+    node_id = nodes[0]["id"]
+
+    assert await update_node_if(ref, node_id, _is_waiting, {"status": "pending"})
+    assert not await update_node_if(ref, node_id, _is_waiting, {"status": "paused"})
+
+    statuses = {n["id"]: n["status"] for n in await read_nodes(ref)}
+    assert statuses == {node_id: "pending", nodes[1]["id"]: "waiting"}
+
+
+async def test_update_node_if_does_nothing_for_a_node_that_is_gone(saved_workflow):
+    workflow, nodes = saved_workflow
+    ref = workflow_ref(workflow["id"])
+
+    changed = await update_node_if(ref, "gone", lambda node: True, {"status": "paused"})
+
+    assert not changed
+    assert len(await read_nodes(ref)) == len(nodes)
+
+
+async def test_update_node_if_lets_one_of_many_callers_win(saved_workflow):
+    workflow, nodes = saved_workflow
+    ref = workflow_ref(workflow["id"])
+
+    changed = await asyncio.gather(
+        *(
+            update_node_if(ref, nodes[0]["id"], _is_waiting, {"status": "pending"})
+            for _ in range(5)
+        )
+    )
+
+    assert sorted(changed) == [False] * 4 + [True]

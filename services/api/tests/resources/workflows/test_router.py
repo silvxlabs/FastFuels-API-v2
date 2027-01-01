@@ -19,6 +19,7 @@ from api.resources.workflows.examples import (
     EXAMPLE_TREE_LIST,
 )
 from api.resources.workflows.router import create_workflow
+from api.resources.workflows.run import NOT_STARTED
 from api.resources.workflows.schema import CreateWorkflowRequest
 from fastapi import HTTPException
 from google.cloud.firestore import FieldFilter
@@ -150,7 +151,7 @@ class TestCreateWorkflow:
 
     def test_rejects_an_edge_where_the_path_has_an_id(self, workflow_env):
         _, domain_id, create = workflow_env
-        path = f"/v2/domains/{domain_id}/grids/5d0c/duplicate"
+        path = f"/v2/domains/{domain_id}/grids/5d0c/exports/zarr"
         nodes = [
             node(domain_id, temp_id="a"),
             node(domain_id, path=path, edges=[edge("a", "grid_id")]),
@@ -158,6 +159,16 @@ class TestCreateWorkflow:
         response = create({"nodes": nodes})
         assert response.status_code == 422
         assert "'grid_id'" in response.json()["detail"]
+
+    @pytest.mark.parametrize("kind", ["grids", "inventories"])
+    def test_rejects_a_copy_node(self, workflow_env, kind):
+        """No worker makes a copy, so nothing can tell a run that it ended."""
+        _, domain_id, create = workflow_env
+        path = f"/v2/domains/{domain_id}/{kind}/5d0c/duplicate"
+        response = create({"nodes": [node(domain_id, "Copy", path=path)]})
+        assert response.status_code == 422
+        assert "Copy" in response.json()["detail"]
+        assert "cannot be a node" in response.json()["detail"]
 
     def test_rejects_a_body_with_nan(self, workflow_env):
         client, domain_id, _ = workflow_env
@@ -353,7 +364,10 @@ class TestUpdateNodes:
         return read_documents(firestore_client, url)
 
     def test_switch_from_landfire_to_duet(self, workflow_env, firestore_client):
-        """One request adds 1 node, changes 3 and removes 2. The rest stay."""
+        """One request adds 1 node, changes 3 and removes 2.
+
+        The changed nodes and the nodes after them are set back. The rest stay.
+        """
         client, domain_id, create = workflow_env
         workflow = create(for_domain(DEFAULT_QUICFIRE_WORKFLOW, domain_id)).json()
         url = f"/domains/{domain_id}/workflows/{workflow['id']}"
@@ -381,12 +395,19 @@ class TestUpdateNodes:
         after = read_documents(firestore_client, url)
         assert after.keys() == {n["id"] for n in saved}
         changed = {n["name"] for i, n in after.items() if n != before.get(i)}
-        assert changed == {
-            "Litter and grass",
+        # The request changes the first three. The others need the canopy fuel.
+        set_back = {
             "Canopy fuel",
             "Surface fuel",
             "QUIC-Fire files",
+            "Live fuel moisture",
+            "Canopy shade",
+            "Dead fuel moisture",
         }
+        assert changed == {"Litter and grass", *set_back}
+        # A node that is set back waits for Run. Its result is checked above.
+        for n in saved[:-1]:
+            assert n["status"] == ("waiting" if n["name"] in set_back else "completed")
         assert by_id(client.get(url).json()["nodes"]) == by_id(saved)
 
     def test_changes_the_workflow_too(self, chain):
@@ -420,7 +441,15 @@ class TestUpdateNodes:
 
         after = read_documents(firestore_client, url)[ids["A"]]
         assert after.pop("modified_on") > before.pop("modified_on")
-        assert after == {**before, "name": "A2", "auto": False, "body": "{}"}
+        # The body changed, so the node is set back and keeps its result.
+        assert after == {
+            **before,
+            "name": "A2",
+            "auto": False,
+            "body": "{}",
+            "status": "waiting",
+            **NOT_STARTED,
+        }
 
     def test_sending_the_nodes_back_changes_no_node(self, chain, firestore_client):
         client, url, _ = chain

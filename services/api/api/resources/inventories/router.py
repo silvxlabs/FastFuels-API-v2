@@ -589,6 +589,8 @@ async def duplicate_inventory(
             else source_data.get("tags", [])
         ),
     }
+    # A direct call makes the copy, so the copy belongs to no workflow.
+    inventory_data.pop("workflow_id", None)
 
     # Write the document before constructing the response model: the Inventory
     # before-validator decodes stringified modification/treatment coordinates in

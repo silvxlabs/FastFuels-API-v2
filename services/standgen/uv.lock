@@ -1085,6 +1085,9 @@ raster = [
     { name = "rioxarray" },
     { name = "xarray" },
 ]
+tasks = [
+    { name = "google-cloud-tasks" },
+]
 zarr = [
     { name = "dask" },
     { name = "gcsfs" },
@@ -1108,6 +1111,7 @@ requires-dist = [
     { name = "google-cloud-firestore", marker = "extra == 'firestore'", specifier = ">=2.23.0" },
     { name = "google-cloud-storage", marker = "extra == 'gcs'", specifier = ">=3.9.0" },
     { name = "google-cloud-storage", marker = "extra == 'pointcloud'", specifier = ">=3.9.0" },
+    { name = "google-cloud-tasks", marker = "extra == 'tasks'", specifier = ">=2.16.0" },
     { name = "laspy", extras = ["lazrs"], marker = "extra == 'pointcloud'", specifier = ">=2.7.0" },
     { name = "numpy", marker = "extra == 'inventory'", specifier = ">=2.0.0" },
     { name = "numpy", marker = "extra == 'pointcloud'", specifier = ">=2.0.0" },
@@ -1132,10 +1136,13 @@ requires-dist = [
     { name = "xarray", marker = "extra == 'zarr'", specifier = ">=2025.1.0" },
     { name = "zarr", marker = "extra == 'zarr'", specifier = ">=3.1.5" },
 ]
-provides-extras = ["firestore", "gcs", "zarr", "raster", "threedep", "inventory", "entwine", "pointcloud", "landfire"]
+provides-extras = ["firestore", "gcs", "zarr", "raster", "threedep", "inventory", "entwine", "pointcloud", "landfire", "tasks"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8.0.0" }]
+dev = [
+    { name = "google-cloud-tasks", specifier = ">=2.16.0" },
+    { name = "pytest", specifier = ">=8.0.0" },
+]
 
 [[package]]
 name = "locket"
@@ -2169,7 +2176,7 @@ dependencies = [
     { name = "gcsfs" },
     { name = "grpcio" },
     { name = "httpx" },
-    { name = "lib", extra = ["firestore", "gcs", "raster", "zarr"] },
+    { name = "lib", extra = ["firestore", "gcs", "raster", "tasks", "zarr"] },
     { name = "numexpr" },
     { name = "numpy" },
     { name = "pandas" },
@@ -2195,7 +2202,7 @@ requires-dist = [
     { name = "google-cloud-tasks", marker = "extra == 'test'", specifier = ">=2.16.0" },
     { name = "grpcio", specifier = ">=1.80.0" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "lib", extras = ["firestore", "gcs", "zarr", "raster"], editable = "../lib" },
+    { name = "lib", extras = ["firestore", "gcs", "zarr", "raster", "tasks"], editable = "../lib" },
     { name = "numexpr", specifier = ">=2.14.1" },
     { name = "numpy" },
     { name = "pandas" },

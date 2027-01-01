@@ -23,7 +23,7 @@ from lib.firestore import (
     get_document,
     update_document_or_cancel,
 )
-from lib.jobs import retry_action
+from lib.jobs import retry_action, signal_workflow
 from standgen.dispatch import dispatch_handler
 from standgen.handlers.modifications import apply_in_place_modifications
 from standgen.handlers.treatments import apply_in_place_treatments
@@ -202,6 +202,8 @@ def process_inventory_request(request: Request):
         fail_inventory_job(inventory_id, ids)
     else:
         logger.info("Retry of a finished job, nothing to do", extra=ids)
+    # An error here is not caught, so that Cloud Tasks delivers the job again.
+    signal_workflow(inventory)
     return "OK", 200
 
 
